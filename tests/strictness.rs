@@ -11,6 +11,9 @@ enum Wrapper {
     Point([u64; 2]),
 }
 
+#[derive(Debug, DeserializeDerive, Eq, Ord, PartialEq, PartialOrd)]
+struct UserId(u64);
+
 struct OnePair {
     key: String,
     value: u64,
@@ -295,6 +298,21 @@ fn struct_keys_use_the_identifier_path_and_maps_keep_numeric_keys() {
         from_str::<std::collections::HashMap<u64, bool>>(r#"{"1":true,"2":false}"#).unwrap(),
         [(1, true), (2, false)].into_iter().collect()
     );
+
+    let numbers = r#"{"42":"answer"}"#;
+    let direct = from_str::<std::collections::BTreeMap<u64, String>>(numbers).unwrap();
+    let via_value = from_value(from_str(numbers).unwrap()).unwrap();
+    assert_eq!(direct, via_value);
+
+    let flags = r#"{"true":1,"false":0}"#;
+    let direct = from_str::<std::collections::BTreeMap<bool, u64>>(flags).unwrap();
+    let via_value = from_value(from_str(flags).unwrap()).unwrap();
+    assert_eq!(direct, via_value);
+
+    let ids = r#"{"7":"ok"}"#;
+    let direct = from_str::<std::collections::BTreeMap<UserId, String>>(ids).unwrap();
+    let via_value = from_value(from_str(ids).unwrap()).unwrap();
+    assert_eq!(direct, via_value);
 }
 
 #[test]

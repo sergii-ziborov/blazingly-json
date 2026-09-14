@@ -37,10 +37,10 @@ order-independent parser on any mismatch.
 
 | Path | Median range | Speedup over typed `serde_json` |
 | --- | ---: | ---: |
-| `CanonicalBytesScanner` over ASCII canonical bytes | 30.46-31.45 ns | 6.65-6.73x |
-| `CanonicalScanner` over prevalidated `&str` | 29.76-31.34 ns | 6.69-6.83x |
-| strict order-independent `JsonCursor` | 243.62-250.05 ns | 0.83-0.84x |
-| typed `serde_json` derive | 203.36-209.54 ns | 1.00x |
+| `CanonicalBytesScanner` over ASCII canonical bytes | 29.02-65.44 ns | 6.81-7.44x |
+| `CanonicalScanner` over prevalidated `&str` | 28.87-68.12 ns | 6.72-7.15x |
+| strict order-independent `JsonCursor` | 233.50-563.57 ns | 0.86-0.87x |
+| typed `serde_json` derive | 201.90-487.15 ns | 1.00x |
 
 Both canonical paths allocate zero bytes. The byte and `&str` scanners are
 tied on this snapshot. The byte scanner still avoids a complete UTF-8
@@ -51,23 +51,26 @@ Hand-written `CanonicalScanner` templates stay compact-only. The fastest byte
 method `plain_ascii_string` rejects non-ASCII fields. Reordered fields,
 escapes, non-ASCII identifiers, and another schema are not treated as errors:
 they take the strict `JsonCursor` fallback. On this snapshot that fallback is
-behind typed `serde_json`; the 6.7x win is the exact recognizer, not the
-general parser.
+behind typed `serde_json`; the ~7x win is the exact recognizer, not the
+general parser. Absolute nanoseconds moved with the host; the ratio did not.
 
 ### Generated `JsonObject` codec
 
 The derive emits a compact fused try first, then a whitespace-tolerant
 declaration-order recognizer that also accepts trailing unknown fields.
-Reordered keys still fall back. Three pinned `mixed_traffic` / envelope
+Unknown values are skipped with the same escape, surrogate, and UTF-8
+rules as the general parser. Nested objects inherit the root layout
+instead of retrying compact and spaced at every level. Reordered keys
+still fall back. Three pinned `mixed_traffic` / envelope
 `competitors_linux` runs:
 
 | Path | Median range | vs typed `serde_json` |
 | --- | ---: | ---: |
-| `from_json_slice` compact `tools/call` | 34.30-37.40 ns | 3.50-3.82x |
-| `from_json_slice` shuffled success mix | 88.30-92.70 ns | 1.38-1.45x |
-| `from_json_str` exact JSON-RPC envelope | 56.60-57.70 ns | 2.38-2.55x |
-| forced `decode_slice` compact | 131.60-133.50 ns | ~parity |
-| typed `serde_json` compact `tools/call` | 129.30-131.00 ns | 1.00x |
+| `from_json_slice` compact `tools/call` | 30.20-31.40 ns | 3.12-3.29x |
+| `from_json_slice` shuffled success mix | 81.30-83.60 ns | 1.27-1.75x |
+| `from_json_str` exact JSON-RPC envelope | 39.30-41.30 ns | 3.21-3.43x |
+| forced `decode_slice` compact | 133.20-134.50 ns | 0.72-0.75x |
+| typed `serde_json` compact `tools/call` | 96.60-99.40 ns | 1.00x |
 
 The shuffled mix includes whitespace, extras, optional present/absent, Unicode,
 and escapes. Reorder and escaped strings miss the exact path and still decode.
@@ -81,10 +84,10 @@ mcport's original owned-`Value` + clone implementation:
 
 | Request | Borrowed path | Original mcport | Speedup |
 | --- | ---: | ---: | ---: |
-| ping | 182.16-200.04 ns | 619.37-689.61 ns | 3.40-3.45x |
-| initialize | 514.83-628.21 ns | 3,182.93-4,162.47 ns | 6.15-6.63x |
-| tools/list | 1,146.15-1,627.85 ns | 3,498.41-4,907.68 ns | 3.00-3.36x |
-| tools/call | 1,027.01-1,208.67 ns | 3,346.05-3,909.93 ns | 3.23-3.30x |
+| ping | 180.93-187.72 ns | 620.93-633.49 ns | 3.36-3.48x |
+| initialize | 503.17-522.61 ns | 3,290.54-3,330.86 ns | 6.37-6.54x |
+| tools/list | 1,119.43-1,944.60 ns | 3,514.73-6,005.89 ns | 3.09-3.48x |
+| tools/call | 1,096.79-2,059.47 ns | 3,615.21-7,941.73 ns | 3.25-3.86x |
 
 Allocation measurements for request dispatch:
 
@@ -103,7 +106,7 @@ verbatim serialization, `from_string`, `from_string_unchecked`, `get`,
 from `&RawValue`.
 
 Three paired local runs after warm-up produced these ranges
-(previous snapshot; not re-run for 0.1.7):
+(previous snapshot; not re-run for 0.1.8):
 
 | Workload | Speedup over `serde_json::RawValue` |
 | --- | ---: |
@@ -143,16 +146,16 @@ On this snapshot it is a few percent either way:
 
 | Workload | blazingly-json | serde_json | Difference |
 | --- | ---: | ---: | ---: |
-| MCP mutable `Value` parse | 950.08-973.47 ns | 957.20-987.45 ns | +0.75% to +2.24% |
-| JWT mutable `Value` parse | 1,217.13-1,237.14 ns | 1,128.49-1,159.45 ns | -6.28% to -7.74% |
-| MCP typed parse | 650.52-663.90 ns | 607.97-619.97 ns | -6.54% to -6.67% |
-| MCP typed encode | 169.97-171.83 ns | 180.62-181.32 ns | +5.29% to +6.68% |
-| Weavatrix-like graph parse | 37.85-39.85 us | 32.84-34.97 us | -12.25% to -13.23% |
-| Weavatrix-like graph encode | 9.82-10.10 us | 11.25-11.37 us | +12.51% to +15.47% |
-| Cargo artifact JSONL parse | 731.93-916.07 ns | 780.65-1,126.04 ns | +6.00% to +22.92% |
+| MCP mutable `Value` parse | 935.36-946.77 ns | 941.61-947.45 ns | -0.03% to +0.67% |
+| JWT mutable `Value` parse | 1,181.93-1,209.10 ns | 1,109.26-1,132.85 ns | -5.60% to -7.52% |
+| MCP typed parse | 644.98-663.82 ns | 579.71-598.13 ns | -9.44% to -10.12% |
+| MCP typed encode | 168.66-174.31 ns | 153.22-159.31 ns | -8.13% to -10.88% |
+| Weavatrix-like graph parse | 39.69-39.90 us | 31.30-32.12 us | -19.49% to -21.12% |
+| Weavatrix-like graph encode | 9.53-10.77 us | 9.60-10.23 us | -5.08% to +3.58% |
+| Cargo artifact JSONL parse | 735.21-920.72 ns | 743.68-1,115.09 ns | +1.15% to +21.11% |
 
 Large-payload MiB/s rows and stripped-exe sizes below are the previous local
-snapshot; they were not re-run for 0.1.7.
+snapshot; they were not re-run for 0.1.8.
 
 | Workload | blazingly-json | serde_json | Difference |
 | --- | ---: | ---: | ---: |

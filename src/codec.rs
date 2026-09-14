@@ -9,10 +9,12 @@ use crate::{CanonicalBytesScanner, CanonicalScanner, Error, Limits, Result};
 /// `from_json_str` / `from_json_slice` first try the exact-layout recognizer
 /// for the declaration-order form. Whitespace around structural tokens is
 /// allowed. Optional members may be present or absent in that order; trailing
-/// unknown fields are skipped unless `deny_unknown_fields` is set. Both paths
-/// apply the same absence / null / default rules and the same `Limits`. Key
-/// order changes, escapes in borrowed strings, or a near-miss fall back to
-/// the order-independent decoder.
+/// unknown fields are skipped unless `deny_unknown_fields` is set. Skipped
+/// strings use the same escape, surrogate, and UTF-8 rules as the general
+/// parser. Both paths apply the same absence / null / default rules and the
+/// same `Limits`, including `max_string` on known keys. Key order changes,
+/// escapes in borrowed strings, or a near-miss fall back to the
+/// order-independent decoder.
 pub trait JsonObject<'de>: Sized {
     /// Decodes one complete object, using the exact-layout recognizer when it
     /// matches and the order-independent decoder otherwise.
@@ -130,6 +132,15 @@ pub trait JsonObject<'de>: Sized {
     #[inline(always)]
     fn recognize_str_with(input: &'de str, limits: Limits) -> Option<Self> {
         let mut scanner = CanonicalScanner::new_with(input, limits);
+        let mark = scanner.mark();
+        if let Some(value) = Self::recognize_value_str(&mut scanner) {
+            scanner.skip_ws();
+            if scanner.is_finished() {
+                return Some(value);
+            }
+        }
+        scanner.rewind(mark);
+        scanner.set_spaced(true);
         let value = Self::recognize_value_str(&mut scanner)?;
         scanner.skip_ws();
         scanner.is_finished().then_some(value)
@@ -147,6 +158,15 @@ pub trait JsonObject<'de>: Sized {
     #[inline(always)]
     fn recognize_slice_with(input: &'de [u8], limits: Limits) -> Option<Self> {
         let mut scanner = CanonicalBytesScanner::new_with(input, limits);
+        let mark = scanner.mark();
+        if let Some(value) = Self::recognize_value_slice(&mut scanner) {
+            scanner.skip_ws();
+            if scanner.is_finished() {
+                return Some(value);
+            }
+        }
+        scanner.rewind(mark);
+        scanner.set_spaced(true);
         let value = Self::recognize_value_slice(&mut scanner)?;
         scanner.skip_ws();
         scanner.is_finished().then_some(value)
@@ -155,7 +175,9 @@ pub trait JsonObject<'de>: Sized {
     /// Consumes one exact-layout object from a string scanner.
     ///
     /// Returns `None` when this type has no exact-layout form, or when the
-    /// next value is not that form. The scanner is left unspecified on `None`.
+    /// next value is not that form. Nested objects inherit the scanner's
+    /// compact or spaced mode; only the document root retries both. The
+    /// scanner is left unspecified on `None`.
     #[must_use]
     fn recognize_value_str(_scanner: &mut CanonicalScanner<'de>) -> Option<Self> {
         None

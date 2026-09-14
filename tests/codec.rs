@@ -174,7 +174,20 @@ fn deny_unknown_fields_and_limits_are_enforced() {
         ErrorCategory::Limit
     );
     assert!(
-        Ping::recognize_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(4)).is_some()
+        Ping::recognize_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(4)).is_none(),
+        "known key `method` is six source bytes and must honor max_string"
+    );
+    assert_eq!(
+        Ping::from_json_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(4))
+            .unwrap_err()
+            .category(),
+        ErrorCategory::Limit
+    );
+    assert!(
+        Ping::recognize_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(6)).is_some()
+    );
+    assert!(
+        Ping::from_json_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(6)).is_ok()
     );
 
     assert!(Arguments::recognize_str_with(
@@ -351,4 +364,149 @@ fn cow_plain_strings_hit_the_exact_layout() {
             .as_ref(),
         "ok"
     );
+}
+
+#[test]
+fn recognizer_rejects_invalid_skipped_strings() {
+    let invalid_escape = r#"{"method":"ping","extra":"\q"}"#;
+    assert!(Ping::recognize_str(invalid_escape).is_none());
+    assert!(Ping::decode_str(invalid_escape).is_err());
+    assert!(Ping::from_json_str(invalid_escape).is_err());
+
+    let lone_surrogate = r#"{"method":"ping","extra":{"k":"\uD800"}}"#;
+    assert!(Ping::recognize_str(lone_surrogate).is_none());
+    assert!(Ping::from_json_str(lone_surrogate).is_err());
+
+    let valid_escape = r#"{"method":"ping","extra":"a\nb"}"#;
+    assert_eq!(Ping::recognize_str(valid_escape).unwrap().method, "ping");
+    assert_eq!(Ping::from_json_str(valid_escape).unwrap().method, "ping");
+
+    let invalid_utf8 = b"{\"method\":\"ping\",\"extra\":\"\xff\"}";
+    assert!(Ping::recognize_slice(invalid_utf8).is_none());
+    assert!(Ping::from_json_slice(invalid_utf8).is_err());
+}
+
+#[test]
+fn encode_writes_optional_none_as_null() {
+    let encoded = CustomLimit { limit: None }.encode_string().unwrap();
+    assert_eq!(encoded, r#"{"limit":null}"#);
+    assert_eq!(
+        CustomLimit::from_json_str(&encoded).unwrap(),
+        CustomLimit { limit: None }
+    );
+    assert_eq!(
+        Ping {
+            method: "ping",
+            id: None
+        }
+        .encode_string()
+        .unwrap(),
+        r#"{"method":"ping","id":null}"#
+    );
+}
+
+#[test]
+fn raw_identifier_uses_the_unraw_wire_name() {
+    let value = Content::from_json_str(r#"{"type":"text"}"#).unwrap();
+    assert_eq!(value.r#type, "text");
+    assert!(Content::recognize_str(r#"{"type":"text"}"#).is_some());
+    assert!(Content::recognize_str(r#"{"r#type":"text"}"#).is_none());
+    assert_eq!(value.encode_string().unwrap(), r#"{"type":"text"}"#);
+}
+
+#[test]
+fn nested_recognizers_do_not_retry_compact_on_every_level() {
+    LEAF_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let input = r#"{"a":{"a":{"a":{"a":{ }}}}}"#;
+    let value = Nest4::from_json_str(input).unwrap();
+    assert_eq!(
+        value,
+        Nest4 {
+            a: Nest3 {
+                a: Nest2 {
+                    a: Nest1 { a: Leaf }
+                }
+            }
+        }
+    );
+    let hits = LEAF_HITS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        hits <= 2,
+        "leaf recognizer should run once per root attempt, got {hits}"
+    );
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct Content<'a> {
+    r#type: &'a str,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct Nest4 {
+    a: Nest3,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct Nest3 {
+    a: Nest2,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct Nest2 {
+    a: Nest1,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct Nest1 {
+    a: Leaf,
+}
+
+#[derive(Debug, PartialEq)]
+struct Leaf;
+
+static LEAF_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+impl<'de> JsonObject<'de> for Leaf {
+    fn decode_object(object: &mut blazingly_json::Object<'_, 'de>) -> blazingly_json::Result<Self> {
+        while let Some(field) = object.next_field()? {
+            field.skip()?;
+        }
+        Ok(Self)
+    }
+
+    fn recognize_value_str(scanner: &mut blazingly_json::CanonicalScanner<'de>) -> Option<Self> {
+        LEAF_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if scanner.is_spaced() {
+            scanner.skip_ws();
+        }
+        scanner.literal("{")?;
+        scanner.enter()?;
+        if scanner.is_spaced() {
+            scanner.skip_ws();
+        }
+        scanner.literal("}")?;
+        scanner.leave();
+        Some(Self)
+    }
+
+    fn recognize_value_slice(
+        scanner: &mut blazingly_json::CanonicalBytesScanner<'de>,
+    ) -> Option<Self> {
+        if scanner.is_spaced() {
+            scanner.skip_ws();
+        }
+        scanner.literal("{")?;
+        scanner.enter()?;
+        if scanner.is_spaced() {
+            scanner.skip_ws();
+        }
+        scanner.literal("}")?;
+        scanner.leave();
+        Some(Self)
+    }
+
+    fn encode_to(&self, writer: &mut Vec<u8>) -> blazingly_json::Result<()> {
+        writer.extend_from_slice(b"{}");
+        Ok(())
+    }
 }

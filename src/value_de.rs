@@ -1,8 +1,10 @@
+use crate::map_key::KeyDeserializer;
 use crate::{Error, Result, Value};
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
     Visitor,
 };
+use std::borrow::Cow;
 use std::collections::btree_map;
 use std::vec;
 
@@ -316,7 +318,10 @@ impl<'de> MapAccess<'de> for ValueMapAccess {
             return Ok(None);
         };
         self.pending = Some(value);
-        seed.deserialize(key.into_deserializer()).map(Some)
+        seed.deserialize(KeyDeserializer {
+            key: Cow::Owned(key),
+        })
+        .map(Some)
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {

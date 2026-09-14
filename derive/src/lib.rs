@@ -14,6 +14,7 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::{
     parse_macro_input, Attribute, Data, DeriveInput, Error, Fields, GenericParam, Generics, Ident,
@@ -327,9 +328,10 @@ fn parsed_field(field: &syn::Field, rename_all: Option<RenameAll>) -> Result<Par
             "#[blazingly(nested)] and #[blazingly(serde)] cannot be combined",
         ));
     }
+    let ident_name = ident.unraw().to_string();
     let key = attrs.rename.clone().unwrap_or_else(|| match rename_all {
-        Some(rule) => rule.apply(&ident.to_string()),
-        None => ident.to_string(),
+        Some(rule) => rule.apply(&ident_name),
+        None => ident_name,
     });
     let (optional, inner) = unwrap_option(&field.ty);
     let kind = classify(inner, attrs.nested, attrs.serde)?;
@@ -666,17 +668,11 @@ fn recognize_fn(
         #[allow(clippy::inline_always)]
         #[inline(always)]
         fn #method(scanner: &mut #scanner_ty) -> Option<Self> {
-            let compact = |scanner: &mut #scanner_ty| -> Option<Self> {
-                #compact
-            };
-            let spaced = |scanner: &mut #scanner_ty| -> Option<Self> {
+            if scanner.is_spaced() {
                 #spaced
-            };
-            let mark = scanner.mark();
-            compact(scanner).or_else(|| {
-                scanner.rewind(mark);
-                spaced(scanner)
-            })
+            } else {
+                #compact
+            }
         }
     }
 }
@@ -695,6 +691,16 @@ fn recognize_try(
     } else {
         TokenStream2::new()
     };
+    let mut key_payloads = HashSet::new();
+    for field in fields {
+        key_payloads.insert(field.key_json.len().saturating_sub(2));
+        for alias in &field.aliases {
+            key_payloads.insert(json_encode_string(alias).len().saturating_sub(2));
+        }
+    }
+    let key_limits = key_payloads
+        .iter()
+        .map(|len| quote!(scanner.check_string(#len)?;));
 
     for field in fields {
         let ident = &field.ident;
@@ -844,6 +850,7 @@ fn recognize_try(
     };
 
     quote! {
+        #(#key_limits)*
         #skip_ws
         scanner.literal("{")?;
         scanner.enter()?;
@@ -894,6 +901,9 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
                 if let Some(ref value) = self.#ident {
                     #header
                     #write_value
+                } else {
+                    #header
+                    writer.extend_from_slice(b"null");
                 }
             });
         } else {

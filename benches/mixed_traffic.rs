@@ -57,6 +57,7 @@ struct Ping<'a> {
 
 #[derive(Debug, PartialEq, JsonObject, Deserialize)]
 struct Arguments<'a> {
+    #[serde(borrow)]
     query: std::borrow::Cow<'a, str>,
     limit: u64,
     include_source: bool,

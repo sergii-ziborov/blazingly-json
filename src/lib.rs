@@ -6,6 +6,7 @@ mod de;
 mod error;
 mod limits;
 mod map;
+mod map_key;
 mod number;
 mod raw;
 mod raw_value;

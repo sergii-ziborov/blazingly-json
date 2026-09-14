@@ -2,5 +2,6 @@
 /criterion/
 /fuzz/target/
 /bench-simd/target/
+/bench-logs/
 WEAVATRIX.md
 

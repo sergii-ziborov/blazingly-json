@@ -19,6 +19,7 @@ pub struct CanonicalScanner<'a> {
     remaining: &'a str,
     limits: Limits,
     depth: usize,
+    spaced: bool,
 }
 
 /// A zero-allocation expected-layout recognizer over raw bytes.
@@ -37,6 +38,7 @@ pub struct CanonicalBytesScanner<'a> {
     remaining: &'a [u8],
     limits: Limits,
     depth: usize,
+    spaced: bool,
 }
 
 impl<'a> CanonicalScanner<'a> {
@@ -55,6 +57,7 @@ impl<'a> CanonicalScanner<'a> {
             remaining: input,
             limits,
             depth: 0,
+            spaced: false,
         }
     }
 
@@ -201,6 +204,26 @@ impl<'a> CanonicalScanner<'a> {
         self.depth = mark.1;
     }
 
+    /// Selects the whitespace-tolerant generated layout after a compact miss.
+    #[inline(always)]
+    pub fn set_spaced(&mut self, spaced: bool) {
+        self.spaced = spaced;
+    }
+
+    /// True when nested recognizers must allow whitespace around tokens.
+    #[must_use]
+    #[inline(always)]
+    pub const fn is_spaced(&self) -> bool {
+        self.spaced
+    }
+
+    /// Rejects a string token whose source payload exceeds `max_string`.
+    #[must_use]
+    #[inline(always)]
+    pub fn check_string(&self, len: usize) -> Option<()> {
+        (len <= self.limits.max_string).then_some(())
+    }
+
     /// Rejects an object or array that exceeded `max_collection`.
     #[must_use]
     #[inline(always)]
@@ -229,11 +252,6 @@ impl<'a> CanonicalScanner<'a> {
     #[inline(always)]
     pub fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
-    }
-
-    #[inline(always)]
-    fn check_string(&self, len: usize) -> Option<()> {
-        (len <= self.limits.max_string).then_some(())
     }
 
     #[inline(always)]
@@ -268,28 +286,10 @@ impl<'a> CanonicalScanner<'a> {
     }
 
     fn skip_string(&mut self) -> Option<()> {
-        let input = self.remaining.strip_prefix('"')?;
-        let bytes = input.as_bytes();
-        let mut index = 0;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'"' => {
-                    self.check_string(index)?;
-                    self.remaining = &input[index + 1..];
-                    return Some(());
-                }
-                b'\\' => {
-                    index += 1;
-                    if index >= bytes.len() {
-                        return None;
-                    }
-                    index += 1;
-                }
-                byte if byte < 0x20 => return None,
-                _ => index += 1,
-            }
-        }
-        None
+        let consumed = skip_json_string(self.remaining.as_bytes())?;
+        self.check_string(consumed.saturating_sub(2))?;
+        self.remaining = &self.remaining[consumed..];
+        Some(())
     }
 
     fn skip_number(&mut self) -> Option<()> {
@@ -383,6 +383,7 @@ impl<'a> CanonicalBytesScanner<'a> {
             remaining: input,
             limits,
             depth: 0,
+            spaced: false,
         }
     }
 
@@ -542,6 +543,26 @@ impl<'a> CanonicalBytesScanner<'a> {
         self.depth = mark.1;
     }
 
+    /// Selects the whitespace-tolerant generated layout after a compact miss.
+    #[inline(always)]
+    pub fn set_spaced(&mut self, spaced: bool) {
+        self.spaced = spaced;
+    }
+
+    /// True when nested recognizers must allow whitespace around tokens.
+    #[must_use]
+    #[inline(always)]
+    pub const fn is_spaced(&self) -> bool {
+        self.spaced
+    }
+
+    /// Rejects a string token whose source payload exceeds `max_string`.
+    #[must_use]
+    #[inline(always)]
+    pub fn check_string(&self, len: usize) -> Option<()> {
+        (len <= self.limits.max_string).then_some(())
+    }
+
     /// Next raw byte, without skipping whitespace.
     #[must_use]
     #[inline(always)]
@@ -570,11 +591,6 @@ impl<'a> CanonicalBytesScanner<'a> {
     #[inline(always)]
     pub fn check_members(&self, count: usize) -> Option<()> {
         (count <= self.limits.max_collection).then_some(())
-    }
-
-    #[inline(always)]
-    fn check_string(&self, len: usize) -> Option<()> {
-        (len <= self.limits.max_string).then_some(())
     }
 
     #[inline(always)]
@@ -609,27 +625,10 @@ impl<'a> CanonicalBytesScanner<'a> {
     }
 
     fn skip_string(&mut self) -> Option<()> {
-        let input = self.remaining.strip_prefix(b"\"")?;
-        let mut index = 0;
-        while index < input.len() {
-            match input[index] {
-                b'"' => {
-                    self.check_string(index)?;
-                    self.remaining = &input[index + 1..];
-                    return Some(());
-                }
-                b'\\' => {
-                    index += 1;
-                    if index >= input.len() {
-                        return None;
-                    }
-                    index += 1;
-                }
-                byte if byte < 0x20 => return None,
-                _ => index += 1,
-            }
-        }
-        None
+        let consumed = skip_json_string(self.remaining)?;
+        self.check_string(consumed.saturating_sub(2))?;
+        self.remaining = &self.remaining[consumed..];
+        Some(())
     }
 
     fn skip_number(&mut self) -> Option<()> {
@@ -704,6 +703,72 @@ impl<'a> CanonicalBytesScanner<'a> {
     pub const fn is_finished(&self) -> bool {
         self.remaining.is_empty()
     }
+}
+
+/// Returns the number of bytes consumed, including both quotes.
+///
+/// Escape and surrogate rules match the general parser. The payload between
+/// quotes must be valid UTF-8 so a byte scanner cannot accept `\xFF` in an
+/// extra field that the decoder would reject.
+fn skip_json_string(bytes: &[u8]) -> Option<usize> {
+    if bytes.first().copied() != Some(b'"') {
+        return None;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                std::str::from_utf8(&bytes[1..index]).ok()?;
+                return Some(index + 1);
+            }
+            b'\\' => {
+                index += 1;
+                let escaped = *bytes.get(index)?;
+                index += 1;
+                match escaped {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        let code = hex_quad(bytes.get(index..)?)?;
+                        index += 4;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if bytes.get(index..index + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            index += 2;
+                            let low = hex_quad(bytes.get(index..)?)?;
+                            index += 4;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            byte if byte < 0x20 => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn hex_quad(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut value = 0_u16;
+    for &digit in &bytes[..4] {
+        value <<= 4;
+        value |= match digit {
+            b'0'..=b'9' => u16::from(digit - b'0'),
+            b'a'..=b'f' => u16::from(digit - b'a' + 10),
+            b'A'..=b'F' => u16::from(digit - b'A' + 10),
+            _ => return None,
+        };
+    }
+    Some(value)
 }
 
 fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
