@@ -46,7 +46,7 @@ Current `mcport` is not yet a breadth competitor to either:
 
 Its differentiated advantage is narrower and real: a blocking ordered stdio
 runtime needs no Tokio executor, the public trait is tiny, the proposed builder
-is smaller still, and the measured full request/response path is 3.16-6.59x
+is smaller still, and the measured full request/response path is 3.00-6.63x
 faster than its current owned-DOM implementation.
 
 The route to “best” is a layered product:

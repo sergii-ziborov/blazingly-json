@@ -8,6 +8,10 @@ on:
     paths:
       - benches/**
       - bench-simd/**
+      - src/**
+      - derive/**
+      - Cargo.toml
+      - Cargo.lock
       - .github/workflows/benches.yml
 
 concurrency:
@@ -33,13 +37,15 @@ jobs:
             .
             bench-simd
       - name: Mixed traffic and string scan
+        shell: bash
         run: |
           mkdir -p bench-logs
-          cargo bench --bench mixed_traffic | tee bench-logs/mixed_traffic.txt
-          cargo bench --bench string_scan | tee bench-logs/string_scan.txt
+          cargo bench --locked --features derive --bench mixed_traffic | tee bench-logs/mixed_traffic.txt
+          cargo bench --locked --bench string_scan | tee bench-logs/string_scan.txt
       - name: Competitor snapshot
+        shell: bash
         run: |
-          cargo bench --bench competitors_linux | tee bench-logs/competitors_linux.txt
+          cargo bench --locked --features derive --bench competitors_linux | tee bench-logs/competitors_linux.txt
           cargo run --release --locked --manifest-path bench-simd/Cargo.toml | tee bench-logs/simd.txt
       - name: Upload logs
         if: always()

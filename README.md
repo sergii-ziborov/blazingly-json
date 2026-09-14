@@ -1,6 +1,7 @@
 # blazingly-json
 
 [![CI](https://github.com/sergii-ziborov/blazingly-json/actions/workflows/ci.yml/badge.svg)](https://github.com/sergii-ziborov/blazingly-json/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/blazingly-json.svg)](https://crates.io/crates/blazingly-json)
 
 Focused, safe, Tokio-free JSON for MCP, JSON-RPC, API, config, snapshot, and
 JSONL workloads.
@@ -23,34 +24,55 @@ decodes with, on every request that carries a JSON body.
 
 ## Performance summary
 
-Local Windows measurements on an Intel Core Ultra 7 255U. Paired harnesses
-alternate engine order and report medians. These are workload measurements,
-not universal parser claims.
+Local Windows measurements on 14 September 2026, Intel Core Ultra 7 255U,
+Rust 1.97.1, `x86_64-pc-windows-gnu`. Each custom harness ran three times
+pinned to logical processor 0 at high priority and reports median ranges.
+These are workload measurements, not universal parser claims.
 
 ### Canonical typed MCP call
 
-A generated compact `tools/call` recognizer borrows three strings, parses a
-`u64` and a boolean, verifies complete consumption, and falls back to the
-strict order-independent parser on any mismatch.
+A compact `tools/call` recognizer borrows three strings, parses a `u64` and a
+boolean, verifies complete consumption, and falls back to the strict
+order-independent parser on any mismatch.
 
 | Path | Median range | Speedup over typed `serde_json` |
 | --- | ---: | ---: |
-| `CanonicalBytesScanner` over ASCII canonical bytes | 45.94-50.47 ns | 7.35-7.62x |
-| `CanonicalScanner` over prevalidated `&str` | 47.63-51.81 ns | 7.03-7.43x |
-| strict order-independent `JsonCursor` | 261.82-284.37 ns | 1.31-1.35x |
-| typed `serde_json` derive | 342.85-384.78 ns | 1.00x |
+| `CanonicalBytesScanner` over ASCII canonical bytes | 30.46-31.45 ns | 6.65-6.73x |
+| `CanonicalScanner` over prevalidated `&str` | 29.76-31.34 ns | 6.69-6.83x |
+| strict order-independent `JsonCursor` | 243.62-250.05 ns | 0.83-0.84x |
+| typed `serde_json` derive | 203.36-209.54 ns | 1.00x |
 
-Both canonical paths allocate zero bytes. The byte scanner avoids a complete
-UTF-8 pre-pass: it matches structural ASCII directly and validates captured
-ASCII strings while scanning. Across three paired runs it is slightly faster
-than the already-prevalidated `&str` path, so byte input no longer pays the
-previous 10-26% conversion penalty.
+Both canonical paths allocate zero bytes. The byte and `&str` scanners are
+tied on this snapshot. The byte scanner still avoids a complete UTF-8
+pre-pass: it matches structural ASCII directly and validates captured ASCII
+strings while scanning.
 
-This path intentionally accepts only its exact schema, field order, compact
-separators, and plain strings. The fastest byte method
-`plain_ascii_string` rejects non-ASCII fields. Whitespace, reordered fields,
-escaped or non-ASCII strings, and another schema are not treated as errors:
-they take the strict `JsonCursor` fallback.
+Hand-written `CanonicalScanner` templates stay compact-only. The fastest byte
+method `plain_ascii_string` rejects non-ASCII fields. Reordered fields,
+escapes, non-ASCII identifiers, and another schema are not treated as errors:
+they take the strict `JsonCursor` fallback. On this snapshot that fallback is
+behind typed `serde_json`; the 6.7x win is the exact recognizer, not the
+general parser.
+
+### Generated `JsonObject` codec
+
+The derive emits a compact fused try first, then a whitespace-tolerant
+declaration-order recognizer that also accepts trailing unknown fields.
+Reordered keys still fall back. Three pinned `mixed_traffic` / envelope
+`competitors_linux` runs:
+
+| Path | Median range | vs typed `serde_json` |
+| --- | ---: | ---: |
+| `from_json_slice` compact `tools/call` | 34.30-37.40 ns | 3.50-3.82x |
+| `from_json_slice` shuffled success mix | 88.30-92.70 ns | 1.38-1.45x |
+| `from_json_str` exact JSON-RPC envelope | 56.60-57.70 ns | 2.38-2.55x |
+| forced `decode_slice` compact | 131.60-133.50 ns | ~parity |
+| typed `serde_json` compact `tools/call` | 129.30-131.00 ns | 1.00x |
+
+The shuffled mix includes whitespace, extras, optional present/absent, Unicode,
+and escapes. Reorder and escaped strings miss the exact path and still decode.
+That is why mixed traffic stays above 1x while remaining far below a compact
+hit.
 
 ### MCP runtime architecture
 
@@ -59,10 +81,10 @@ mcport's original owned-`Value` + clone implementation:
 
 | Request | Borrowed path | Original mcport | Speedup |
 | --- | ---: | ---: | ---: |
-| ping | 344.93 ns | 1,425.04 ns | 4.13x |
-| initialize | 1,014.87 ns | 6,683.85 ns | 6.59x |
-| tools/list | 2,524.99 ns | 7,987.72 ns | 3.16x |
-| tools/call | 2,103.43 ns | 7,298.68 ns | 3.47x |
+| ping | 182.16-200.04 ns | 619.37-689.61 ns | 3.40-3.45x |
+| initialize | 514.83-628.21 ns | 3,182.93-4,162.47 ns | 6.15-6.63x |
+| tools/list | 1,146.15-1,627.85 ns | 3,498.41-4,907.68 ns | 3.00-3.36x |
+| tools/call | 1,027.01-1,208.67 ns | 3,346.05-3,909.93 ns | 3.23-3.30x |
 
 Allocation measurements for request dispatch:
 
@@ -80,7 +102,8 @@ verbatim serialization, `from_string`, `from_string_unchecked`, `get`,
 `into_string`, `to_raw_value`, constants, cloning, and direct deserialization
 from `&RawValue`.
 
-Three paired local runs after warm-up produced these ranges:
+Three paired local runs after warm-up produced these ranges
+(previous snapshot; not re-run for 0.1.7):
 
 | Workload | Speedup over `serde_json::RawValue` |
 | --- | ---: |
@@ -115,16 +138,24 @@ fallback.
 
 ### Compatible API and large payloads
 
-The compatible owned/typed path does not reach a multiple-times speedup:
+The compatible owned/typed path does not reach a multiple-times speedup.
+On this snapshot it is a few percent either way:
 
 | Workload | blazingly-json | serde_json | Difference |
 | --- | ---: | ---: | ---: |
-| MCP mutable `Value` parse | 2.195 us | 2.313 us | +5.37% |
-| MCP typed parse | 1.391 us | 1.423 us | +2.33% |
-| MCP typed encode | 420.75 ns | 427.20 ns | +1.53% |
-| Weavatrix-like graph parse | 77.72 us | 80.00 us | +2.92% |
-| Weavatrix-like graph encode | 22.13 us | 24.70 us | +11.64% |
-| Cargo artifact JSONL parse | 1.650 us | 1.850 us | +12.13% |
+| MCP mutable `Value` parse | 950.08-973.47 ns | 957.20-987.45 ns | +0.75% to +2.24% |
+| JWT mutable `Value` parse | 1,217.13-1,237.14 ns | 1,128.49-1,159.45 ns | -6.28% to -7.74% |
+| MCP typed parse | 650.52-663.90 ns | 607.97-619.97 ns | -6.54% to -6.67% |
+| MCP typed encode | 169.97-171.83 ns | 180.62-181.32 ns | +5.29% to +6.68% |
+| Weavatrix-like graph parse | 37.85-39.85 us | 32.84-34.97 us | -12.25% to -13.23% |
+| Weavatrix-like graph encode | 9.82-10.10 us | 11.25-11.37 us | +12.51% to +15.47% |
+| Cargo artifact JSONL parse | 731.93-916.07 ns | 780.65-1,126.04 ns | +6.00% to +22.92% |
+
+Large-payload MiB/s rows and stripped-exe sizes below are the previous local
+snapshot; they were not re-run for 0.1.7.
+
+| Workload | blazingly-json | serde_json | Difference |
+| --- | ---: | ---: | ---: |
 | 1,000,000 `u64` values | 254.9 MiB/s | 249.8 MiB/s | +2.01% |
 | 1,000,000 typed records, 80.98 MiB | 150.1 MiB/s | 147.6 MiB/s | +1.70% |
 | 1,000,000 varied MCP `Value` parses | 69.7 MiB/s | 68.0 MiB/s | +2.48% |
@@ -136,7 +167,7 @@ not the parser. Minimal stripped Windows executables are also effectively tied:
 
 The conclusion is deliberate: replacing `serde_json` with another compatible
 owned DOM cannot honestly promise 2-3x less memory or 2-3x more speed. The
-canonical and borrowed APIs exist to remove that ownership work.
+canonical and generated `JsonObject` APIs exist to remove that ownership work.
 
 ## Usage
 
@@ -247,10 +278,11 @@ assert_eq!(method.as_deref(), Some("ping"));
 ### Generated schema codec
 
 Describe the message once. The derive emits an order-independent decoder, a
-compact exact-layout recognizer for the declaration-order form, and an
-encoder. Both decoders share required fields, defaults, aliases, unknown-field
-policy, and duplicate detection — including keys that only become equal after
-JSON unescaping.
+declaration-order recognizer that allows whitespace around tokens and trailing
+unknown fields (including optional present/absent), and an encoder.
+Both decoders share one field model: logical name, JSON-encoded name, aliases,
+presence / null / default, and write rules. Keys that only become equal after
+JSON unescaping still collide.
 
 ```rust,ignore
 use blazingly_json::JsonObject;
@@ -383,9 +415,9 @@ cargo bench --bench mcp_allocations
 cargo bench --bench mcport_end_to_end
 cargo bench --bench raw_value_comparison
 cargo bench --bench raw_value_allocations
-cargo bench --bench mixed_traffic
+cargo bench --features derive --bench mixed_traffic
 cargo bench --bench string_scan
-cargo bench --bench competitors_linux
+cargo bench --features derive --bench competitors_linux
 cargo run --release --manifest-path bench-simd/Cargo.toml
 cargo +nightly fuzz build
 ```

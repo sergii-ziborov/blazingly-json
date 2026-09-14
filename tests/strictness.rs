@@ -1,4 +1,7 @@
-use blazingly_json::{from_str, from_value, json, to_string, to_value, JsonCursor, RawJson};
+use blazingly_json::{
+    from_str, from_str_with, from_value, json, to_string, to_value,
+    Deserializer as JsonDeserializer, JsonCursor, Limits, RawJson,
+};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde::Deserialize as DeserializeDerive;
 use std::fmt;
@@ -114,6 +117,7 @@ fn text_map_finalizes_closing_brace_for_custom_visitors() {
     assert!(from_str::<OnePair>(r#"{"a":1"#).is_err());
     assert!(from_str::<OnePair>(r#"{"a":1,"b":2}"#).is_err());
     assert!(from_str::<KeyOnly>(r#"{"a":1}"#).is_err());
+    assert!(from_str::<KeyOnly>(r#"{"a":}"#).is_err());
     assert_eq!(
         from_str::<Vec<OnePair>>(r#"[{"a":1},{"b":2}]"#)
             .unwrap()
@@ -245,4 +249,56 @@ fn integer_paths_agree_for_values_that_fit_i128_but_not_i64() {
 
     assert!(from_value::<i64>(json!(u64::MAX)).is_err());
     assert!(from_value::<i128>(json!(1.0)).is_err());
+}
+
+#[test]
+fn raw_compact_paths_honor_collection_number_and_string_limits() {
+    let tight_collection = Limits::DEFAULT.max_collection(1);
+    assert!(from_str_with::<RawJson<'_>>("[1,2]", tight_collection).is_err());
+    assert!(from_str_with::<RawJson<'_>>("[1, 2]", tight_collection).is_err());
+    assert!(from_str_with::<RawJson<'_>>("[1]", tight_collection).is_ok());
+
+    let tight_number = Limits::DEFAULT.max_number(1);
+    assert!(from_str_with::<RawJson<'_>>("[123]", tight_number).is_err());
+    assert!(from_str_with::<RawJson<'_>>("[1]", tight_number).is_ok());
+
+    let tight_string = Limits::DEFAULT.max_string(2);
+    assert!(from_str_with::<RawJson<'_>>(r#"[{"x":"long"}]"#, tight_string).is_err());
+    assert!(from_str_with::<RawJson<'_>>(r#"[{"x":"ab"}]"#, tight_string).is_ok());
+}
+
+#[test]
+fn string_limit_is_the_source_payload_before_allocation() {
+    let one = Limits::DEFAULT.max_string(1);
+    assert!(from_str_with::<String>(r#""\u0061""#, one).is_err());
+    assert!(from_str_with::<RawJson<'_>>(r#""\u0061""#, one).is_err());
+    assert!(from_str_with::<String>(r#""a""#, one).is_ok());
+    assert_eq!(from_str_with::<String>(r#""a""#, one).unwrap(), "a");
+}
+
+#[test]
+fn struct_keys_use_the_identifier_path_and_maps_keep_numeric_keys() {
+    #[derive(Debug, DeserializeDerive, PartialEq)]
+    struct Named {
+        method: String,
+        limit: u64,
+    }
+
+    assert_eq!(
+        from_str::<Named>(r#"{ "method" : "ping" , "limit" : 7 }"#).unwrap(),
+        Named {
+            method: "ping".into(),
+            limit: 7,
+        }
+    );
+    assert_eq!(
+        from_str::<std::collections::HashMap<u64, bool>>(r#"{"1":true,"2":false}"#).unwrap(),
+        [(1, true), (2, false)].into_iter().collect()
+    );
+}
+
+#[test]
+fn deserializer_constructor_enforces_max_input() {
+    let mut deserializer = JsonDeserializer::from_str_with("{}", Limits::DEFAULT.max_input(1));
+    assert!(blazingly_json::Value::deserialize(&mut deserializer).is_err());
 }

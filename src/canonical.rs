@@ -2,6 +2,8 @@
 // show a material protocol-path regression when LLVM does not inline them.
 #![allow(clippy::inline_always)]
 
+use crate::Limits;
+
 /// A zero-allocation recognizer for one expected compact JSON layout.
 ///
 /// **Canonical here means the frequent on-the-wire form of a message**, not
@@ -15,6 +17,8 @@
 #[derive(Clone, Copy, Debug)]
 pub struct CanonicalScanner<'a> {
     remaining: &'a str,
+    limits: Limits,
+    depth: usize,
 }
 
 /// A zero-allocation expected-layout recognizer over raw bytes.
@@ -31,6 +35,8 @@ pub struct CanonicalScanner<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct CanonicalBytesScanner<'a> {
     remaining: &'a [u8],
+    limits: Limits,
+    depth: usize,
 }
 
 impl<'a> CanonicalScanner<'a> {
@@ -38,7 +44,18 @@ impl<'a> CanonicalScanner<'a> {
     #[must_use]
     #[inline(always)]
     pub const fn new(input: &'a str) -> Self {
-        Self { remaining: input }
+        Self::new_with(input, Limits::DEFAULT)
+    }
+
+    /// Starts matching with an explicit limit budget.
+    #[must_use]
+    #[inline(always)]
+    pub const fn new_with(input: &'a str, limits: Limits) -> Self {
+        Self {
+            remaining: input,
+            limits,
+            depth: 0,
+        }
     }
 
     /// Consumes an exact string fragment.
@@ -66,6 +83,7 @@ impl<'a> CanonicalScanner<'a> {
         {
             return None;
         }
+        self.check_string(value.len())?;
         self.remaining = &input[end + 1..];
         Some(value)
     }
@@ -93,6 +111,7 @@ impl<'a> CanonicalScanner<'a> {
                 .checked_add(u64::from(digit - b'0'))?;
             length += 1;
         }
+        self.check_number(length)?;
         self.remaining = &self.remaining[length..];
         Some(value)
     }
@@ -111,6 +130,13 @@ impl<'a> CanonicalScanner<'a> {
             self.remaining = saved;
             return None;
         };
+        if self
+            .check_number(saved.len().saturating_sub(self.remaining.len()))
+            .is_none()
+        {
+            self.remaining = saved;
+            return None;
+        }
         if negative {
             if magnitude == (i64::MAX as u64) + 1 {
                 Some(i64::MIN)
@@ -142,6 +168,190 @@ impl<'a> CanonicalScanner<'a> {
         }
     }
 
+    /// Skips space, tab, CR, and LF.
+    #[inline(always)]
+    pub fn skip_ws(&mut self) {
+        let bytes = self.remaining.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\n' | b'\r') {
+            index += 1;
+        }
+        if index != 0 {
+            self.remaining = &self.remaining[index..];
+        }
+    }
+
+    /// Restores a previous [`Self::remaining`] snapshot.
+    #[inline(always)]
+    pub fn restore(&mut self, remaining: &'a str) {
+        self.remaining = remaining;
+    }
+
+    /// Captures input position and nesting so a failed compact try can rewind.
+    #[must_use]
+    #[inline(always)]
+    pub const fn mark(&self) -> (&'a str, usize) {
+        (self.remaining, self.depth)
+    }
+
+    /// Restores [`Self::mark`].
+    #[inline(always)]
+    pub fn rewind(&mut self, mark: (&'a str, usize)) {
+        self.remaining = mark.0;
+        self.depth = mark.1;
+    }
+
+    /// Rejects an object or array that exceeded `max_collection`.
+    #[must_use]
+    #[inline(always)]
+    pub fn check_members(&self, count: usize) -> Option<()> {
+        (count <= self.limits.max_collection).then_some(())
+    }
+
+    /// Next raw byte, without skipping whitespace.
+    #[must_use]
+    #[inline(always)]
+    pub fn peek_byte(&self) -> Option<u8> {
+        self.remaining.as_bytes().first().copied()
+    }
+
+    /// Enters one array or object. Fails when `max_depth` is exhausted.
+    #[inline(always)]
+    pub fn enter(&mut self) -> Option<()> {
+        if self.depth >= self.limits.max_depth {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
+    /// Leaves the current array or object.
+    #[inline(always)]
+    pub fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    #[inline(always)]
+    fn check_string(&self, len: usize) -> Option<()> {
+        (len <= self.limits.max_string).then_some(())
+    }
+
+    #[inline(always)]
+    fn check_number(&self, len: usize) -> Option<()> {
+        (len <= self.limits.max_number).then_some(())
+    }
+
+    /// Skips one `key: value` member, including escaped strings and nesting.
+    #[inline(always)]
+    pub fn skip_member(&mut self) -> Option<()> {
+        self.skip_ws();
+        self.skip_string()?;
+        self.skip_ws();
+        self.literal(":")?;
+        self.skip_value()
+    }
+
+    /// Skips one JSON value using the same budgets as the general parser.
+    #[inline(always)]
+    pub fn skip_value(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.peek_byte()? {
+            b'"' => self.skip_string(),
+            b't' => self.literal("true"),
+            b'f' => self.literal("false"),
+            b'n' => self.literal("null"),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            b'{' => self.skip_object(),
+            b'[' => self.skip_array(),
+            _ => None,
+        }
+    }
+
+    fn skip_string(&mut self) -> Option<()> {
+        let input = self.remaining.strip_prefix('"')?;
+        let bytes = input.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'"' => {
+                    self.check_string(index)?;
+                    self.remaining = &input[index + 1..];
+                    return Some(());
+                }
+                b'\\' => {
+                    index += 1;
+                    if index >= bytes.len() {
+                        return None;
+                    }
+                    index += 1;
+                }
+                byte if byte < 0x20 => return None,
+                _ => index += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        let bytes = self.remaining.as_bytes();
+        let end = compact_number_end(bytes, 0)?;
+        self.check_number(end)?;
+        self.remaining = &self.remaining[end..];
+        Some(())
+    }
+
+    fn skip_object(&mut self) -> Option<()> {
+        self.literal("{")?;
+        self.enter()?;
+        self.skip_ws();
+        if self.literal("}").is_some() {
+            self.leave();
+            return Some(());
+        }
+        let mut members = 0usize;
+        loop {
+            self.skip_member()?;
+            members += 1;
+            self.check_members(members)?;
+            self.skip_ws();
+            if self.literal("}").is_some() {
+                self.leave();
+                return Some(());
+            }
+            self.literal(",")?;
+            self.skip_ws();
+            if self.peek_byte() == Some(b'}') {
+                return None;
+            }
+        }
+    }
+
+    fn skip_array(&mut self) -> Option<()> {
+        self.literal("[")?;
+        self.enter()?;
+        self.skip_ws();
+        if self.literal("]").is_some() {
+            self.leave();
+            return Some(());
+        }
+        let mut members = 0usize;
+        loop {
+            self.skip_value()?;
+            members += 1;
+            self.check_members(members)?;
+            self.skip_ws();
+            if self.literal("]").is_some() {
+                self.leave();
+                return Some(());
+            }
+            self.literal(",")?;
+            self.skip_ws();
+            if self.peek_byte() == Some(b']') {
+                return None;
+            }
+        }
+    }
+
     /// Returns the unmatched suffix.
     #[must_use]
     #[inline(always)]
@@ -162,7 +372,18 @@ impl<'a> CanonicalBytesScanner<'a> {
     #[must_use]
     #[inline(always)]
     pub const fn new(input: &'a [u8]) -> Self {
-        Self { remaining: input }
+        Self::new_with(input, Limits::DEFAULT)
+    }
+
+    /// Starts matching with an explicit limit budget.
+    #[must_use]
+    #[inline(always)]
+    pub const fn new_with(input: &'a [u8], limits: Limits) -> Self {
+        Self {
+            remaining: input,
+            limits,
+            depth: 0,
+        }
     }
 
     /// Consumes an exact ASCII JSON fragment.
@@ -182,6 +403,7 @@ impl<'a> CanonicalBytesScanner<'a> {
             return None;
         }
         let value = std::str::from_utf8(value).ok()?;
+        self.check_string(value.len())?;
         self.remaining = &input[end + 1..];
         Some(value)
     }
@@ -202,6 +424,7 @@ impl<'a> CanonicalBytesScanner<'a> {
         {
             return None;
         }
+        self.check_string(value.len())?;
         self.remaining = &input[end + 1..];
         Some(value)
     }
@@ -228,6 +451,7 @@ impl<'a> CanonicalBytesScanner<'a> {
                 .checked_add(u64::from(digit - b'0'))?;
             length += 1;
         }
+        self.check_number(length)?;
         self.remaining = &self.remaining[length..];
         Some(value)
     }
@@ -246,6 +470,13 @@ impl<'a> CanonicalBytesScanner<'a> {
             self.remaining = saved;
             return None;
         };
+        if self
+            .check_number(saved.len().saturating_sub(self.remaining.len()))
+            .is_none()
+        {
+            self.remaining = saved;
+            return None;
+        }
         if negative {
             if magnitude == (i64::MAX as u64) + 1 {
                 Some(i64::MIN)
@@ -277,6 +508,189 @@ impl<'a> CanonicalBytesScanner<'a> {
         }
     }
 
+    /// Skips space, tab, CR, and LF.
+    #[inline(always)]
+    pub fn skip_ws(&mut self) {
+        let mut index = 0;
+        while index < self.remaining.len()
+            && matches!(self.remaining[index], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            index += 1;
+        }
+        if index != 0 {
+            self.remaining = &self.remaining[index..];
+        }
+    }
+
+    /// Restores a previous [`Self::remaining`] snapshot.
+    #[inline(always)]
+    pub fn restore(&mut self, remaining: &'a [u8]) {
+        self.remaining = remaining;
+    }
+
+    /// Captures input position and nesting so a failed compact try can rewind.
+    #[must_use]
+    #[inline(always)]
+    pub const fn mark(&self) -> (&'a [u8], usize) {
+        (self.remaining, self.depth)
+    }
+
+    /// Restores [`Self::mark`].
+    #[inline(always)]
+    pub fn rewind(&mut self, mark: (&'a [u8], usize)) {
+        self.remaining = mark.0;
+        self.depth = mark.1;
+    }
+
+    /// Next raw byte, without skipping whitespace.
+    #[must_use]
+    #[inline(always)]
+    pub fn peek_byte(&self) -> Option<u8> {
+        self.remaining.first().copied()
+    }
+
+    /// Enters one array or object. Fails when `max_depth` is exhausted.
+    #[inline(always)]
+    pub fn enter(&mut self) -> Option<()> {
+        if self.depth >= self.limits.max_depth {
+            return None;
+        }
+        self.depth += 1;
+        Some(())
+    }
+
+    /// Leaves the current array or object.
+    #[inline(always)]
+    pub fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Rejects an object or array that exceeded `max_collection`.
+    #[must_use]
+    #[inline(always)]
+    pub fn check_members(&self, count: usize) -> Option<()> {
+        (count <= self.limits.max_collection).then_some(())
+    }
+
+    #[inline(always)]
+    fn check_string(&self, len: usize) -> Option<()> {
+        (len <= self.limits.max_string).then_some(())
+    }
+
+    #[inline(always)]
+    fn check_number(&self, len: usize) -> Option<()> {
+        (len <= self.limits.max_number).then_some(())
+    }
+
+    /// Skips one `key: value` member, including escaped strings and nesting.
+    #[inline(always)]
+    pub fn skip_member(&mut self) -> Option<()> {
+        self.skip_ws();
+        self.skip_string()?;
+        self.skip_ws();
+        self.literal(":")?;
+        self.skip_value()
+    }
+
+    /// Skips one JSON value using the same budgets as the general parser.
+    #[inline(always)]
+    pub fn skip_value(&mut self) -> Option<()> {
+        self.skip_ws();
+        match self.peek_byte()? {
+            b'"' => self.skip_string(),
+            b't' => self.literal("true"),
+            b'f' => self.literal("false"),
+            b'n' => self.literal("null"),
+            b'-' | b'0'..=b'9' => self.skip_number(),
+            b'{' => self.skip_object(),
+            b'[' => self.skip_array(),
+            _ => None,
+        }
+    }
+
+    fn skip_string(&mut self) -> Option<()> {
+        let input = self.remaining.strip_prefix(b"\"")?;
+        let mut index = 0;
+        while index < input.len() {
+            match input[index] {
+                b'"' => {
+                    self.check_string(index)?;
+                    self.remaining = &input[index + 1..];
+                    return Some(());
+                }
+                b'\\' => {
+                    index += 1;
+                    if index >= input.len() {
+                        return None;
+                    }
+                    index += 1;
+                }
+                byte if byte < 0x20 => return None,
+                _ => index += 1,
+            }
+        }
+        None
+    }
+
+    fn skip_number(&mut self) -> Option<()> {
+        let end = compact_number_end(self.remaining, 0)?;
+        self.check_number(end)?;
+        self.remaining = &self.remaining[end..];
+        Some(())
+    }
+
+    fn skip_object(&mut self) -> Option<()> {
+        self.literal("{")?;
+        self.enter()?;
+        self.skip_ws();
+        if self.literal("}").is_some() {
+            self.leave();
+            return Some(());
+        }
+        let mut members = 0usize;
+        loop {
+            self.skip_member()?;
+            members += 1;
+            self.check_members(members)?;
+            self.skip_ws();
+            if self.literal("}").is_some() {
+                self.leave();
+                return Some(());
+            }
+            self.literal(",")?;
+            self.skip_ws();
+            if self.peek_byte() == Some(b'}') {
+                return None;
+            }
+        }
+    }
+
+    fn skip_array(&mut self) -> Option<()> {
+        self.literal("[")?;
+        self.enter()?;
+        self.skip_ws();
+        if self.literal("]").is_some() {
+            self.leave();
+            return Some(());
+        }
+        let mut members = 0usize;
+        loop {
+            self.skip_value()?;
+            members += 1;
+            self.check_members(members)?;
+            self.skip_ws();
+            if self.literal("]").is_some() {
+                self.leave();
+                return Some(());
+            }
+            self.literal(",")?;
+            self.skip_ws();
+            if self.peek_byte() == Some(b']') {
+                return None;
+            }
+        }
+    }
+
     /// Returns the unmatched suffix.
     #[must_use]
     #[inline(always)]
@@ -290,4 +704,53 @@ impl<'a> CanonicalBytesScanner<'a> {
     pub const fn is_finished(&self) -> bool {
         self.remaining.is_empty()
     }
+}
+
+fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+
+    match bytes.get(index).copied()? {
+        b'0' => {
+            index += 1;
+            if bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+        }
+        b'1'..=b'9' => {
+            index += 1;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+        }
+        _ => return None,
+    }
+
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == fraction_start {
+            return None;
+        }
+    }
+
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent_start {
+            return None;
+        }
+    }
+
+    Some(index)
 }

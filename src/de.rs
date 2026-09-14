@@ -2,7 +2,7 @@ use crate::raw::RAW_JSON_TOKEN;
 use crate::raw_value::RAW_VALUE_TOKEN;
 use crate::swar::find_string_special;
 use crate::{Error, Limits, Result};
-use serde::de::value::BorrowedStrDeserializer;
+use serde::de::value::{BorrowedStrDeserializer, StringDeserializer};
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
     Visitor,
@@ -106,6 +106,13 @@ fn compact_scalar_end(bytes: &[u8], start: usize) -> Option<usize> {
         b'n' if bytes.get(start..start + 4) == Some(b"null") => Some(start + 4),
         _ => None,
     }
+}
+
+#[inline]
+const fn compact_raw_allowed(limits: &Limits) -> bool {
+    limits.max_string == usize::MAX
+        && limits.max_number == usize::MAX
+        && limits.max_collection == usize::MAX
 }
 
 #[inline]
@@ -418,6 +425,25 @@ impl<'de> Field<'_, 'de> {
         self.deserializer.value_pending = false;
         visit_object(self.deserializer, visitor)
     }
+
+    /// Reads JSON `null` as `None` and otherwise applies `read`.
+    ///
+    /// Used by generated `JsonObject` codecs so a present null is distinct
+    /// from an absent field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed JSON or when `read` fails.
+    #[inline]
+    pub fn optional<T>(self, read: impl FnOnce(Self) -> Result<T>) -> Result<Option<T>> {
+        if self.deserializer.peek() == Some(b'n') {
+            self.deserializer.value_pending = false;
+            self.deserializer.parse_literal(b"null")?;
+            Ok(None)
+        } else {
+            read(self).map(Some)
+        }
+    }
 }
 
 #[inline]
@@ -520,6 +546,8 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    /// `max_string` counts source payload bytes between the quotes, before
+    /// escape decoding. Materialize, skip, and raw capture all use this unit.
     fn check_string_len(&self, len: usize) -> Result<()> {
         if len > self.limits.max_string {
             Err(self.limit_err("string exceeds configured limit"))
@@ -565,6 +593,7 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn expect_byte(&mut self, expected: u8) -> Result<()> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
         if self.input.get(self.index) == Some(&expected) {
             self.index += 1;
@@ -603,6 +632,7 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn parse_literal(&mut self, literal: &[u8]) -> Result<()> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
         let end = self.index.saturating_add(literal.len());
         if self.input.get(self.index..end) == Some(literal) {
@@ -629,6 +659,7 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn parse_string(&mut self) -> Result<Cow<'de, str>> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
         if self.input.get(self.index) != Some(&b'"') {
             return Err(self.error("expected a string"));
@@ -667,6 +698,10 @@ impl<'de> Deserializer<'de> {
         // sequences only shrink), so the output never reallocates. A quote
         // preceded by an odd backslash run is escaped; runs before distinct
         // candidates are disjoint, keeping the scan linear.
+        //
+        // `max_string` is the source payload between quotes. Checking it
+        // before allocation keeps materialize, skip, and raw on the same
+        // unit and rejects oversize tokens before they become a `String`.
         let rest = &self.input[self.index..];
         let mut probe = 0;
         let estimated = loop {
@@ -683,7 +718,9 @@ impl<'de> Deserializer<'de> {
             }
             probe = pos + 1;
         };
-        let mut output = String::with_capacity(prefix.len() + estimated);
+        let encoded_len = prefix.len().saturating_add(estimated);
+        self.check_string_len(encoded_len)?;
+        let mut output = String::with_capacity(encoded_len);
         output.push_str(prefix);
 
         loop {
@@ -697,7 +734,6 @@ impl<'de> Deserializer<'de> {
             }
             match self.input[self.index] {
                 b'"' => {
-                    self.check_string_len(output.len())?;
                     self.index += 1;
                     return Ok(Cow::Owned(output));
                 }
@@ -810,6 +846,7 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn skip_value(&mut self) -> Result<()> {
+        self.ensure_input_limit()?;
         self.utf8_source()?;
         self.skip_whitespace();
         self.skip_value_at()
@@ -918,14 +955,22 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn capture_raw(&mut self) -> Result<&'de str> {
+        self.ensure_input_limit()?;
         self.utf8_source()?;
         self.skip_whitespace();
         let start = self.index;
         let remaining_depth = self.limits.max_depth.saturating_sub(self.depth);
-        if let Some(end) = compact_number_array_end(self.input, start, remaining_depth)
-            .or_else(|| compact_flat_object_array_end(self.input, start, remaining_depth))
-        {
-            self.index = end;
+        // Compact recognizers only see remaining depth. When the caller set a
+        // finite string, number, or collection budget, use the general parser
+        // so `[1,2]` and `[1, 2]` are rejected the same way.
+        if compact_raw_allowed(&self.limits) {
+            if let Some(end) = compact_number_array_end(self.input, start, remaining_depth)
+                .or_else(|| compact_flat_object_array_end(self.input, start, remaining_depth))
+            {
+                self.index = end;
+            } else {
+                self.skip_value_at()?;
+            }
         } else {
             self.skip_value_at()?;
         }
@@ -1015,6 +1060,7 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn parse_number(&mut self) -> Result<ParsedNumber<'de>> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
         let start = self.index;
         let negative = self.input.get(self.index) == Some(&b'-');
@@ -1086,7 +1132,9 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn parse_u64_value(&mut self) -> Result<u64> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
+        let start = self.index;
         let first = self
             .input
             .get(self.index)
@@ -1118,12 +1166,15 @@ impl<'de> Deserializer<'de> {
         if matches!(self.input.get(self.index), Some(b'.' | b'e' | b'E')) {
             return Err(self.error("expected an unsigned integer"));
         }
+        self.check_number_len(self.index.saturating_sub(start))?;
         Ok(value)
     }
 
     #[inline]
     fn parse_i64_value(&mut self) -> Result<i64> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
+        let start = self.index;
         let negative = self.input.get(self.index) == Some(&b'-');
         if negative {
             self.index += 1;
@@ -1155,6 +1206,7 @@ impl<'de> Deserializer<'de> {
             return Err(self.error("expected an integer"));
         }
 
+        self.check_number_len(self.index.saturating_sub(start))?;
         if negative {
             if magnitude == (i64::MAX as u64) + 1 {
                 Ok(i64::MIN)
@@ -1170,6 +1222,7 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn numeric_start(&mut self) -> Result<usize> {
+        self.ensure_input_limit()?;
         self.skip_whitespace();
         let start = self.index;
         let unsigned_start = if self.input.get(start) == Some(&b'-') {
@@ -1206,6 +1259,7 @@ impl<'de> Deserializer<'de> {
             )
             .map_err(|_| self.error("number is out of range"))?;
         self.index = start + consumed;
+        self.check_number_len(consumed)?;
         if value.is_finite() {
             Ok(value)
         } else {
@@ -1223,6 +1277,7 @@ impl<'de> Deserializer<'de> {
             )
             .map_err(|_| self.error("number is out of range"))?;
         self.index = start + consumed;
+        self.check_number_len(consumed)?;
         if value.is_finite() {
             Ok(value)
         } else {
@@ -1560,18 +1615,24 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         self.expect_byte(b'{')?;
         self.enter()?;
-        let value = visitor.visit_map(SliceMapAccess {
+        let mut access = SliceMapAccess {
             deserializer: self,
             first: true,
             finished: false,
             value_pending: false,
             count: 0,
-        });
+        };
+        let value = visitor.visit_map(&mut access);
+        let pending = if access.value_pending {
+            Err(access.deserializer.error("object value was not consumed"))
+        } else {
+            Ok(())
+        };
         let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
         self.leave();
-        match (value, end) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) | (_, Err(error)) => Err(error),
+        match (value, pending, end) {
+            (Ok(value), Ok(()), Ok(())) => Ok(value),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
         }
     }
 
@@ -1582,7 +1643,27 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        self.deserialize_map(visitor)
+        self.expect_byte(b'{')?;
+        self.enter()?;
+        let mut access = StructMapAccess {
+            deserializer: self,
+            first: true,
+            finished: false,
+            value_pending: false,
+            count: 0,
+        };
+        let value = visitor.visit_map(&mut access);
+        let pending = if access.value_pending {
+            Err(access.deserializer.error("object value was not consumed"))
+        } else {
+            Ok(())
+        };
+        let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
+        self.leave();
+        match (value, pending, end) {
+            (Ok(value), Ok(()), Ok(())) => Ok(value),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+        }
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -1709,6 +1790,61 @@ impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
         self.deserializer.expect_byte(b':')?;
         self.value_pending = true;
         seed.deserialize(KeyDeserializer { key }).map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        if !self.value_pending {
+            return Err(self.deserializer.error("object key was not consumed"));
+        }
+        self.value_pending = false;
+        seed.deserialize(&mut *self.deserializer)
+    }
+}
+
+struct StructMapAccess<'a, 'de> {
+    deserializer: &'a mut Deserializer<'de>,
+    first: bool,
+    finished: bool,
+    value_pending: bool,
+    count: usize,
+}
+
+impl<'de> MapAccess<'de> for StructMapAccess<'_, 'de> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        if self.finished {
+            return Ok(None);
+        }
+        if self.value_pending {
+            return Err(self.deserializer.error("object value was not consumed"));
+        }
+        self.deserializer.skip_whitespace();
+        if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
+            self.finished = true;
+            return Ok(None);
+        }
+        if !self.first {
+            self.deserializer.expect_byte(b',')?;
+            self.deserializer.skip_whitespace();
+            if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
+                return Err(self.deserializer.error("trailing comma in object"));
+            }
+        }
+        self.first = false;
+        self.count += 1;
+        self.deserializer.check_collection(self.count)?;
+        let key = self.deserializer.parse_string()?;
+        self.deserializer.expect_byte(b':')?;
+        self.value_pending = true;
+        match key {
+            Cow::Borrowed(key) => seed
+                .deserialize(BorrowedStrDeserializer::<Error>::new(key))
+                .map(Some),
+            Cow::Owned(key) => seed
+                .deserialize(StringDeserializer::<Error>::new(key))
+                .map(Some),
+        }
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {

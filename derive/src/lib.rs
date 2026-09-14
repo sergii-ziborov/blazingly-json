@@ -4,11 +4,16 @@
 //! Supported field attributes: `rename`, `alias`, `default`, `borrow`, `skip`,
 //! `skip_deserializing`, `skip_serializing`.
 //!
+//! Extra `blazingly` field attributes: `nested` (require a nested
+//! `JsonObject`) and `serde` (force the Serde fallback).
+//!
 //! Any other `serde` or `blazingly` attribute is a compile error.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use syn::meta::ParseNestedMeta;
 use syn::{
     parse_macro_input, Attribute, Data, DeriveInput, Error, Fields, GenericParam, Generics, Ident,
@@ -24,6 +29,17 @@ const FIELD_SERDE: &[&str] = &[
     "skip",
     "skip_deserializing",
     "skip_serializing",
+];
+const FIELD_BLAZINGLY: &[&str] = &[
+    "rename",
+    "alias",
+    "default",
+    "borrow",
+    "skip",
+    "skip_deserializing",
+    "skip_serializing",
+    "nested",
+    "serde",
 ];
 
 #[proc_macro_derive(JsonObject, attributes(serde, blazingly))]
@@ -68,6 +84,7 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
             "JsonObject supports at most 64 fields so duplicates can use a bit mask",
         ));
     }
+    check_key_collisions(&fields)?;
 
     let lifetime = single_lifetime(&input.generics)?;
     let ident = &input.ident;
@@ -77,8 +94,8 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
     let extra_lifetime = extra_lifetime.then(|| quote!(<#de_lifetime>));
 
     let decode = decode_object_fn(&fields, container.deny_unknown, &de_lifetime);
-    let recognize_str = recognize_fn(&fields, true, &de_lifetime);
-    let recognize_slice = recognize_fn(&fields, false, &de_lifetime);
+    let recognize_str = recognize_fn(&fields, true, &de_lifetime, container.deny_unknown);
+    let recognize_slice = recognize_fn(&fields, false, &de_lifetime, container.deny_unknown);
     let encode = encode_fn(&fields);
 
     Ok(quote! {
@@ -115,6 +132,23 @@ fn single_lifetime(generics: &Generics) -> Result<Option<Lifetime>> {
         }
     }
     Ok(first)
+}
+
+fn check_key_collisions(fields: &[ParsedField]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for field in fields {
+        let mut names = vec![&field.key];
+        names.extend(field.aliases.iter());
+        for name in names {
+            if !seen.insert(name) {
+                return Err(Error::new_spanned(
+                    &field.ident,
+                    format!("duplicate JSON object key `{name}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -170,6 +204,29 @@ fn to_camel(ident: &str, pascal: bool) -> String {
     out
 }
 
+/// JSON-encodes a string including the surrounding quotes.
+fn json_encode_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", ch as u32);
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[derive(Default)]
 struct ContainerAttrs {
     deny_unknown: bool,
@@ -185,12 +242,15 @@ struct FieldAttrs {
     skip: bool,
     skip_de: bool,
     skip_ser: bool,
+    nested: bool,
+    serde: bool,
 }
 
 struct ParsedField {
     ident: Ident,
     ty: Type,
     key: String,
+    key_json: String,
     aliases: Vec<String>,
     optional: bool,
     default: TokenStream2,
@@ -261,18 +321,22 @@ fn parsed_field(field: &syn::Field, rename_all: Option<RenameAll>) -> Result<Par
         .clone()
         .ok_or_else(|| Error::new_spanned(field, "expected a named field"))?;
     let attrs = parse_field_attrs(&field.attrs)?;
+    if attrs.nested && attrs.serde {
+        return Err(Error::new_spanned(
+            field,
+            "#[blazingly(nested)] and #[blazingly(serde)] cannot be combined",
+        ));
+    }
     let key = attrs.rename.clone().unwrap_or_else(|| match rename_all {
         Some(rule) => rule.apply(&ident.to_string()),
         None => ident.to_string(),
     });
     let (optional, inner) = unwrap_option(&field.ty);
-    let kind = classify(inner);
+    let kind = classify(inner, attrs.nested, attrs.serde)?;
     let skip_de = attrs.skip || attrs.skip_de;
-    let default = if skip_de {
-        quote!(::core::default::Default::default())
-    } else if let Some(path) = attrs.default_path {
+    let default = if let Some(path) = attrs.default_path {
         quote!(#path())
-    } else if attrs.default || optional {
+    } else if attrs.default || optional || skip_de {
         quote!(::core::default::Default::default())
     } else {
         quote!()
@@ -280,6 +344,7 @@ fn parsed_field(field: &syn::Field, rename_all: Option<RenameAll>) -> Result<Par
     Ok(ParsedField {
         ident,
         ty: field.ty.clone(),
+        key_json: json_encode_string(&key),
         key,
         aliases: attrs.aliases,
         optional,
@@ -293,19 +358,25 @@ fn parsed_field(field: &syn::Field, rename_all: Option<RenameAll>) -> Result<Par
 fn parse_field_attrs(attrs: &[Attribute]) -> Result<FieldAttrs> {
     let mut out = FieldAttrs::default();
     for attr in attrs {
-        if attr.path().is_ident("serde") || attr.path().is_ident("blazingly") {
-            attr.parse_nested_meta(|meta| parse_field_meta(&mut out, &meta))?;
+        if attr.path().is_ident("serde") {
+            attr.parse_nested_meta(|meta| parse_field_meta(&mut out, &meta, FIELD_SERDE))?;
+        } else if attr.path().is_ident("blazingly") {
+            attr.parse_nested_meta(|meta| parse_field_meta(&mut out, &meta, FIELD_BLAZINGLY))?;
         }
     }
     Ok(out)
 }
 
-fn parse_field_meta(out: &mut FieldAttrs, meta: &ParseNestedMeta<'_>) -> Result<()> {
+fn parse_field_meta(
+    out: &mut FieldAttrs,
+    meta: &ParseNestedMeta<'_>,
+    allowed: &[&str],
+) -> Result<()> {
     let name = ident_name(&meta.path)?;
-    if !FIELD_SERDE.contains(&name.as_str()) {
+    if !allowed.contains(&name.as_str()) {
         return Err(meta.error(format!(
-            "blazingly-json does not support #[serde({name})]; supported field attributes: {}",
-            FIELD_SERDE.join(", ")
+            "blazingly-json does not support #[serde/blazingly({name})]; supported field attributes: {}",
+            allowed.join(", ")
         )));
     }
     match name.as_str() {
@@ -326,6 +397,8 @@ fn parse_field_meta(out: &mut FieldAttrs, meta: &ParseNestedMeta<'_>) -> Result<
         "skip" => out.skip = true,
         "skip_deserializing" => out.skip_de = true,
         "skip_serializing" => out.skip_ser = true,
+        "nested" => out.nested = true,
+        "serde" => out.serde = true,
         _ => {}
     }
     Ok(())
@@ -337,13 +410,22 @@ fn ident_name(path: &syn::Path) -> Result<String> {
         .ok_or_else(|| Error::new_spanned(path, "unsupported attribute path"))
 }
 
+fn peel(ty: &Type) -> &Type {
+    match ty {
+        Type::Group(group) => peel(&group.elem),
+        Type::Paren(paren) => peel(&paren.elem),
+        other => other,
+    }
+}
+
 fn unwrap_option(ty: &Type) -> (bool, &Type) {
+    let ty = peel(ty);
     if let Type::Path(path) = ty {
         if let Some(seg) = path.path.segments.last() {
             if seg.ident == "Option" {
                 if let syn::PathArguments::AngleBracketed(args) = &seg.arguments {
                     if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
-                        return (true, inner);
+                        return (true, peel(inner));
                     }
                 }
             }
@@ -352,17 +434,44 @@ fn unwrap_option(ty: &Type) -> (bool, &Type) {
     (false, ty)
 }
 
-fn classify(ty: &Type) -> FieldKind {
-    if matches!(ty, Type::Reference(_)) {
-        return FieldKind::Str;
+fn last_ident(ty: &Type) -> Option<&Ident> {
+    match peel(ty) {
+        Type::Path(path) => path.path.segments.last().map(|seg| &seg.ident),
+        _ => None,
+    }
+}
+
+fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
+    if nested {
+        return Ok(FieldKind::Object);
+    }
+    if serde {
+        return Ok(FieldKind::Deserialize);
+    }
+    let ty = peel(ty);
+    if let Type::Reference(reference) = ty {
+        return match last_ident(&reference.elem)
+            .map(ToString::to_string)
+            .as_deref()
+        {
+            Some("str") => Ok(FieldKind::Str),
+            Some("RawValue") => Ok(FieldKind::Deserialize),
+            _ => Err(Error::new_spanned(
+                ty,
+                "JsonObject only borrows `&str`; use `String`, `Cow<str>`, or #[blazingly(serde)]",
+            )),
+        };
     }
     let Type::Path(path) = ty else {
-        return FieldKind::Deserialize;
+        return Err(Error::new_spanned(
+            ty,
+            "JsonObject does not support this field type; use #[blazingly(serde)] or #[blazingly(nested)]",
+        ));
     };
     let Some(seg) = path.path.segments.last() else {
-        return FieldKind::Deserialize;
+        return Err(Error::new_spanned(ty, "expected a named field type"));
     };
-    match seg.ident.to_string().as_str() {
+    Ok(match seg.ident.to_string().as_str() {
         "bool" => FieldKind::Bool,
         "u64" => FieldKind::U64,
         "i64" => FieldKind::I64,
@@ -374,15 +483,20 @@ fn classify(ty: &Type) -> FieldKind {
             FieldKind::Deserialize
         }
         _ => FieldKind::Object,
-    }
+    })
 }
 
 fn exact_capable(field: &ParsedField) -> bool {
-    !field.skip_de
-        && matches!(
-            field.kind,
-            FieldKind::Bool | FieldKind::U64 | FieldKind::I64 | FieldKind::Str | FieldKind::Object
-        )
+    matches!(
+        field.kind,
+        FieldKind::Bool
+            | FieldKind::U64
+            | FieldKind::I64
+            | FieldKind::Str
+            | FieldKind::String
+            | FieldKind::CowStr
+            | FieldKind::Object
+    )
 }
 
 fn decode_object_fn(
@@ -418,9 +532,7 @@ fn decode_object_fn(
                 #var = Some(#read);
             }
         });
-        if field.optional {
-            construct.push(quote! { #ident: #var });
-        } else if !field.default.is_empty() {
+        if field.optional || !field.default.is_empty() {
             let default = &field.default;
             construct.push(quote! { #ident: #var.unwrap_or_else(|| #default) });
         } else {
@@ -453,35 +565,39 @@ fn decode_object_fn(
     }
 }
 
-fn read_value(field: &ParsedField) -> TokenStream2 {
-    let inner = match field.kind {
-        FieldKind::Bool => quote!(field.deserialize::<bool>()?),
-        FieldKind::U64 => quote!(field.deserialize::<u64>()?),
-        FieldKind::I64 => quote!(field.deserialize::<i64>()?),
-        FieldKind::Str => quote! {{
+fn read_required(field: &ParsedField) -> TokenStream2 {
+    match field.kind {
+        FieldKind::Bool => quote!(field.deserialize::<bool>()),
+        FieldKind::U64 => quote!(field.deserialize::<u64>()),
+        FieldKind::I64 => quote!(field.deserialize::<i64>()),
+        FieldKind::Str => quote! {
             match field.string()? {
-                ::std::borrow::Cow::Borrowed(value) => value,
+                ::std::borrow::Cow::Borrowed(value) => ::core::result::Result::Ok(value),
                 ::std::borrow::Cow::Owned(_) => {
-                    return Err(blazingly_json::expected_borrowed_string());
+                    ::core::result::Result::Err(blazingly_json::expected_borrowed_string())
                 }
             }
-        }},
-        FieldKind::String => quote!(field.string()?.into_owned()),
-        FieldKind::CowStr => quote!(field.string()?),
-        FieldKind::RawJson => quote!(field.raw()?),
+        },
+        FieldKind::String => quote!(field.string().map(::std::borrow::Cow::into_owned)),
+        FieldKind::CowStr => quote!(field.string()),
+        FieldKind::RawJson => quote!(field.raw()),
         FieldKind::Object => {
             let ty = inner_type(field);
-            quote!(field.object(<#ty as blazingly_json::JsonObject>::decode_object)?)
+            quote!(field.object(<#ty as blazingly_json::JsonObject>::decode_object))
         }
         FieldKind::Deserialize => {
             let ty = inner_type(field);
-            quote!(field.deserialize::<#ty>()?)
+            quote!(field.deserialize::<#ty>())
         }
-    };
+    }
+}
+
+fn read_value(field: &ParsedField) -> TokenStream2 {
+    let inner = read_required(field);
     if field.optional {
-        quote!(#inner)
+        quote!(field.optional(|field| #inner)?)
     } else {
-        inner
+        quote!(#inner?)
     }
 }
 
@@ -490,10 +606,33 @@ fn inner_type(field: &ParsedField) -> TokenStream2 {
     quote!(#inner)
 }
 
+fn recognize_extract(field: &ParsedField, string_scanner: bool) -> TokenStream2 {
+    match field.kind {
+        FieldKind::Bool => quote!(scanner.boolean()?),
+        FieldKind::U64 => quote!(scanner.unsigned()?),
+        FieldKind::I64 => quote!(scanner.signed()?),
+        FieldKind::Str => quote!(scanner.plain_string()?),
+        FieldKind::String => quote!(scanner.plain_string()?.to_owned()),
+        FieldKind::CowStr => quote!(::std::borrow::Cow::Borrowed(scanner.plain_string()?)),
+        FieldKind::Object => {
+            let ty = inner_type(field);
+            if string_scanner {
+                quote!(<#ty as blazingly_json::JsonObject>::recognize_value_str(scanner)?)
+            } else {
+                quote!(<#ty as blazingly_json::JsonObject>::recognize_value_slice(scanner)?)
+            }
+        }
+        FieldKind::RawJson | FieldKind::Deserialize => quote!({
+            return None;
+        }),
+    }
+}
+
 fn recognize_fn(
     fields: &[ParsedField],
     string_scanner: bool,
     de_lifetime: &Lifetime,
+    deny_unknown: bool,
 ) -> TokenStream2 {
     let method = if string_scanner {
         format_ident!("recognize_value_str")
@@ -505,91 +644,215 @@ fn recognize_fn(
     } else {
         quote!(blazingly_json::CanonicalBytesScanner<#de_lifetime>)
     };
-    let active: Vec<_> = fields
+
+    let required_ok = fields
         .iter()
         .filter(|field| !field.skip_de && !field.optional)
-        .collect();
-    if active.is_empty() {
-        let construct = fields.iter().map(|field| {
-            let ident = &field.ident;
-            let default = &field.default;
-            quote!(#ident: #default)
-        });
+        .all(exact_capable);
+    if !required_ok {
         return quote! {
-            fn #method(scanner: &mut #scanner_ty) -> Option<Self> {
-                scanner.literal("{}")?;
-                Some(Self { #(#construct),* })
-            }
-        };
-    }
-    if !active.iter().all(|field| exact_capable(field)) {
-        return quote! {
+            #[allow(clippy::inline_always)]
+            #[inline(always)]
             fn #method(_scanner: &mut #scanner_ty) -> Option<Self> {
                 None
             }
         };
     }
 
-    let mut lits = Vec::new();
-    let mut reads = Vec::new();
-    let mut construct = Vec::new();
-    for (index, field) in active.iter().enumerate() {
-        let ident = &field.ident;
-        let var = format_ident!("rec_{index}");
-        let prefix = if index == 0 {
-            format!("{{\"{}\":", field.key)
-        } else {
-            format!(",\"{}\":", field.key)
-        };
-        lits.push(prefix);
-        reads.push((var.clone(), field.kind, field.optional));
-        construct.push(quote! { #ident: #var });
-    }
-    for field in fields
-        .iter()
-        .filter(|field| field.skip_de || field.optional)
-    {
-        let ident = &field.ident;
-        let default = &field.default;
-        construct.push(quote! { #ident: #default });
-    }
-
-    let mut body = TokenStream2::new();
-    for (index, ((var, kind, optional), lit)) in reads.iter().zip(lits.iter()).enumerate() {
-        let _ = index;
-        let extract = match kind {
-            FieldKind::Bool => quote!(scanner.boolean()?),
-            FieldKind::U64 => quote!(scanner.unsigned()?),
-            FieldKind::I64 => quote!(scanner.signed()?),
-            FieldKind::Str => quote!(scanner.plain_string()?),
-            FieldKind::Object => {
-                let field = &active[reads.iter().position(|(name, _, _)| name == var).unwrap()];
-                let ty = inner_type(field);
-                if string_scanner {
-                    quote!(<#ty as blazingly_json::JsonObject>::recognize_value_str(scanner)?)
-                } else {
-                    quote!(<#ty as blazingly_json::JsonObject>::recognize_value_slice(scanner)?)
-                }
-            }
-            _ => quote!(return None),
-        };
-        let assign = if *optional {
-            quote!(let #var = Some(#extract);)
-        } else {
-            quote!(let #var = #extract;)
-        };
-        body.extend(quote! {
-            scanner.literal(#lit)?;
-            #assign
-        });
-    }
+    let compact = recognize_try(fields, string_scanner, deny_unknown, false);
+    let spaced = recognize_try(fields, string_scanner, deny_unknown, true);
 
     quote! {
+        #[allow(clippy::inline_always)]
+        #[inline(always)]
         fn #method(scanner: &mut #scanner_ty) -> Option<Self> {
-            #body
-            scanner.literal("}")?;
-            Some(Self { #(#construct),* })
+            let compact = |scanner: &mut #scanner_ty| -> Option<Self> {
+                #compact
+            };
+            let spaced = |scanner: &mut #scanner_ty| -> Option<Self> {
+                #spaced
+            };
+            let mark = scanner.mark();
+            compact(scanner).or_else(|| {
+                scanner.rewind(mark);
+                spaced(scanner)
+            })
         }
+    }
+}
+
+fn recognize_try(
+    fields: &[ParsedField],
+    string_scanner: bool,
+    deny_unknown: bool,
+    spaced: bool,
+) -> TokenStream2 {
+    let mut construct = Vec::new();
+    let mut body = TokenStream2::new();
+    let mut rec_index = 0usize;
+    let skip_ws = if spaced {
+        quote!(scanner.skip_ws();)
+    } else {
+        TokenStream2::new()
+    };
+
+    for field in fields {
+        let ident = &field.ident;
+        if field.skip_de || (field.optional && !exact_capable(field)) {
+            let default = &field.default;
+            construct.push(quote! { #ident: #default });
+            continue;
+        }
+
+        let var = format_ident!("rec_{rec_index}");
+        rec_index += 1;
+        let key_json = &field.key_json;
+        let fused_key = format!("{key_json}:");
+        let fused_comma_key = format!(",{key_json}:");
+        let extract = recognize_extract(field, string_scanner);
+
+        if field.optional {
+            let default = &field.default;
+            if spaced {
+                body.extend(quote! {
+                    let saved = scanner.remaining();
+                    scanner.skip_ws();
+                    let matched = if first {
+                        scanner.literal(#key_json).is_some()
+                    } else if scanner.literal(",").is_some() {
+                        scanner.skip_ws();
+                        scanner.literal(#key_json).is_some()
+                    } else {
+                        false
+                    };
+                    let #var = if matched {
+                        scanner.skip_ws();
+                        scanner.literal(":")?;
+                        members += 1;
+                        scanner.check_members(members)?;
+                        first = false;
+                        scanner.skip_ws();
+                        if scanner.literal("null").is_some() {
+                            None
+                        } else {
+                            Some(#extract)
+                        }
+                    } else {
+                        scanner.restore(saved);
+                        #default
+                    };
+                });
+            } else {
+                body.extend(quote! {
+                    let saved = scanner.remaining();
+                    let matched = if first {
+                        scanner.literal(#fused_key).is_some()
+                    } else {
+                        scanner.literal(#fused_comma_key).is_some()
+                    };
+                    let #var = if matched {
+                        members += 1;
+                        scanner.check_members(members)?;
+                        first = false;
+                        if scanner.literal("null").is_some() {
+                            None
+                        } else {
+                            Some(#extract)
+                        }
+                    } else {
+                        scanner.restore(saved);
+                        #default
+                    };
+                });
+            }
+        } else if spaced {
+            body.extend(quote! {
+                scanner.skip_ws();
+                if first {
+                    scanner.literal(#key_json)?;
+                } else {
+                    scanner.literal(",")?;
+                    scanner.skip_ws();
+                    scanner.literal(#key_json)?;
+                }
+                scanner.skip_ws();
+                scanner.literal(":")?;
+                members += 1;
+                scanner.check_members(members)?;
+                first = false;
+                scanner.skip_ws();
+                let #var = #extract;
+            });
+        } else {
+            body.extend(quote! {
+                if first {
+                    scanner.literal(#fused_key)?;
+                } else {
+                    scanner.literal(#fused_comma_key)?;
+                }
+                members += 1;
+                scanner.check_members(members)?;
+                first = false;
+                let #var = #extract;
+            });
+        }
+        construct.push(quote! { #ident: #var });
+    }
+
+    let mut known_names = Vec::new();
+    for field in fields {
+        known_names.push(field.key.clone());
+        known_names.extend(field.aliases.iter().cloned());
+    }
+    let known_match = if known_names.is_empty() {
+        quote!(false)
+    } else {
+        let names = known_names.iter().map(|name| quote!(#name));
+        quote!(matches!(extra, #(#names)|*))
+    };
+    let close = if deny_unknown {
+        quote! {
+            #skip_ws
+            scanner.literal("}")?;
+        }
+    } else {
+        quote! {
+            loop {
+                #skip_ws
+                if scanner.literal("}").is_some() {
+                    break;
+                }
+                if !first {
+                    scanner.literal(",")?;
+                    #skip_ws
+                    if scanner.peek_byte() == Some(b'}') {
+                        return None;
+                    }
+                }
+                let extra = scanner.plain_string()?;
+                if #known_match {
+                    return None;
+                }
+                #skip_ws
+                scanner.literal(":")?;
+                scanner.skip_value()?;
+                members += 1;
+                scanner.check_members(members)?;
+                first = false;
+            }
+        }
+    };
+
+    quote! {
+        #skip_ws
+        scanner.literal("{")?;
+        scanner.enter()?;
+        let mut first = true;
+        let mut members = 0usize;
+        #body
+        #close
+        scanner.leave();
+        Some(Self { #(#construct),* })
     }
 }
 
@@ -597,7 +860,7 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
     let mut stmts = Vec::new();
     for field in fields.iter().filter(|field| !field.skip_ser) {
         let ident = &field.ident;
-        let key = &field.key;
+        let key_json = &field.key_json;
         let write_value = match (field.optional, field.kind) {
             (false, FieldKind::RawJson) => quote! {
                 writer.extend_from_slice(self.#ident.get().as_bytes());
@@ -623,7 +886,7 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
                 writer.push(b',');
             }
             first = false;
-            blazingly_json::to_writer(&mut *writer, #key)?;
+            writer.extend_from_slice(#key_json.as_bytes());
             writer.push(b':');
         };
         if field.optional {

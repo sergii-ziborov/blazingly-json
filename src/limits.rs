@@ -10,7 +10,11 @@ pub struct Limits {
     pub max_depth: usize,
     /// Maximum accepted input length in bytes.
     pub max_input: usize,
-    /// Maximum accepted string payload length in bytes.
+    /// Maximum accepted JSON string **source payload** in bytes — the bytes
+    /// between the opening and closing quotes, before escape decoding.
+    ///
+    /// Materialize, skip, and raw capture all use this unit, and the check
+    /// runs before a decoded `String` is allocated.
     pub max_string: usize,
     /// Maximum accepted number token length in bytes.
     pub max_number: usize,

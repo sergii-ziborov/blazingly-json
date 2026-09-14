@@ -12,20 +12,25 @@ runs on this hybrid CPU migrated between unlike cores.
 - Rust: 1.97.1
 - reference: `serde_json` 1.0.151
 - process: logical processor 0, high priority
+- snapshot: 14 September 2026, three pinned runs of the custom harnesses
 
 ## Compatible API
 
-The owned/typed compatible path is modestly faster, not multiple times faster:
+The owned/typed compatible path is a few percent either way, not multiple
+times faster:
 
 | Workload | blazingly-json | serde_json | Relative |
 | --- | ---: | ---: | ---: |
-| MCP mutable `Value` parse | 2.195 us | 2.313 us | +5.37% |
-| JWT mutable `Value` parse | 2.714 us | 2.753 us | +1.41% |
-| MCP typed parse | 1.391 us | 1.423 us | +2.33% |
-| MCP typed encode | 420.75 ns | 427.20 ns | +1.53% |
-| Weavatrix-like graph parse | 77.72 us | 80.00 us | +2.92% |
-| Weavatrix-like graph encode | 22.13 us | 24.70 us | +11.64% |
-| Cargo artifact JSONL parse | 1.650 us | 1.850 us | +12.13% |
+| MCP mutable `Value` parse | 950.08-973.47 ns | 957.20-987.45 ns | +0.75% to +2.24% |
+| JWT mutable `Value` parse | 1,217.13-1,237.14 ns | 1,128.49-1,159.45 ns | -6.28% to -7.74% |
+| MCP typed parse | 650.52-663.90 ns | 607.97-619.97 ns | -6.54% to -6.67% |
+| MCP typed encode | 169.97-171.83 ns | 180.62-181.32 ns | +5.29% to +6.68% |
+| Weavatrix-like graph parse | 37.85-39.85 us | 32.84-34.97 us | -12.25% to -13.23% |
+| Weavatrix-like graph encode | 9.82-10.10 us | 11.25-11.37 us | +12.51% to +15.47% |
+| Cargo artifact JSONL parse | 731.93-916.07 ns | 780.65-1,126.04 ns | +6.00% to +22.92% |
+
+Large-payload MiB/s rows below are the previous local snapshot; they were not
+re-run for 0.1.7.
 
 At larger scale the difference narrows:
 
@@ -53,9 +58,9 @@ Against the current `mcport` `Value` + clone dispatch:
 
 | Request | Fast path | Current mcport | Speedup |
 | --- | ---: | ---: | ---: |
-| ping | 156.17 ns | 756.43 ns | 4.84x |
-| initialize | 416.74 ns | 2,770.33 ns | 6.65x |
-| tools/call | 1,117.02 ns | 3,551.38 ns | 3.18x |
+| ping | 91.82-95.78 ns | 334.79-356.01 ns | 3.65-3.72x |
+| initialize | 217.05-222.77 ns | 1,261.75-1,486.49 ns | 5.76-6.85x |
+| tools/call | 583.98-661.10 ns | 1,631.63-2,112.34 ns | 2.79-3.51x |
 
 Allocation measurements per request:
 
@@ -71,7 +76,8 @@ surface is now provided separately by `blazingly_json::value::RawValue`.
 
 The paired `raw_value_comparison` harness compares the same borrowed, boxed,
 owned-string, and verbatim-output operations with
-`serde_json::value::RawValue`. Three consecutive local runs produced:
+`serde_json::value::RawValue`. Three consecutive local runs produced
+(previous snapshot; not re-run for 0.1.7):
 
 | Workload | Speedup range |
 | --- | ---: |
@@ -98,8 +104,8 @@ retained 8 MiB after 18 reallocations.
 
 ## Canonical typed MCP path
 
-For a generated compact `tools/call` layout, the canonical scanners recognize
-the complete shape, borrow three fields, parse one `u64` and one boolean, and
+For a compact `tools/call` layout, the canonical scanners recognize the
+complete shape, borrow three fields, parse one `u64` and one boolean, and
 fall back to the strict `JsonCursor` on any mismatch. The `&str` path reuses
 UTF-8 validation already performed by a line reader. `CanonicalBytesScanner`
 matches structural ASCII directly and validates captured ASCII strings while
@@ -107,18 +113,35 @@ scanning. Across three consecutive 24-round runs:
 
 | Path | Median range | Speedup over typed serde_json |
 | --- | ---: | ---: |
-| canonical byte recognizer with inline ASCII validation | 45.94-50.47 ns | 7.35-7.62x |
-| canonical typed recognizer, prevalidated `&str` | 47.63-51.81 ns | 7.03-7.43x |
-| strict order-independent `JsonCursor` | 261.82-284.37 ns | 1.31-1.35x |
-| `serde_json` typed derive | 342.85-384.78 ns | 1.00x |
+| canonical byte recognizer with inline ASCII validation | 30.46-31.45 ns | 6.65-6.73x |
+| canonical typed recognizer, prevalidated `&str` | 29.76-31.34 ns | 6.69-6.83x |
+| strict order-independent `JsonCursor` | 243.62-250.05 ns | 0.83-0.84x |
+| `serde_json` typed derive | 203.36-209.54 ns | 1.00x |
 
 Both canonical typed paths perform zero allocations and clear the 2-3x target.
-The new byte path also removes the former 10-26% full-input UTF-8 penalty. Its
-scope is deliberately narrow: exact field order, compact separators, plain
-strings, and a known schema. Whitespace, reordered fields, escapes, non-ASCII
-canonical identifiers, other valid JSON shapes, or unknown tool schemas take
-the strict fallback. This result is evidence for generated MCP tool codecs,
-not a claim that the general JSON parser is 7x faster than `serde_json`.
+The byte and `&str` paths are tied on this snapshot. Hand-written scanner
+templates stay compact-only. Reordered fields, escapes, non-ASCII identifiers,
+or another schema take the strict fallback. That fallback is behind typed
+`serde_json` here; the 6.7x win is the exact recognizer.
+
+## Generated JsonObject mixed traffic
+
+`from_json_slice` tries a compact fused recognizer, then a whitespace-tolerant
+declaration-order scan that also accepts trailing unknown fields. Limits stay
+enforced on the exact path. Three pinned runs:
+
+| Path | Median range | vs typed serde_json |
+| --- | ---: | ---: |
+| compact `tools/call` hit | 34.30-37.40 ns | 3.50-3.82x |
+| shuffled success mix | 88.30-92.70 ns | 1.38-1.45x |
+| JSON-RPC envelope exact hit | 56.60-57.70 ns | 2.38-2.55x |
+| forced general `decode_slice` | 131.60-133.50 ns | ~parity |
+| serde_json compact `tools/call` | 129.30-131.00 ns | 1.00x |
+
+The shuffled mix keeps whitespace, extras, and optionals on the exact path.
+Reorder and escaped strings miss and still decode through the shared field
+model. Average dispatch time is
+`hit_rate × fast_path + miss_rate × (failed_recognize + fallback)`.
 
 ## mcport end to end
 
@@ -128,10 +151,10 @@ Outputs are parsed and compared semantically before timing.
 
 | Request | Fast path | Current mcport | Speedup |
 | --- | ---: | ---: | ---: |
-| ping | 344.93 ns | 1,425.04 ns | 4.13x |
-| initialize | 1,014.87 ns | 6,683.85 ns | 6.59x |
-| tools/list | 2,524.99 ns | 7,987.72 ns | 3.16x |
-| tools/call | 2,103.43 ns | 7,298.68 ns | 3.47x |
+| ping | 182.16-200.04 ns | 619.37-689.61 ns | 3.40-3.45x |
+| initialize | 514.83-628.21 ns | 3,182.93-4,162.47 ns | 6.15-6.63x |
+| tools/list | 1,146.15-1,627.85 ns | 3,498.41-4,907.68 ns | 3.00-3.36x |
+| tools/call | 1,027.01-1,208.67 ns | 3,346.05-3,909.93 ns | 3.23-3.30x |
 
 An isolated integration spike in the real `mcport` source passes its original
 tests, a new stream-vs-dispatch semantic differential test, documentation
@@ -165,9 +188,9 @@ cargo bench --bench mcp_fast_path
 cargo bench --bench mcp_allocations
 cargo bench --bench raw_value_comparison
 cargo bench --bench raw_value_allocations
-cargo bench --bench mixed_traffic
+cargo bench --features derive --bench mixed_traffic
 cargo bench --bench string_scan
-cargo bench --bench competitors_linux
+cargo bench --features derive --bench competitors_linux
 cargo run --release --manifest-path bench-simd/Cargo.toml
 ```
 
@@ -180,6 +203,5 @@ reason to change the scanner without Linux/ARM numbers. `bench-simd` reports a
 copied mutable input and a prepared scratch buffer as two different simd-json
 costs.
 
-`mixed_traffic` reports exact-layout hits plus whitespace, reordered keys,
-extra fields, and a late truncated near-miss. Average dispatch time is
-`hit_rate × fast_path + miss_rate × (failed_recognize + fallback)`.
+`mixed_traffic` requires `--features derive`. It reports exact-layout hits
+plus whitespace, reordered keys, extra fields, and a late truncated near-miss.

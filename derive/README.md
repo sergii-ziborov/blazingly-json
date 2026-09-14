@@ -5,3 +5,10 @@ Proc-macro codecs for [`blazingly-json`](https://crates.io/crates/blazingly-json
 Enable the `derive` feature on `blazingly-json` and use `#[derive(JsonObject)]`.
 The crate is optional so the core parser does not depend on proc-macro
 infrastructure.
+
+Both generated decoders share one field model: logical name, JSON-encoded name,
+aliases, presence / null / default, and write rules. The exact-layout
+recognizer tries a compact fused form first, then a whitespace-tolerant
+declaration-order scan that also accepts trailing unknown fields. Mark an
+unknown type with `#[blazingly(nested)]` or `#[blazingly(serde)]` when the
+default (nested `JsonObject` vs Serde primitive list) is not what you want.

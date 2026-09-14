@@ -60,7 +60,13 @@ fn order_independent_decoder_accepts_spaces_aliases_and_extra_fields() {
     assert_eq!(extra.id, None);
 
     assert!(Ping::recognize_str(r#"{"method":"ping"}"#).is_some());
-    assert!(Ping::recognize_str(r#"{"method":"ping","id":7}"#).is_none());
+    assert!(Ping::recognize_str(r#"{"method":"ping","id":7}"#).is_some());
+    assert_eq!(
+        Ping::recognize_str(r#"{"method":"ping","id":7}"#)
+            .unwrap()
+            .id,
+        Some(7)
+    );
 }
 
 #[test]
@@ -93,15 +99,21 @@ fn exact_layout_hits_and_near_misses_share_semantics() {
     assert_eq!(recognized.params.limit, 20);
 
     let spaced = r#"{"method":"tools/call","params":{"query":"entry points","limit":20,"include_source": true}}"#;
-    assert!(ToolCall::recognize_str(spaced).is_none());
+    assert_eq!(ToolCall::recognize_str(spaced).unwrap(), decoded);
     assert_eq!(ToolCall::from_json_str(spaced).unwrap(), decoded);
+
+    let padded = r#"{ "method" : "tools/call" , "params" : { "query" : "entry points" , "limit" : 20 , "include_source" : true } }"#;
+    assert_eq!(ToolCall::recognize_str(padded).unwrap(), decoded);
 
     let reordered = r#"{"params":{"limit":20,"include_source":true,"query":"entry points"},"method":"tools/call"}"#;
     assert!(ToolCall::recognize_str(reordered).is_none());
     assert_eq!(ToolCall::from_json_str(reordered).unwrap(), decoded);
 
     let near_miss = r#"{"method":"tools/call","params":{"query":"entry points","limit":20,"include_source":true,"extra":1}}"#;
-    assert!(ToolCall::recognize_str(near_miss).is_none());
+    assert_eq!(
+        ToolCall::recognize_str(near_miss).unwrap().params.query,
+        "entry points"
+    );
     assert_eq!(
         ToolCall::from_json_str(near_miss).unwrap().params.query,
         "entry points"
@@ -126,7 +138,9 @@ fn encoder_round_trips_through_both_decoders() {
 
 #[test]
 fn deny_unknown_fields_and_limits_are_enforced() {
+    assert!(Strict::recognize_str(r#"{"protocolVersion":"1","extra":true}"#).is_none());
     assert!(Strict::from_json_str(r#"{"protocolVersion":"1","extra":true}"#).is_err());
+    assert!(Ping::recognize_str(r#"{"method":"ping","ignored":true}"#).is_some());
     assert_eq!(
         Strict::from_json_str(r#"{"protocolVersion":"1"}"#)
             .unwrap()
@@ -149,4 +163,192 @@ fn deny_unknown_fields_and_limits_are_enforced() {
     let shallow =
         Ping::from_json_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_depth(0)).unwrap_err();
     assert_eq!(shallow.category(), ErrorCategory::Limit);
+
+    assert!(
+        Ping::recognize_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(3)).is_none()
+    );
+    assert_eq!(
+        Ping::from_json_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(3))
+            .unwrap_err()
+            .category(),
+        ErrorCategory::Limit
+    );
+    assert!(
+        Ping::recognize_str_with(r#"{"method":"ping"}"#, Limits::DEFAULT.max_string(4)).is_some()
+    );
+
+    assert!(Arguments::recognize_str_with(
+        r#"{"query":"q","limit":20,"include_source":true}"#,
+        Limits::DEFAULT.max_number(1)
+    )
+    .is_none());
+    assert!(Arguments::recognize_str_with(
+        r#"{"query":"q","limit":20,"include_source":true}"#,
+        Limits::DEFAULT.max_collection(2)
+    )
+    .is_none());
+    assert!(Arguments::recognize_str_with(
+        r#"{"query":"q","limit":20,"include_source":true}"#,
+        Limits::DEFAULT.max_collection(3)
+    )
+    .is_some());
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn default_limit() -> Option<u64> {
+    Some(20)
+}
+
+fn skipped_label() -> String {
+    "from-default".to_owned()
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct CustomLimit {
+    #[serde(default = "default_limit")]
+    limit: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct PlainOption {
+    limit: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct DefaultedRequired {
+    #[serde(default)]
+    limit: u64,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct SkipWithDefault<'a> {
+    #[serde(skip_deserializing, default = "skipped_label")]
+    label: String,
+    method: &'a str,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct QuotedKey {
+    #[serde(rename = "a\"b")]
+    count: u64,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct CowNote<'a> {
+    method: &'a str,
+    note: std::borrow::Cow<'a, str>,
+}
+
+fn assert_same_limit<'a, T>(input: &'a str, expected: &T)
+where
+    T: JsonObject<'a> + PartialEq + std::fmt::Debug,
+{
+    let recognized = T::recognize_str(input);
+    let decoded = T::decode_str(input).expect(input);
+    let from_str = T::from_json_str(input).expect(input);
+    let from_slice = T::from_json_slice(input.as_bytes()).expect(input);
+    let forced = T::decode_slice(input.as_bytes()).expect(input);
+    assert_eq!(&decoded, expected, "decode_str {input}");
+    assert_eq!(&from_str, expected, "from_json_str {input}");
+    assert_eq!(&from_slice, expected, "from_json_slice {input}");
+    assert_eq!(&forced, expected, "decode_slice {input}");
+    if let Some(recognized) = recognized {
+        assert_eq!(&recognized, expected, "recognize_str {input}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(input).is_ok(),
+            "successful recognizer must accept valid JSON: {input}"
+        );
+    }
+}
+
+#[test]
+fn optional_missing_null_and_value_share_one_field_model() {
+    let missing_compact = CustomLimit { limit: Some(20) };
+    for input in ["{}", "{ }"] {
+        assert_same_limit::<CustomLimit>(input, &missing_compact);
+    }
+    assert_eq!(CustomLimit::recognize_str("{}").unwrap().limit, Some(20));
+    assert_eq!(CustomLimit::recognize_str("{ }").unwrap().limit, Some(20));
+    assert_eq!(
+        CustomLimit::decode_str("{ }").unwrap().limit,
+        Some(20),
+        "whitespace must not drop a custom default"
+    );
+
+    for input in [r#"{"limit":null}"#, r#"{ "limit" : null }"#] {
+        assert_same_limit::<CustomLimit>(input, &CustomLimit { limit: None });
+    }
+    for input in [r#"{"limit":7}"#, r#"{ "limit" : 7 }"#] {
+        assert_same_limit::<CustomLimit>(input, &CustomLimit { limit: Some(7) });
+    }
+
+    assert_eq!(PlainOption::from_json_str("{}").unwrap().limit, None);
+    assert_eq!(
+        PlainOption::from_json_str(r#"{"limit":null}"#)
+            .unwrap()
+            .limit,
+        None
+    );
+    assert_eq!(
+        PlainOption::from_json_str(r#"{"limit":7}"#).unwrap().limit,
+        Some(7)
+    );
+    assert_eq!(
+        PlainOption::recognize_str(r#"{"limit":7}"#).unwrap().limit,
+        Some(7)
+    );
+
+    assert_eq!(DefaultedRequired::from_json_str("{}").unwrap().limit, 0);
+    assert!(DefaultedRequired::from_json_str(r#"{"limit":null}"#).is_err());
+    assert_eq!(
+        DefaultedRequired::from_json_str(r#"{"limit":7}"#)
+            .unwrap()
+            .limit,
+        7
+    );
+}
+
+#[test]
+fn skip_deserializing_uses_the_same_custom_default_on_both_paths() {
+    let expected = SkipWithDefault {
+        label: "from-default".to_owned(),
+        method: "ping",
+    };
+    for input in [r#"{"method":"ping"}"#, r#"{ "method" : "ping" }"#] {
+        let decoded = SkipWithDefault::from_json_str(input).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(SkipWithDefault::decode_str(input).unwrap(), expected);
+    }
+    assert_eq!(
+        SkipWithDefault::recognize_str(r#"{"method":"ping"}"#).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn json_encoded_field_names_are_used_by_recognizer_and_encoder() {
+    let record = QuotedKey { count: 7 };
+    let encoded = record.encode_string().unwrap();
+    assert_eq!(encoded, r#"{"a\"b":7}"#);
+    assert_eq!(QuotedKey::recognize_str(&encoded).unwrap(), record);
+    assert_eq!(QuotedKey::from_json_str(&encoded).unwrap(), record);
+    assert!(QuotedKey::recognize_str(r#"{"a"b":7}"#).is_none());
+    assert!(QuotedKey::from_json_str(r#"{"a"b":7}"#).is_err());
+}
+
+#[test]
+fn cow_plain_strings_hit_the_exact_layout() {
+    let input = r#"{"method":"ping","note":"ok"}"#;
+    let value = CowNote::recognize_str(input).unwrap();
+    assert_eq!(value.method, "ping");
+    assert!(matches!(value.note, std::borrow::Cow::Borrowed("ok")));
+    assert_eq!(CowNote::from_json_str(input).unwrap(), value);
+    assert!(CowNote::recognize_str(r#"{"method":"ping","note":"o\u006b"}"#).is_none());
+    assert_eq!(
+        CowNote::from_json_str(r#"{"method":"ping","note":"o\u006b"}"#)
+            .unwrap()
+            .note
+            .as_ref(),
+        "ok"
+    );
 }
