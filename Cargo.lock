@@ -61,7 +61,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
 name = "blazingly-json"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "blazingly-json-derive",
  "criterion",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "blazingly-json-derive"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "proc-macro2",
  "quote",

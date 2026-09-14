@@ -105,10 +105,9 @@ pub trait JsonObject<'de>: Sized {
     ///
     /// Returns an error for malformed JSON, a schema mismatch, or a limit.
     fn decode_slice_with(input: &'de [u8], limits: Limits) -> Result<Self> {
-        let mut cursor = JsonCursor::from_slice_with(input, limits);
-        let value = cursor.object(Self::decode_object)?;
-        cursor.end()?;
-        Ok(value)
+        let input = core::str::from_utf8(input)
+            .map_err(|err| Error::syntax("input is not valid UTF-8", input, err.valid_up_to()))?;
+        Self::decode_str_with(input, limits)
     }
 
     /// Extracts this object from an already-opened [`Object`].

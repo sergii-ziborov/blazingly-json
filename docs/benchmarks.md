@@ -12,25 +12,25 @@ runs on this hybrid CPU migrated between unlike cores.
 - Rust: 1.97.1
 - reference: `serde_json` 1.0.151
 - process: logical processor 0, high priority
-- snapshot: 14 September 2026 (0.1.8), three pinned runs of the custom harnesses
+- snapshot: 14 September 2026 (0.1.9), three pinned runs of the custom harnesses
 
 ## Compatible API
 
-The owned/typed compatible path is a few percent either way, not multiple
-times faster:
+The owned/typed compatible path is now ahead of `serde_json` on this
+snapshot. It is still not a multiple-times win:
 
 | Workload | blazingly-json | serde_json | Relative |
 | --- | ---: | ---: | ---: |
-| MCP mutable `Value` parse | 935.36-946.77 ns | 941.61-947.45 ns | -0.03% to +0.67% |
-| JWT mutable `Value` parse | 1,181.93-1,209.10 ns | 1,109.26-1,132.85 ns | -5.60% to -7.52% |
-| MCP typed parse | 644.98-663.82 ns | 579.71-598.13 ns | -9.44% to -10.12% |
-| MCP typed encode | 168.66-174.31 ns | 153.22-159.31 ns | -8.13% to -10.88% |
-| Weavatrix-like graph parse | 39.69-39.90 us | 31.30-32.12 us | -19.49% to -21.12% |
-| Weavatrix-like graph encode | 9.53-10.77 us | 9.60-10.23 us | -5.08% to +3.58% |
-| Cargo artifact JSONL parse | 735.21-920.72 ns | 743.68-1,115.09 ns | +1.15% to +21.11% |
+| MCP mutable `Value` parse | 875.30-900.41 ns | 947.86-976.96 ns | +8.01% to +8.50% |
+| JWT mutable `Value` parse | 1,104.69-1,118.94 ns | 1,130.95-1,142.04 ns | +2.06% to +2.88% |
+| MCP typed parse | 514.47-530.05 ns | 602.91-622.53 ns | +17.15% to +17.45% |
+| MCP typed encode | 171.20-176.59 ns | 178.18-182.66 ns | +3.43% to +4.60% |
+| Weavatrix-like graph parse | 28.18-28.85 us | 32.21-32.90 us | +14.07% to +14.29% |
+| Weavatrix-like graph encode | 9.62-9.98 us | 10.92-11.20 us | +12.21% to +13.49% |
+| Cargo artifact JSONL parse | 559.40-577.14 ns | 783.59-807.74 ns | +37.39% to +40.12% |
 
 Large-payload MiB/s rows below are the previous local snapshot; they were not
-re-run for 0.1.8.
+re-run for this pass.
 
 At larger scale the difference narrows:
 
@@ -77,7 +77,7 @@ surface is now provided separately by `blazingly_json::value::RawValue`.
 The paired `raw_value_comparison` harness compares the same borrowed, boxed,
 owned-string, and verbatim-output operations with
 `serde_json::value::RawValue`. Three consecutive local runs produced
-(previous snapshot; not re-run for 0.1.8):
+(previous snapshot; not re-run for 0.1.9):
 
 | Workload | Speedup range |
 | --- | ---: |
@@ -132,11 +132,12 @@ enforced on the exact path. Three pinned runs:
 
 | Path | Median range | vs typed serde_json |
 | --- | ---: | ---: |
-| compact `tools/call` hit | 30.20-31.40 ns | 3.12-3.29x |
-| shuffled success mix | 81.30-83.60 ns | 1.27-1.75x |
-| JSON-RPC envelope exact hit | 39.30-41.30 ns | 3.21-3.43x |
-| forced general `decode_slice` | 133.20-134.50 ns | 0.72-0.75x |
-| serde_json compact `tools/call` | 96.60-99.40 ns | 1.00x |
+| compact `tools/call` hit | 30.00-31.80 ns | 3.03-3.36x |
+| shuffled success mix | 72.80-77.30 ns | 1.25-1.38x |
+| JSON-RPC envelope exact hit | 39.40-41.70 ns | 3.57-3.82x |
+| Serde `from_slice` compact | 77.50-78.40 ns | 1.24-1.30x |
+| forced general `decode_slice` | 86.90-88.90 ns | 1.08-1.16x |
+| serde_json compact `tools/call` | 96.40-100.80 ns | 1.00x |
 
 The shuffled mix keeps whitespace, extras, and optionals on the exact path.
 Reorder and escaped strings miss and still decode through the shared field

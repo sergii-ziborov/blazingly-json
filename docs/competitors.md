@@ -6,7 +6,7 @@ This is a product boundary, not a claim that one parser wins every workload.
 
 | Engine | Strongest advantage | Constraint relevant here |
 | --- | --- | --- |
-| [`serde_json`](https://docs.rs/serde_json/latest/serde_json/) | compatibility, maturity, ecosystem, and `RawValue` | the selected owned API is already highly optimized; its raw envelope path is currently 4-6% faster than ours |
+| [`serde_json`](https://docs.rs/serde_json/latest/serde_json/) | compatibility, maturity, ecosystem, and `RawValue` | the selected owned API is already highly optimized; its raw envelope path is still a few percent faster than `JsonCursor` |
 | [`sonic-rs`](https://docs.rs/sonic-rs/latest/sonic_rs/) | SIMD parsing, lazy field access, mutable DOM | fastest path expects x86_64/aarch64 and recommends `target-cpu=native` |
 | [`simd-json`](https://docs.rs/simd-json/latest/simd_json/) | SIMD tape and borrowed/owned DOMs | rewrites mutable input for its Serde slice path and deliberately uses substantial unsafe SIMD code |
 | [`serde_json_borrow`](https://docs.rs/serde_json_borrow/latest/serde_json_borrow/) | borrowed DOM with fewer string allocations | different DOM semantics and escaped-key limitations unless `cowkeys` is enabled |

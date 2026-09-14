@@ -383,6 +383,7 @@ fn recognizer_rejects_invalid_skipped_strings() {
 
     let invalid_utf8 = b"{\"method\":\"ping\",\"extra\":\"\xff\"}";
     assert!(Ping::recognize_slice(invalid_utf8).is_none());
+    assert!(Ping::decode_slice(invalid_utf8).is_err());
     assert!(Ping::from_json_slice(invalid_utf8).is_err());
 }
 

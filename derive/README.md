@@ -10,8 +10,10 @@ Both generated decoders share one field model: logical name, JSON-encoded name,
 aliases, presence / null / default, and write rules. The exact-layout
 recognizer tries a compact fused form first, then a whitespace-tolerant
 declaration-order scan that also accepts trailing unknown fields. Skipped
-values use the same string rules as the general parser. `Option` fields
-encode `None` as JSON `null` so a custom default applies only when the
-field is absent. Mark an unknown type with `#[blazingly(nested)]` or
+values use the same string rules as the general parser. The order-independent
+decoder and the ordinary Serde `from_slice` path use that same parser, which
+is now faster than `serde_json` on the measured borrowed protocol models.
+`Option` fields encode `None` as JSON `null` so a custom default applies only
+when the field is absent. Mark an unknown type with `#[blazingly(nested)]` or
 `#[blazingly(serde)]` when the default (nested `JsonObject` vs Serde
 primitive list) is not what you want.

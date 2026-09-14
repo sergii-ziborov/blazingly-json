@@ -1,9 +1,9 @@
-﻿use crate::map_key::KeyDeserializer;
+use crate::map_key::KeyDeserializer;
 use crate::raw::RAW_JSON_TOKEN;
 use crate::raw_value::RAW_VALUE_TOKEN;
 use crate::swar::find_string_special;
 use crate::{Error, Limits, Result};
-use serde::de::value::{BorrowedStrDeserializer, StringDeserializer};
+use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
     Visitor,
@@ -84,6 +84,17 @@ fn compact_number_array_end(bytes: &[u8], start: usize, remaining_depth: usize) 
             Some(b']') => return Some(index + 1),
             _ => return None,
         }
+    }
+}
+
+#[inline]
+fn find_string_hot(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 8 {
+        bytes
+            .iter()
+            .position(|&byte| byte < 0x20 || matches!(byte, b'"' | b'\\'))
+    } else {
+        find_string_special(bytes)
     }
 }
 
@@ -213,6 +224,15 @@ pub struct Deserializer<'de> {
     depth: usize,
     limits: Limits,
     value_pending: bool,
+    open_limits: bool,
+}
+
+#[inline]
+const fn limits_are_open(limits: Limits) -> bool {
+    limits.max_input == usize::MAX
+        && limits.max_string == usize::MAX
+        && limits.max_number == usize::MAX
+        && limits.max_collection == usize::MAX
 }
 
 /// A low-level, allocation-free cursor for routing selected object fields.
@@ -403,6 +423,39 @@ impl<'de> Field<'_, 'de> {
         self.deserializer.parse_string()
     }
 
+    /// Decodes this member as a boolean.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is not `true` or `false`.
+    #[inline]
+    pub fn boolean(self) -> Result<bool> {
+        self.deserializer.value_pending = false;
+        self.deserializer.parse_bool()
+    }
+
+    /// Decodes this member as an unsigned 64-bit integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is not an unsigned JSON integer.
+    #[inline]
+    pub fn unsigned(self) -> Result<u64> {
+        self.deserializer.value_pending = false;
+        self.deserializer.parse_u64_value()
+    }
+
+    /// Decodes this member as a signed 64-bit integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is not a signed JSON integer.
+    #[inline]
+    pub fn signed(self) -> Result<i64> {
+        self.deserializer.value_pending = false;
+        self.deserializer.parse_i64_value()
+    }
+
     /// Deserializes this member into a Serde type.
     ///
     /// # Errors
@@ -480,6 +533,7 @@ impl<'de> Deserializer<'de> {
             depth: 0,
             limits,
             value_pending: false,
+            open_limits: limits_are_open(limits),
         }
     }
 
@@ -498,6 +552,7 @@ impl<'de> Deserializer<'de> {
             depth: 0,
             limits,
             value_pending: false,
+            open_limits: limits_are_open(limits),
         }
     }
 
@@ -531,37 +586,41 @@ impl<'de> Deserializer<'de> {
         Error::data_at(message, self.input, self.index)
     }
 
+    #[inline]
     fn ensure_input_limit(&self) -> Result<()> {
-        if self.input.len() > self.limits.max_input {
-            Err(self.limit_err("input exceeds configured limit"))
-        } else {
+        if self.open_limits || self.input.len() <= self.limits.max_input {
             Ok(())
+        } else {
+            Err(self.limit_err("input exceeds configured limit"))
         }
     }
 
+    #[inline]
     fn check_collection(&self, count: usize) -> Result<()> {
-        if count > self.limits.max_collection {
-            Err(self.limit_err("collection exceeds configured limit"))
-        } else {
+        if self.open_limits || count <= self.limits.max_collection {
             Ok(())
+        } else {
+            Err(self.limit_err("collection exceeds configured limit"))
         }
     }
 
     /// `max_string` counts source payload bytes between the quotes, before
     /// escape decoding. Materialize, skip, and raw capture all use this unit.
+    #[inline]
     fn check_string_len(&self, len: usize) -> Result<()> {
-        if len > self.limits.max_string {
-            Err(self.limit_err("string exceeds configured limit"))
-        } else {
+        if self.open_limits || len <= self.limits.max_string {
             Ok(())
+        } else {
+            Err(self.limit_err("string exceeds configured limit"))
         }
     }
 
+    #[inline]
     fn check_number_len(&self, len: usize) -> Result<()> {
-        if len > self.limits.max_number {
-            Err(self.limit_err("number exceeds configured limit"))
-        } else {
+        if self.open_limits || len <= self.limits.max_number {
             Ok(())
+        } else {
+            Err(self.limit_err("number exceeds configured limit"))
         }
     }
 
@@ -577,31 +636,50 @@ impl<'de> Deserializer<'de> {
     }
 
     #[inline]
+    fn byte(&self) -> Option<u8> {
+        let index = self.index;
+        if index < self.input.len() {
+            Some(self.input[index])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn peek(&mut self) -> Option<u8> {
         self.skip_whitespace();
-        self.input.get(self.index).copied()
+        self.byte()
     }
 
     #[inline]
     fn skip_whitespace(&mut self) {
-        while matches!(
-            self.input.get(self.index),
-            Some(b' ' | b'\n' | b'\r' | b'\t')
-        ) {
-            self.index += 1;
+        let bytes = self.input;
+        let mut index = self.index;
+        while index < bytes.len() {
+            match bytes[index] {
+                b' ' | b'\n' | b'\r' | b'\t' => index += 1,
+                _ => break,
+            }
         }
+        self.index = index;
     }
 
     #[inline]
     fn expect_byte(&mut self, expected: u8) -> Result<()> {
         self.ensure_input_limit()?;
         self.skip_whitespace();
-        if self.input.get(self.index) == Some(&expected) {
+        if self.byte() == Some(expected) {
             self.index += 1;
             Ok(())
         } else {
-            Err(self.error(format!("expected `{}`", char::from(expected))))
+            Err(self.expect_byte_error(expected))
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expect_byte_error(&self, expected: u8) -> Error {
+        self.error(format!("expected `{}`", char::from(expected)))
     }
 
     #[inline]
@@ -635,12 +713,39 @@ impl<'de> Deserializer<'de> {
     fn parse_literal(&mut self, literal: &[u8]) -> Result<()> {
         self.ensure_input_limit()?;
         self.skip_whitespace();
+        self.eat_literal(literal)
+    }
+
+    #[inline]
+    fn eat_literal(&mut self, literal: &[u8]) -> Result<()> {
         let end = self.index.saturating_add(literal.len());
         if self.input.get(self.index..end) == Some(literal) {
             self.index = end;
             Ok(())
         } else {
-            Err(self.error("expected JSON literal"))
+            Err(self.literal_error())
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn literal_error(&self) -> Error {
+        self.error("expected JSON literal")
+    }
+
+    #[inline]
+    fn parse_bool(&mut self) -> Result<bool> {
+        self.ensure_input_limit()?;
+        match self.peek() {
+            Some(b't') => {
+                self.eat_literal(b"true")?;
+                Ok(true)
+            }
+            Some(b'f') => {
+                self.eat_literal(b"false")?;
+                Ok(false)
+            }
+            _ => Err(self.data_err("expected a boolean")),
         }
     }
 
@@ -659,27 +764,39 @@ impl<'de> Deserializer<'de> {
     }
 
     #[inline]
+    fn borrowed_span(&self, start: usize, end: usize) -> Result<&'de str> {
+        if let Some(source) = self.source {
+            Ok(&source[start..end])
+        } else {
+            str::from_utf8(&self.input[start..end]).map_err(|_| self.invalid_utf8())
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_utf8(&self) -> Error {
+        self.error("input is not valid UTF-8")
+    }
+
+    #[inline]
     fn parse_string(&mut self) -> Result<Cow<'de, str>> {
         self.ensure_input_limit()?;
         self.skip_whitespace();
-        if self.input.get(self.index) != Some(&b'"') {
-            return Err(self.error("expected a string"));
+        if self.byte() != Some(b'"') {
+            return Err(self.expected_string());
         }
         self.index += 1;
         let start = self.index;
-        let source = self.utf8_source()?;
 
-        let Some(relative) = find_string_special(&self.input[self.index..]) else {
-            return Err(self.error("unterminated string"));
+        let Some(relative) = find_string_hot(&self.input[self.index..]) else {
+            return Err(self.unterminated_string());
         };
         let special = self.index + relative;
         match self.input[special] {
             b'"' => {
-                let raw = &self.input[start..special];
-                self.check_string_len(raw.len())?;
+                self.check_string_len(special - start)?;
                 self.index = special + 1;
-                debug_assert_eq!(raw, &source.as_bytes()[start..special]);
-                Ok(Cow::Borrowed(&source[start..special]))
+                Ok(Cow::Borrowed(self.borrowed_span(start, special)?))
             }
             b'\\' => {
                 self.index = special;
@@ -687,7 +804,58 @@ impl<'de> Deserializer<'de> {
             }
             _ => {
                 self.index = special;
-                Err(self.error("control character in string"))
+                Err(self.control_in_string())
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn expected_string(&self) -> Error {
+        self.error("expected a string")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unterminated_string(&self) -> Error {
+        self.error("unterminated string")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn control_in_string(&self) -> Error {
+        self.error("control character in string")
+    }
+
+    #[inline]
+    fn visit_json_string<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        self.ensure_input_limit()?;
+        self.skip_whitespace();
+        if self.byte() != Some(b'"') {
+            return Err(self.expected_string());
+        }
+        self.index += 1;
+        let start = self.index;
+        let Some(relative) = find_string_hot(&self.input[self.index..]) else {
+            return Err(self.unterminated_string());
+        };
+        let special = self.index + relative;
+        match self.input[special] {
+            b'"' => {
+                self.check_string_len(special - start)?;
+                self.index = special + 1;
+                visitor.visit_borrowed_str(self.borrowed_span(start, special)?)
+            }
+            b'\\' => {
+                self.index = special;
+                match self.parse_escaped_string(start)? {
+                    Cow::Borrowed(value) => visitor.visit_borrowed_str(value),
+                    Cow::Owned(value) => visitor.visit_string(value),
+                }
+            }
+            _ => {
+                self.index = special;
+                Err(self.control_in_string())
             }
         }
     }
@@ -792,20 +960,24 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn skip_string_at(&mut self) -> Result<()> {
-        if self.input.get(self.index) != Some(&b'"') {
-            return Err(self.error("expected a string"));
+        if self.byte() != Some(b'"') {
+            return Err(self.expected_string());
         }
         self.index += 1;
         let start = self.index;
 
         loop {
-            let Some(relative) = find_string_special(&self.input[self.index..]) else {
-                return Err(self.error("unterminated string"));
+            let Some(relative) = find_string_hot(&self.input[self.index..]) else {
+                return Err(self.unterminated_string());
             };
             let special = self.index + relative;
             match self.input[special] {
                 b'"' => {
                     self.check_string_len(special.saturating_sub(start))?;
+                    if self.source.is_none() {
+                        str::from_utf8(&self.input[start..special])
+                            .map_err(|_| self.invalid_utf8())?;
+                    }
                     self.index = special + 1;
                     return Ok(());
                 }
@@ -848,7 +1020,6 @@ impl<'de> Deserializer<'de> {
     #[inline]
     fn skip_value(&mut self) -> Result<()> {
         self.ensure_input_limit()?;
-        self.utf8_source()?;
         self.skip_whitespace();
         self.skip_value_at()
     }
@@ -957,7 +1128,6 @@ impl<'de> Deserializer<'de> {
     #[inline]
     fn capture_raw(&mut self) -> Result<&'de str> {
         self.ensure_input_limit()?;
-        self.utf8_source()?;
         self.skip_whitespace();
         let start = self.index;
         let remaining_depth = self.limits.max_depth.saturating_sub(self.depth);
@@ -975,10 +1145,7 @@ impl<'de> Deserializer<'de> {
         } else {
             self.skip_value_at()?;
         }
-        let source = self
-            .source
-            .expect("capture_raw validates or receives UTF-8 input");
-        Ok(&source[start..self.index])
+        self.borrowed_span(start, self.index)
     }
 
     #[inline]
@@ -1361,11 +1528,9 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 /// Serde type mismatch.
 #[inline]
 pub fn from_slice_with<'de, T: Deserialize<'de>>(input: &'de [u8], limits: Limits) -> Result<T> {
-    let mut deserializer = Deserializer::from_slice_with(input, limits);
-    deserializer.ensure_input_limit()?;
-    let value = T::deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(value)
+    let input = str::from_utf8(input)
+        .map_err(|err| Error::syntax("input is not valid UTF-8", input, err.valid_up_to()))?;
+    from_str_with(input, limits)
 }
 
 /// Deserializes one complete JSON value from a string.
@@ -1403,18 +1568,8 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 self.parse_literal(b"null")?;
                 visitor.visit_unit()
             }
-            Some(b't') => {
-                self.parse_literal(b"true")?;
-                visitor.visit_bool(true)
-            }
-            Some(b'f') => {
-                self.parse_literal(b"false")?;
-                visitor.visit_bool(false)
-            }
-            Some(b'"') => match self.parse_string()? {
-                Cow::Borrowed(value) => visitor.visit_borrowed_str(value),
-                Cow::Owned(value) => visitor.visit_string(value),
-            },
+            Some(b't' | b'f') => visitor.visit_bool(self.parse_bool()?),
+            Some(b'"') => self.visit_json_string(visitor),
             Some(b'[') => self.deserialize_seq(visitor),
             Some(b'{') => self.deserialize_map(visitor),
             Some(b'-' | b'0'..=b'9') => self.parse_number()?.visit_any(visitor),
@@ -1425,17 +1580,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     #[inline]
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match self.peek() {
-            Some(b't') => {
-                self.parse_literal(b"true")?;
-                visitor.visit_bool(true)
-            }
-            Some(b'f') => {
-                self.parse_literal(b"false")?;
-                visitor.visit_bool(false)
-            }
-            _ => Err(self.data_err("expected a boolean")),
-        }
+        visitor.visit_bool(self.parse_bool()?)
     }
 
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -1521,10 +1666,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     #[inline]
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match self.parse_string()? {
-            Cow::Borrowed(value) => visitor.visit_borrowed_str(value),
-            Cow::Owned(value) => visitor.visit_string(value),
-        }
+        self.visit_json_string(visitor)
     }
 
     #[inline]
@@ -1687,8 +1829,9 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         }
     }
 
+    #[inline]
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.deserialize_str(visitor)
+        self.visit_json_string(visitor)
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -1731,6 +1874,7 @@ struct SliceSeqAccess<'a, 'de> {
 impl<'de> SeqAccess<'de> for SliceSeqAccess<'_, 'de> {
     type Error = Error;
 
+    #[inline]
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
         if self.finished {
             return Ok(None);
@@ -1765,6 +1909,7 @@ struct SliceMapAccess<'a, 'de> {
 impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
     type Error = Error;
 
+    #[inline]
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
         if self.finished {
             return Ok(None);
@@ -1793,12 +1938,47 @@ impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
         seed.deserialize(KeyDeserializer { key }).map(Some)
     }
 
+    #[inline]
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
         if !self.value_pending {
             return Err(self.deserializer.error("object key was not consumed"));
         }
         self.value_pending = false;
         seed.deserialize(&mut *self.deserializer)
+    }
+}
+
+struct StructKeyDeserializer<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+}
+
+impl<'de> de::Deserializer<'de> for StructKeyDeserializer<'_, 'de> {
+    type Error = Error;
+
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.de.visit_json_string(visitor)
+    }
+
+    #[inline]
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.de.visit_json_string(visitor)
+    }
+
+    #[inline]
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.de.visit_json_string(visitor)
+    }
+
+    #[inline]
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        self.de.visit_json_string(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map struct
+        enum ignored_any
     }
 }
 
@@ -1813,6 +1993,7 @@ struct StructMapAccess<'a, 'de> {
 impl<'de> MapAccess<'de> for StructMapAccess<'_, 'de> {
     type Error = Error;
 
+    #[inline]
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
         if self.finished {
             return Ok(None);
@@ -1835,19 +2016,15 @@ impl<'de> MapAccess<'de> for StructMapAccess<'_, 'de> {
         self.first = false;
         self.count += 1;
         self.deserializer.check_collection(self.count)?;
-        let key = self.deserializer.parse_string()?;
+        let key = seed.deserialize(StructKeyDeserializer {
+            de: self.deserializer,
+        })?;
         self.deserializer.expect_byte(b':')?;
         self.value_pending = true;
-        match key {
-            Cow::Borrowed(key) => seed
-                .deserialize(BorrowedStrDeserializer::<Error>::new(key))
-                .map(Some),
-            Cow::Owned(key) => seed
-                .deserialize(StringDeserializer::<Error>::new(key))
-                .map(Some),
-        }
+        Ok(Some(key))
     }
 
+    #[inline]
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
         if !self.value_pending {
             return Err(self.deserializer.error("object key was not consumed"));

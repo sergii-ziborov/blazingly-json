@@ -11,10 +11,11 @@ JSONL workloads.
 in mcport, Weavatrix Rust, RadioChron, Blazingly, and BlazingAPI, then tested
 differentially against `serde_json`.
 
-The general compatible parser is only modestly faster. The large gain comes
-from changing protocol architecture: borrow the envelope, avoid a mutable DOM,
-serialize responses directly, and use an exact schema-aware recognizer where
-the producer emits a canonical layout.
+The general compatible parser is now ahead of `serde_json` on the measured
+protocol workloads. The large remaining gain still comes from changing
+architecture: borrow the envelope, avoid a mutable DOM, serialize responses
+directly, and use an exact schema-aware recognizer where the producer emits a
+canonical layout.
 
 Current status: pre-1.0 and published. The crate passes differential and
 property tests, Rust 1.78, strict Clippy, rustdoc, packaging, Linux CI, and
@@ -24,7 +25,7 @@ decodes with, on every request that carries a JSON body.
 
 ## Performance summary
 
-Local Windows measurements on 14 September 2026, Intel Core Ultra 7 255U,
+Local Windows measurements on 14 September 2026 (0.1.9), Intel Core Ultra 7 255U,
 Rust 1.97.1, `x86_64-pc-windows-gnu`. Each custom harness ran three times
 pinned to logical processor 0 at high priority and reports median ranges.
 These are workload measurements, not universal parser claims.
@@ -66,16 +67,19 @@ still fall back. Three pinned `mixed_traffic` / envelope
 
 | Path | Median range | vs typed `serde_json` |
 | --- | ---: | ---: |
-| `from_json_slice` compact `tools/call` | 30.20-31.40 ns | 3.12-3.29x |
-| `from_json_slice` shuffled success mix | 81.30-83.60 ns | 1.27-1.75x |
-| `from_json_str` exact JSON-RPC envelope | 39.30-41.30 ns | 3.21-3.43x |
-| forced `decode_slice` compact | 133.20-134.50 ns | 0.72-0.75x |
-| typed `serde_json` compact `tools/call` | 96.60-99.40 ns | 1.00x |
+| `from_json_slice` compact `tools/call` | 30.00-31.80 ns | 3.03-3.36x |
+| `from_json_slice` shuffled success mix | 72.80-77.30 ns | 1.25-1.38x |
+| `from_json_str` exact JSON-RPC envelope | 39.40-41.70 ns | 3.57-3.82x |
+| `from_slice` compact (Serde API) | 77.50-78.40 ns | 1.24-1.30x |
+| forced `decode_slice` compact | 86.90-88.90 ns | 1.08-1.16x |
+| typed `serde_json` compact `tools/call` | 96.40-100.80 ns | 1.00x |
 
 The shuffled mix includes whitespace, extras, optional present/absent, Unicode,
 and escapes. Reorder and escaped strings miss the exact path and still decode.
 That is why mixed traffic stays above 1x while remaining far below a compact
-hit.
+hit. Forced `decode_slice` and ordinary `from_slice` are now faster than
+`serde_json` on the same borrowed `Cow` model; the general parser no longer
+loses that comparison.
 
 ### MCP runtime architecture
 
@@ -106,7 +110,7 @@ verbatim serialization, `from_string`, `from_string_unchecked`, `get`,
 from `&RawValue`.
 
 Three paired local runs after warm-up produced these ranges
-(previous snapshot; not re-run for 0.1.8):
+(previous snapshot; not re-run for 0.1.9):
 
 | Workload | Speedup over `serde_json::RawValue` |
 | --- | ---: |
@@ -142,20 +146,20 @@ fallback.
 ### Compatible API and large payloads
 
 The compatible owned/typed path does not reach a multiple-times speedup.
-On this snapshot it is a few percent either way:
+On this snapshot it is ahead of `serde_json` on every paired row:
 
 | Workload | blazingly-json | serde_json | Difference |
 | --- | ---: | ---: | ---: |
-| MCP mutable `Value` parse | 935.36-946.77 ns | 941.61-947.45 ns | -0.03% to +0.67% |
-| JWT mutable `Value` parse | 1,181.93-1,209.10 ns | 1,109.26-1,132.85 ns | -5.60% to -7.52% |
-| MCP typed parse | 644.98-663.82 ns | 579.71-598.13 ns | -9.44% to -10.12% |
-| MCP typed encode | 168.66-174.31 ns | 153.22-159.31 ns | -8.13% to -10.88% |
-| Weavatrix-like graph parse | 39.69-39.90 us | 31.30-32.12 us | -19.49% to -21.12% |
-| Weavatrix-like graph encode | 9.53-10.77 us | 9.60-10.23 us | -5.08% to +3.58% |
-| Cargo artifact JSONL parse | 735.21-920.72 ns | 743.68-1,115.09 ns | +1.15% to +21.11% |
+| MCP mutable `Value` parse | 875.30-900.41 ns | 947.86-976.96 ns | +8.01% to +8.50% |
+| JWT mutable `Value` parse | 1,104.69-1,118.94 ns | 1,130.95-1,142.04 ns | +2.06% to +2.88% |
+| MCP typed parse | 514.47-530.05 ns | 602.91-622.53 ns | +17.15% to +17.45% |
+| MCP typed encode | 171.20-176.59 ns | 178.18-182.66 ns | +3.43% to +4.60% |
+| Weavatrix-like graph parse | 28.18-28.85 us | 32.21-32.90 us | +14.07% to +14.29% |
+| Weavatrix-like graph encode | 9.62-9.98 us | 10.92-11.20 us | +12.21% to +13.49% |
+| Cargo artifact JSONL parse | 559.40-577.14 ns | 783.59-807.74 ns | +37.39% to +40.12% |
 
 Large-payload MiB/s rows and stripped-exe sizes below are the previous local
-snapshot; they were not re-run for 0.1.8.
+snapshot; they were not re-run for this pass.
 
 | Workload | blazingly-json | serde_json | Difference |
 | --- | ---: | ---: | ---: |

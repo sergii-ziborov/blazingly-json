@@ -569,9 +569,9 @@ fn decode_object_fn(
 
 fn read_required(field: &ParsedField) -> TokenStream2 {
     match field.kind {
-        FieldKind::Bool => quote!(field.deserialize::<bool>()),
-        FieldKind::U64 => quote!(field.deserialize::<u64>()),
-        FieldKind::I64 => quote!(field.deserialize::<i64>()),
+        FieldKind::Bool => quote!(field.boolean()),
+        FieldKind::U64 => quote!(field.unsigned()),
+        FieldKind::I64 => quote!(field.signed()),
         FieldKind::Str => quote! {
             match field.string()? {
                 ::std::borrow::Cow::Borrowed(value) => ::core::result::Result::Ok(value),
