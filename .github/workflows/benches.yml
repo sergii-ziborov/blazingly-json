@@ -7,7 +7,12 @@ on:
   push:
     paths:
       - benches/**
+      - bench-simd/**
       - .github/workflows/benches.yml
+
+concurrency:
+  group: benches-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -20,22 +25,26 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bench-simd
       - name: Mixed traffic and string scan
         run: |
-          cargo bench --bench mixed_traffic
-          cargo bench --bench string_scan
+          mkdir -p bench-logs
+          cargo bench --bench mixed_traffic | tee bench-logs/mixed_traffic.txt
+          cargo bench --bench string_scan | tee bench-logs/string_scan.txt
       - name: Competitor snapshot
         run: |
-          cargo bench --bench competitors_linux
-          cargo run --release --manifest-path bench-simd/Cargo.toml
+          cargo bench --bench competitors_linux | tee bench-logs/competitors_linux.txt
+          cargo run --release --locked --manifest-path bench-simd/Cargo.toml | tee bench-logs/simd.txt
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: benches-${{ matrix.os }}
-          path: |
-            target/criterion
+          path: bench-logs
           if-no-files-found: ignore

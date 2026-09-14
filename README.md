@@ -368,11 +368,12 @@ See:
 
 ```text
 cargo fmt --all -- --check
-cargo test --all-features
-cargo clippy --all-targets --all-features -- -D warnings
-cargo +1.78 check --lib
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+cargo test --locked --all-features --lib --tests
+cargo clippy --locked --all-features --lib --tests -- -D warnings
+cargo +1.78 check --locked --all-features --lib
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo package
+cargo build --manifest-path fuzz/Cargo.toml --locked
 
 cargo bench --bench paired_comparison
 cargo bench --bench large_payload

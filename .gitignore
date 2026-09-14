@@ -1,2 +1,6 @@
 /target/
 /criterion/
+/fuzz/target/
+/bench-simd/target/
+WEAVATRIX.md
+

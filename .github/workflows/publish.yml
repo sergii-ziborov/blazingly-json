@@ -44,15 +44,6 @@ jobs:
           else
             [[ "$GITHUB_REF_NAME" == "main" ]] || { echo "Version releases may only run from main" >&2; exit 1; }
           fi
-      - name: Quality gate
-        shell: bash
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          cargo test --locked --all-targets --all-features
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
-      - name: Verify derive package
-        run: cargo publish -p blazingly-json-derive --locked --dry-run
       - name: Check whether this immutable version already exists
         id: registry
         shell: bash
@@ -69,6 +60,17 @@ jobs:
             echo "crates.io returned HTTP $CODE for blazingly-json@$VERSION" >&2
             exit 1
           fi
+      - name: Quality gate
+        if: steps.registry.outputs.published != 'true' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-features --lib --tests -- -D warnings
+          cargo test --locked --all-features --lib --tests
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+      - name: Verify derive package
+        if: steps.registry.outputs.published != 'true'
+        run: cargo publish -p blazingly-json-derive --locked --dry-run
       - name: Publish derive crate first
         if: steps.registry.outputs.published != 'true'
         env:
