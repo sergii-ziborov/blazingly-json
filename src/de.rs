@@ -1,7 +1,7 @@
 use crate::raw::RAW_JSON_TOKEN;
 use crate::raw_value::RAW_VALUE_TOKEN;
 use crate::swar::find_string_special;
-use crate::{Error, Result};
+use crate::{Error, Limits, Result};
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
@@ -11,8 +11,6 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::fmt;
 use std::str;
-
-const MAX_DEPTH: usize = 128;
 
 #[inline]
 fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
@@ -205,6 +203,7 @@ pub struct Deserializer<'de> {
     source: Option<&'de str>,
     index: usize,
     depth: usize,
+    limits: Limits,
     value_pending: bool,
 }
 
@@ -222,6 +221,7 @@ pub struct Object<'cursor, 'de> {
     deserializer: &'cursor mut Deserializer<'de>,
     first: bool,
     finished: bool,
+    members: usize,
 }
 
 /// One object member. The value must be consumed with one of this type's
@@ -240,8 +240,15 @@ impl<'de> JsonCursor<'de> {
     #[must_use]
     #[inline]
     pub const fn from_slice(input: &'de [u8]) -> Self {
+        Self::from_slice_with(input, Limits::DEFAULT)
+    }
+
+    /// Creates a cursor over a byte slice with explicit resource limits.
+    #[must_use]
+    #[inline]
+    pub const fn from_slice_with(input: &'de [u8], limits: Limits) -> Self {
         Self {
-            deserializer: Deserializer::from_slice(input),
+            deserializer: Deserializer::from_slice_with(input, limits),
         }
     }
 
@@ -250,8 +257,15 @@ impl<'de> JsonCursor<'de> {
     #[inline]
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(input: &'de str) -> Self {
+        Self::from_str_with(input, Limits::DEFAULT)
+    }
+
+    /// Creates a cursor over a UTF-8 string with explicit resource limits.
+    #[must_use]
+    #[inline]
+    pub fn from_str_with(input: &'de str, limits: Limits) -> Self {
         Self {
-            deserializer: Deserializer::from_str(input),
+            deserializer: Deserializer::from_str_with(input, limits),
         }
     }
 
@@ -268,6 +282,7 @@ impl<'de> JsonCursor<'de> {
         &mut self,
         visitor: impl FnOnce(&mut Object<'_, 'de>) -> Result<T>,
     ) -> Result<T> {
+        self.deserializer.ensure_input_limit()?;
         visit_object(&mut self.deserializer, visitor)
     }
 
@@ -311,6 +326,8 @@ impl<'de> Object<'_, 'de> {
                 return Err(self.deserializer.error("trailing comma in object"));
             }
         }
+        self.members += 1;
+        self.deserializer.check_collection(self.members)?;
         let name = self.deserializer.parse_string()?;
         self.deserializer.expect_byte(b':')?;
         self.deserializer.value_pending = true;
@@ -414,6 +431,7 @@ fn visit_object<'de, T>(
         deserializer,
         first: true,
         finished: false,
+        members: 0,
     };
     let value = visitor(&mut object)?;
     object.finish()?;
@@ -423,11 +441,17 @@ fn visit_object<'de, T>(
 impl<'de> Deserializer<'de> {
     #[must_use]
     pub const fn from_slice(input: &'de [u8]) -> Self {
+        Self::from_slice_with(input, Limits::DEFAULT)
+    }
+
+    #[must_use]
+    pub const fn from_slice_with(input: &'de [u8], limits: Limits) -> Self {
         Self {
             input,
             source: None,
             index: 0,
             depth: 0,
+            limits,
             value_pending: false,
         }
     }
@@ -435,11 +459,17 @@ impl<'de> Deserializer<'de> {
     #[must_use]
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(input: &'de str) -> Self {
+        Self::from_str_with(input, Limits::DEFAULT)
+    }
+
+    #[must_use]
+    pub fn from_str_with(input: &'de str, limits: Limits) -> Self {
         Self {
             input: input.as_bytes(),
             source: Some(input),
             index: 0,
             depth: 0,
+            limits,
             value_pending: false,
         }
     }
@@ -460,6 +490,50 @@ impl<'de> Deserializer<'de> {
 
     fn error(&self, message: impl Into<String>) -> Error {
         Error::syntax(message, self.input, self.index)
+    }
+
+    fn eof(&self, message: impl Into<String>) -> Error {
+        Error::eof(message, self.input, self.index)
+    }
+
+    fn limit_err(&self, message: impl Into<String>) -> Error {
+        Error::limit_at(message, self.input, self.index)
+    }
+
+    fn data_err(&self, message: impl Into<String>) -> Error {
+        Error::data_at(message, self.input, self.index)
+    }
+
+    fn ensure_input_limit(&self) -> Result<()> {
+        if self.input.len() > self.limits.max_input {
+            Err(self.limit_err("input exceeds configured limit"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_collection(&self, count: usize) -> Result<()> {
+        if count > self.limits.max_collection {
+            Err(self.limit_err("collection exceeds configured limit"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_string_len(&self, len: usize) -> Result<()> {
+        if len > self.limits.max_string {
+            Err(self.limit_err("string exceeds configured limit"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_number_len(&self, len: usize) -> Result<()> {
+        if len > self.limits.max_number {
+            Err(self.limit_err("number exceeds configured limit"))
+        } else {
+            Ok(())
+        }
     }
 
     #[inline]
@@ -523,7 +597,7 @@ impl<'de> Deserializer<'de> {
                 }
             }
             Some(_) => Err(self.error("trailing characters")),
-            None => Err(self.error(unexpected_end)),
+            None => Err(self.eof(unexpected_end)),
         }
     }
 
@@ -541,8 +615,8 @@ impl<'de> Deserializer<'de> {
 
     #[inline]
     fn enter(&mut self) -> Result<()> {
-        if self.depth >= MAX_DEPTH {
-            return Err(self.error("recursion limit exceeded"));
+        if self.depth >= self.limits.max_depth {
+            return Err(self.limit_err("recursion limit exceeded"));
         }
         self.depth += 1;
         Ok(())
@@ -570,6 +644,7 @@ impl<'de> Deserializer<'de> {
         match self.input[special] {
             b'"' => {
                 let raw = &self.input[start..special];
+                self.check_string_len(raw.len())?;
                 self.index = special + 1;
                 debug_assert_eq!(raw, &source.as_bytes()[start..special]);
                 Ok(Cow::Borrowed(&source[start..special]))
@@ -622,6 +697,7 @@ impl<'de> Deserializer<'de> {
             }
             match self.input[self.index] {
                 b'"' => {
+                    self.check_string_len(output.len())?;
                     self.index += 1;
                     return Ok(Cow::Owned(output));
                 }
@@ -683,6 +759,7 @@ impl<'de> Deserializer<'de> {
             return Err(self.error("expected a string"));
         }
         self.index += 1;
+        let start = self.index;
 
         loop {
             let Some(relative) = find_string_special(&self.input[self.index..]) else {
@@ -691,6 +768,7 @@ impl<'de> Deserializer<'de> {
             let special = self.index + relative;
             match self.input[special] {
                 b'"' => {
+                    self.check_string_len(special.saturating_sub(start))?;
                     self.index = special + 1;
                     return Ok(());
                 }
@@ -748,7 +826,7 @@ impl<'de> Deserializer<'de> {
             Some(b'[') => self.skip_array_at(),
             Some(b'{') => self.skip_object_at(),
             Some(_) => Err(self.error("expected a JSON value")),
-            None => Err(self.error("unexpected end of input")),
+            None => Err(self.eof("unexpected end of input")),
         }
     }
 
@@ -774,7 +852,10 @@ impl<'de> Deserializer<'de> {
                 self.index += 1;
                 return Ok(());
             }
+            let mut count = 0;
             loop {
+                count += 1;
+                self.check_collection(count)?;
                 self.skip_value_at()?;
                 self.skip_whitespace();
                 match self.input.get(self.index) {
@@ -805,7 +886,10 @@ impl<'de> Deserializer<'de> {
                 self.index += 1;
                 return Ok(());
             }
+            let mut count = 0;
             loop {
+                count += 1;
+                self.check_collection(count)?;
                 self.skip_string_at()?;
                 self.skip_whitespace();
                 if self.input.get(self.index) != Some(&b':') {
@@ -837,7 +921,7 @@ impl<'de> Deserializer<'de> {
         self.utf8_source()?;
         self.skip_whitespace();
         let start = self.index;
-        let remaining_depth = MAX_DEPTH.saturating_sub(self.depth);
+        let remaining_depth = self.limits.max_depth.saturating_sub(self.depth);
         if let Some(end) = compact_number_array_end(self.input, start, remaining_depth)
             .or_else(|| compact_flat_object_array_end(self.input, start, remaining_depth))
         {
@@ -907,6 +991,7 @@ impl<'de> Deserializer<'de> {
             }
         }
 
+        self.check_number_len(index.saturating_sub(self.index))?;
         self.index = index;
         Ok(())
     }
@@ -988,6 +1073,7 @@ impl<'de> Deserializer<'de> {
             }
         }
 
+        self.check_number_len(self.index.saturating_sub(start))?;
         let raw = str::from_utf8(&self.input[start..self.index])
             .map_err(|_| self.error("number is not ASCII"))?;
         Ok(ParsedNumber {
@@ -1208,7 +1294,19 @@ impl ParsedNumber<'_> {
 /// Returns an error for malformed JSON, trailing data, or a Serde type mismatch.
 #[inline]
 pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
-    let mut deserializer = Deserializer::from_slice(input);
+    from_slice_with(input, Limits::DEFAULT)
+}
+
+/// Deserializes one complete JSON value from a byte slice with explicit limits.
+///
+/// # Errors
+///
+/// Returns an error for malformed JSON, trailing data, a limit violation, or a
+/// Serde type mismatch.
+#[inline]
+pub fn from_slice_with<'de, T: Deserialize<'de>>(input: &'de [u8], limits: Limits) -> Result<T> {
+    let mut deserializer = Deserializer::from_slice_with(input, limits);
+    deserializer.ensure_input_limit()?;
     let value = T::deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
@@ -1221,7 +1319,19 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 /// Returns an error for malformed JSON, trailing data, or a Serde type mismatch.
 #[inline]
 pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T> {
-    let mut deserializer = Deserializer::from_str(input);
+    from_str_with(input, Limits::DEFAULT)
+}
+
+/// Deserializes one complete JSON value from a string with explicit limits.
+///
+/// # Errors
+///
+/// Returns an error for malformed JSON, trailing data, a limit violation, or a
+/// Serde type mismatch.
+#[inline]
+pub fn from_str_with<'de, T: Deserialize<'de>>(input: &'de str, limits: Limits) -> Result<T> {
+    let mut deserializer = Deserializer::from_str_with(input, limits);
+    deserializer.ensure_input_limit()?;
     let value = T::deserialize(&mut deserializer)?;
     deserializer.end()?;
     Ok(value)
@@ -1253,7 +1363,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             Some(b'{') => self.deserialize_map(visitor),
             Some(b'-' | b'0'..=b'9') => self.parse_number()?.visit_any(visitor),
             Some(_) => Err(self.error("expected a JSON value")),
-            None => Err(self.error("unexpected end of input")),
+            None => Err(self.eof("unexpected end of input")),
         }
     }
 
@@ -1268,7 +1378,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 self.parse_literal(b"false")?;
                 visitor.visit_bool(false)
             }
-            _ => Err(self.error("expected a boolean")),
+            _ => Err(self.data_err("expected a boolean")),
         }
     }
 
@@ -1423,6 +1533,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             deserializer: self,
             first: true,
             finished: false,
+            count: 0,
         });
         let end = self.end_container(b']', "trailing comma in array", "unexpected end of array");
         self.leave();
@@ -1454,6 +1565,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             first: true,
             finished: false,
             value_pending: false,
+            count: 0,
         });
         let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
         self.leave();
@@ -1531,6 +1643,7 @@ struct SliceSeqAccess<'a, 'de> {
     deserializer: &'a mut Deserializer<'de>,
     first: bool,
     finished: bool,
+    count: usize,
 }
 
 impl<'de> SeqAccess<'de> for SliceSeqAccess<'_, 'de> {
@@ -1553,6 +1666,8 @@ impl<'de> SeqAccess<'de> for SliceSeqAccess<'_, 'de> {
             }
         }
         self.first = false;
+        self.count += 1;
+        self.deserializer.check_collection(self.count)?;
         seed.deserialize(&mut *self.deserializer).map(Some)
     }
 }
@@ -1562,6 +1677,7 @@ struct SliceMapAccess<'a, 'de> {
     first: bool,
     finished: bool,
     value_pending: bool,
+    count: usize,
 }
 
 impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
@@ -1587,6 +1703,8 @@ impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
             }
         }
         self.first = false;
+        self.count += 1;
+        self.deserializer.check_collection(self.count)?;
         let key = self.deserializer.parse_string()?;
         self.deserializer.expect_byte(b':')?;
         self.value_pending = true;

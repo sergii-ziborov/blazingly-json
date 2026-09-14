@@ -142,7 +142,7 @@ canonical and borrowed APIs exist to remove that ownership work.
 
 ```toml
 [dependencies]
-blazingly-json = "0.1"
+blazingly-json = { version = "0.1", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -244,9 +244,38 @@ assert_eq!(method.as_deref(), Some("ping"));
 # Ok::<(), blazingly_json::Error>(())
 ```
 
-### Schema-aware canonical path
+### Generated schema codec
 
-Use this only as a recognizer with a mandatory fallback. A successful
+Describe the message once. The derive emits an order-independent decoder, a
+compact exact-layout recognizer for the declaration-order form, and an
+encoder. Both decoders share required fields, defaults, aliases, unknown-field
+policy, and duplicate detection — including keys that only become equal after
+JSON unescaping.
+
+```rust,ignore
+use blazingly_json::JsonObject;
+
+#[derive(JsonObject)]
+struct Call<'a> {
+    method: &'a str,
+    limit: u64,
+}
+
+let call = Call::from_json_str(r#"{"limit":20,"method":"search"}"#)?;
+assert_eq!((call.method, call.limit), ("search", 20));
+assert_eq!(call.encode_string()?, r#"{"method":"search","limit":20}"#);
+# Ok::<(), blazingly_json::Error>(())
+```
+
+Unsupported `serde` / `blazingly` attributes are compile errors. The optional
+`derive` feature keeps proc-macro infrastructure out of the core crate.
+
+### Expected-layout recognizer
+
+`CanonicalScanner` matches one frequent compact form. The word *canonical*
+here means that expected on-the-wire layout, not cryptographic JSON
+canonicalization and not a format for signatures. Use it through
+`JsonObject` or as a primitive with a mandatory fallback. A successful
 recognizer must consume the complete input.
 
 ```rust
@@ -273,15 +302,20 @@ if let Some((method, limit)) = recognized {
 ## Supported surface
 
 - `Value`, `Map<String, Value>`, `Number`, and `json!`;
-- `from_str`, `from_slice`, `from_value`;
-- `to_string`, pretty/string/vector/writer variants, and `to_value`;
+- `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`;
+- `JsonObject::from_json_str_with` / `from_json_slice_with` sharing the same `Limits`;
+- `to_string`, pretty/string/vector/writer variants, `to_vec_reuse`,
+  `append_to_vec`, `limit_capacity`, and `to_value`;
 - Serde structs, maps, sequences, options, enums, newtypes, and bytes;
 - string, boolean, signed, unsigned, float, null, array, and object values;
 - access, mutation, indexing, JSON Pointer, and `take`;
 - validated borrowed `RawJson`;
 - drop-in-style borrowed/boxed `RawValue` and `to_raw_value`;
 - routing-oriented `JsonCursor`;
-- exact-layout `CanonicalScanner` and `CanonicalBytesScanner`;
+- schema-derived `JsonObject` codecs (`derive` feature);
+- expected-layout `CanonicalScanner` and `CanonicalBytesScanner`;
+- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io;
+- `Limits` applied to every parser path;
 - strict RFC 8259 parsing with recursion limits and source locations.
 
 Deliberate 0.1 exclusions:
@@ -332,7 +366,7 @@ See:
 
 ```text
 cargo fmt --all -- --check
-cargo test
+cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
 cargo +1.78 check --lib
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
@@ -346,6 +380,7 @@ cargo bench --bench mcp_allocations
 cargo bench --bench mcport_end_to_end
 cargo bench --bench raw_value_comparison
 cargo bench --bench raw_value_allocations
+cargo bench --bench mixed_traffic
 ```
 
 ## License

@@ -42,7 +42,7 @@ impl RawValue {
     pub const FALSE: &'static Self = Self::from_borrowed("false");
 
     #[inline]
-    const fn from_borrowed(json: &str) -> &Self {
+    pub(crate) const fn from_borrowed(json: &str) -> &Self {
         // SAFETY: RawValue is repr(transparent) over its only field, `str`.
         // Therefore &str and &RawValue have identical data and metadata.
         unsafe { mem::transmute::<&str, &Self>(json) }
@@ -100,6 +100,12 @@ impl RawValue {
     #[inline]
     pub fn get(&self) -> &str {
         &self.json
+    }
+
+    /// Views this value as a [`crate::RawJson`] without copying.
+    #[must_use]
+    pub fn as_raw_json(&self) -> crate::RawJson<'_> {
+        crate::RawJson::new(self.get())
     }
 
     /// Copies the raw JSON bytes directly into an exactly sized vector.

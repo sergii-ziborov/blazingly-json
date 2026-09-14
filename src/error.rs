@@ -1,12 +1,29 @@
 use std::fmt;
 use std::io;
 
+/// Machine-readable class of a parse or encode failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorCategory {
+    /// The input is not grammatically valid JSON.
+    Syntax,
+    /// The JSON is well-formed but does not match the requested type or schema.
+    Data,
+    /// The input ended before a complete value.
+    Eof,
+    /// A configured resource limit was exceeded.
+    Limit,
+    /// The output writer failed.
+    Io,
+}
+
 /// Error returned while parsing or encoding JSON.
 #[derive(Debug)]
 pub struct Error {
     kind: ErrorKind,
+    category: ErrorCategory,
     line: usize,
     column: usize,
+    offset: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -17,6 +34,27 @@ enum ErrorKind {
 
 impl Error {
     pub(crate) fn syntax(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+        Self::located(ErrorCategory::Syntax, message, input, index)
+    }
+
+    pub(crate) fn eof(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+        Self::located(ErrorCategory::Eof, message, input, index)
+    }
+
+    pub(crate) fn limit_at(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+        Self::located(ErrorCategory::Limit, message, input, index)
+    }
+
+    pub(crate) fn data_at(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+        Self::located(ErrorCategory::Data, message, input, index)
+    }
+
+    pub(crate) fn located(
+        category: ErrorCategory,
+        message: impl Into<String>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
         let end = index.min(input.len());
         let line = 1 + memchr::memchr_iter(b'\n', &input[..end]).count();
         let column = input[..end]
@@ -25,29 +63,59 @@ impl Error {
             .map_or(end + 1, |position| end - position);
         Self {
             kind: ErrorKind::Message(message.into()),
+            category,
             line,
             column,
+            offset: Some(end),
+        }
+    }
+
+    pub(crate) fn classified(category: ErrorCategory, message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::Message(message.into()),
+            category,
+            line: 0,
+            column: 0,
+            offset: None,
         }
     }
 
     pub(crate) fn message(message: impl Into<String>) -> Self {
-        Self {
-            kind: ErrorKind::Message(message.into()),
-            line: 0,
-            column: 0,
-        }
+        Self::classified(ErrorCategory::Data, message)
     }
 
-    /// One-based line of a syntax error, or zero for a non-syntax error.
+    /// One-based line of a located error, or zero when no source position exists.
     #[must_use]
     pub const fn line(&self) -> usize {
         self.line
     }
 
-    /// One-based column of a syntax error, or zero for a non-syntax error.
+    /// One-based column of a located error, or zero when no source position exists.
     #[must_use]
     pub const fn column(&self) -> usize {
         self.column
+    }
+
+    /// Byte offset into the input, when the error has a source position.
+    #[must_use]
+    pub const fn byte_offset(&self) -> Option<usize> {
+        self.offset
+    }
+
+    /// Machine-readable error class.
+    #[must_use]
+    pub const fn category(&self) -> ErrorCategory {
+        self.category
+    }
+
+    /// Shifts a fragment error so [`Self::byte_offset`] refers to the original
+    /// request that contained this raw subdocument.
+    #[must_use]
+    pub fn with_base_offset(mut self, base: usize) -> Self {
+        if let Some(offset) = &mut self.offset {
+            *offset = offset.saturating_add(base);
+        }
+        self
     }
 
     /// Returns true when the error originated from an output writer.
@@ -98,8 +166,10 @@ impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self {
             kind: ErrorKind::Io(error),
+            category: ErrorCategory::Io,
             line: 0,
             column: 0,
+            offset: None,
         }
     }
 }

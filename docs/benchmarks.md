@@ -165,4 +165,9 @@ cargo bench --bench mcp_fast_path
 cargo bench --bench mcp_allocations
 cargo bench --bench raw_value_comparison
 cargo bench --bench raw_value_allocations
+cargo bench --bench mixed_traffic
 ```
+
+`mixed_traffic` reports exact-layout hits plus whitespace, reordered keys,
+extra fields, and a late truncated near-miss. Average dispatch time is
+`hit_rate × fast_path + miss_rate × (failed_recognize + fallback)`.

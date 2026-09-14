@@ -1,6 +1,10 @@
+[workspace]
+members = [".", "derive"]
+resolver = "2"
+
 [package]
 name = "blazingly-json"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 rust-version = "1.78"
 license = "MIT"
@@ -11,7 +15,12 @@ readme = "README.md"
 keywords = ["json", "serde", "mcp", "json-rpc", "performance"]
 categories = ["encoding", "parser-implementations", "web-programming"]
 
+[features]
+default = []
+derive = ["dep:blazingly-json-derive"]
+
 [dependencies]
+blazingly-json-derive = { version = "0.1.6", path = "derive", optional = true }
 itoa = "1.0.18"
 lexical-core = { version = "1.0.6", default-features = false, features = ["format", "parse-floats"] }
 memchr = "2.8.3"
@@ -69,4 +78,8 @@ pedantic = { level = "warn", priority = -1 }
 
 [[bench]]
 name = "serializer_paths"
+harness = false
+
+[[bench]]
+name = "mixed_traffic"
 harness = false

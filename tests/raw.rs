@@ -1,4 +1,4 @@
-use blazingly_json::{from_str, RawJson};
+use blazingly_json::{from_str, to_string, RawJson};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -69,4 +69,11 @@ fn raw_capture_matches_serde_json_for_supported_values() {
         let reference = serde_json::from_str::<&RawValue>(fixture).unwrap();
         assert_eq!(ours.get(), reference.get(), "fixture: {fixture}");
     }
+}
+
+#[test]
+fn raw_json_serializes_verbatim_and_converts_to_raw_value() {
+    let raw = from_str::<RawJson<'_>>(r#"{"a":1}"#).unwrap();
+    assert_eq!(raw.as_raw_value().as_raw_json().get(), raw.get());
+    assert_eq!(to_string(&raw).unwrap(), r#"{"a":1}"#);
 }

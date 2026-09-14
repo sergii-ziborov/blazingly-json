@@ -124,5 +124,40 @@ mod tests {
             let bytes = [byte];
             assert_eq!(find_string_special(&bytes), scalar(&bytes), "{byte:#04x}");
         }
+
+        // Length 1 only exercises the scalar tail. Repeat on full words so
+        // every lane of the SWAR path is checked against every byte value.
+        for byte in 0..=u8::MAX {
+            for length in [8_usize, 16] {
+                for position in 0..length {
+                    let mut bytes = vec![b'a'; length];
+                    bytes[position] = byte;
+                    assert_eq!(
+                        find_string_special(&bytes),
+                        scalar(&bytes),
+                        "len {length} pos {position} byte {byte:#04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_buffers_match_the_scalar_scan() {
+        let mut state = 0x1234_5678_u64;
+        for _ in 0..2_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let length = (state % 64) as usize;
+            let mut bytes = vec![0_u8; length];
+            for slot in &mut bytes {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *slot = u8::try_from((state >> 33) & 0xff).unwrap_or(0);
+            }
+            assert_eq!(find_string_special(&bytes), scalar(&bytes));
+        }
     }
 }

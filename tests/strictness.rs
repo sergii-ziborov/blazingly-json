@@ -67,10 +67,7 @@ fn wrap_in_objects(inner: &str, depth: usize) -> String {
     out
 }
 
-fn capture_raw_at_object_depth(
-    input: &str,
-    depth: usize,
-) -> blazingly_json::Result<RawJson<'_>> {
+fn capture_raw_at_object_depth(input: &str, depth: usize) -> blazingly_json::Result<RawJson<'_>> {
     fn descend<'de>(
         object: &mut blazingly_json::Object<'_, 'de>,
         remaining: usize,

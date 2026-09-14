@@ -293,6 +293,54 @@ pub fn to_writer<W: Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Resul
     value.serialize(&mut Serializer::new(writer))
 }
 
+/// Clears `buf` and writes compact JSON into it.
+///
+/// On error the buffer is cleared again so a reused allocation never keeps a
+/// partial document. This is the "replace" contract; use [`append_to_vec`] to
+/// keep existing bytes.
+///
+/// # Errors
+///
+/// Returns a serialization error or an error from writing into `buf`.
+#[inline]
+pub fn to_vec_reuse<T: Serialize + ?Sized>(buf: &mut Vec<u8>, value: &T) -> Result<()> {
+    buf.clear();
+    let result = to_writer(&mut *buf, value);
+    if result.is_err() {
+        buf.clear();
+    }
+    result
+}
+
+/// Appends compact JSON to `buf`.
+///
+/// On error the buffer is truncated back to its previous length so a failed
+/// write does not leave a partial suffix.
+///
+/// # Errors
+///
+/// Returns a serialization error or an error from writing into `buf`.
+#[inline]
+pub fn append_to_vec<T: Serialize + ?Sized>(buf: &mut Vec<u8>, value: &T) -> Result<()> {
+    let start = buf.len();
+    let result = to_writer(&mut *buf, value);
+    if result.is_err() {
+        buf.truncate(start);
+    }
+    result
+}
+
+/// Caps the retained allocation of a reusable output buffer.
+///
+/// A single huge response should not keep every later write on a multi-megabyte
+/// vector. `shrink_to` never drops bytes that are already in `buf`.
+#[inline]
+pub fn limit_capacity(buf: &mut Vec<u8>, max_retained: usize) {
+    if buf.capacity() > max_retained {
+        buf.shrink_to(max_retained);
+    }
+}
+
 impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
     type Ok = ();
     type Error = Error;

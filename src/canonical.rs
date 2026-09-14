@@ -2,18 +2,25 @@
 // show a material protocol-path regression when LLVM does not inline them.
 #![allow(clippy::inline_always)]
 
-/// A zero-allocation recognizer for a known canonical JSON layout.
+/// A zero-allocation recognizer for one expected compact JSON layout.
 ///
-/// This is not a general JSON parser. It is an optimization primitive for
-/// generated or protocol-specific code that first attempts one exact layout
-/// and falls back to [`crate::JsonCursor`] when any expectation does not match.
-/// Every successful recognizer must consume and check the complete input.
+/// **Canonical here means the frequent on-the-wire form of a message**, not
+/// cryptographic JSON canonicalization (RFC 8785 / JCS) and not a format for
+/// signatures. The scanner matches one exact layout: field order, separators,
+/// and unescaped strings. Generated [`crate::JsonObject`] codecs try this path
+/// first and fall back to the order-independent decoder on any mismatch.
+///
+/// This is not a general JSON parser. Every successful recognizer must consume
+/// and check the complete input.
 #[derive(Clone, Copy, Debug)]
 pub struct CanonicalScanner<'a> {
     remaining: &'a str,
 }
 
-/// A zero-allocation canonical-layout recognizer over raw bytes.
+/// A zero-allocation expected-layout recognizer over raw bytes.
+///
+/// Same meaning of "canonical" as [`CanonicalScanner`]: one frequent compact
+/// form, not a signature format.
 ///
 /// Unlike converting the complete input with [`std::str::from_utf8`] first,
 /// this scanner validates only captured string fields. Structural fragments
@@ -88,6 +95,37 @@ impl<'a> CanonicalScanner<'a> {
         }
         self.remaining = &self.remaining[length..];
         Some(value)
+    }
+
+    /// Consumes a signed JSON integer that fits in `i64`.
+    #[inline(always)]
+    pub fn signed(&mut self) -> Option<i64> {
+        let saved = self.remaining;
+        let negative = if let Some(rest) = self.remaining.strip_prefix('-') {
+            self.remaining = rest;
+            true
+        } else {
+            false
+        };
+        let Some(magnitude) = self.unsigned() else {
+            self.remaining = saved;
+            return None;
+        };
+        if negative {
+            if magnitude == (i64::MAX as u64) + 1 {
+                Some(i64::MIN)
+            } else if let Ok(value) = i64::try_from(magnitude) {
+                Some(-value)
+            } else {
+                self.remaining = saved;
+                None
+            }
+        } else if let Ok(value) = i64::try_from(magnitude) {
+            Some(value)
+        } else {
+            self.remaining = saved;
+            None
+        }
     }
 
     /// Consumes `true` or `false`.
@@ -192,6 +230,37 @@ impl<'a> CanonicalBytesScanner<'a> {
         }
         self.remaining = &self.remaining[length..];
         Some(value)
+    }
+
+    /// Consumes a signed JSON integer that fits in `i64`.
+    #[inline(always)]
+    pub fn signed(&mut self) -> Option<i64> {
+        let saved = self.remaining;
+        let negative = if let Some(rest) = self.remaining.strip_prefix(b"-") {
+            self.remaining = rest;
+            true
+        } else {
+            false
+        };
+        let Some(magnitude) = self.unsigned() else {
+            self.remaining = saved;
+            return None;
+        };
+        if negative {
+            if magnitude == (i64::MAX as u64) + 1 {
+                Some(i64::MIN)
+            } else if let Ok(value) = i64::try_from(magnitude) {
+                Some(-value)
+            } else {
+                self.remaining = saved;
+                None
+            }
+        } else if let Ok(value) = i64::try_from(magnitude) {
+            Some(value)
+        } else {
+            self.remaining = saved;
+            None
+        }
     }
 
     /// Consumes `true` or `false`.

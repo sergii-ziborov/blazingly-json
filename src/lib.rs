@@ -1,8 +1,10 @@
 //! Focused JSON parsing and encoding for Blazingly protocol workloads.
 
 mod canonical;
+mod codec;
 mod de;
 mod error;
+mod limits;
 mod map;
 mod number;
 mod raw;
@@ -13,16 +15,26 @@ pub mod value;
 mod value_de;
 
 pub use canonical::{CanonicalBytesScanner, CanonicalScanner};
-pub use de::{from_slice, from_str, Deserializer, Field, JsonCursor, Object};
-pub use error::{Error, Result};
+pub use codec::{
+    duplicate_field, expected_borrowed_string, missing_field, unknown_field, JsonObject,
+};
+pub use de::{
+    from_slice, from_slice_with, from_str, from_str_with, Deserializer, Field, JsonCursor, Object,
+};
+pub use error::{Error, ErrorCategory, Result};
+pub use limits::Limits;
 pub use map::Map;
 pub use number::Number;
 pub use raw::RawJson;
 pub use raw_value::{to_raw_value, RawValue};
 pub use ser::{
-    to_string, to_string_pretty, to_value, to_vec, to_vec_pretty, to_writer, Serializer,
+    append_to_vec, limit_capacity, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
+    to_vec_reuse, to_writer, Serializer,
 };
 pub use value::{from_value, Value, ValueIndex};
+
+#[cfg(feature = "derive")]
+pub use blazingly_json_derive::JsonObject;
 
 #[doc(hidden)]
 #[macro_export]

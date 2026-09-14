@@ -1,0 +1,19 @@
+[package]
+name = "blazingly-json-derive"
+version = "0.1.6"
+edition = "2021"
+rust-version = "1.78"
+license = "MIT"
+description = "Proc-macro JsonObject codecs for blazingly-json"
+repository = "https://github.com/sergii-ziborov/blazingly-json"
+readme = "README.md"
+keywords = ["json", "serde", "derive"]
+categories = ["encoding", "parser-implementations"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "2.0", features = ["full"] }

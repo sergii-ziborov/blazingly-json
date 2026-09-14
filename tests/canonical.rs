@@ -88,6 +88,20 @@ fn invalid_utf8_never_becomes_a_borrowed_string() {
 }
 
 #[test]
+fn signed_restores_remaining_when_the_integer_does_not_fit() {
+    let mut scanner = CanonicalScanner::new("9223372036854775808,");
+    assert!(scanner.signed().is_none());
+    assert_eq!(scanner.remaining(), "9223372036854775808,");
+
+    let mut scanner = CanonicalBytesScanner::new(b"9223372036854775808,");
+    assert!(scanner.signed().is_none());
+    assert_eq!(scanner.remaining(), b"9223372036854775808,");
+
+    let mut scanner = CanonicalScanner::new("-9223372036854775808");
+    assert_eq!(scanner.signed(), Some(i64::MIN));
+}
+
+#[test]
 fn byte_input_is_validated_once_before_matching() {
     let mut scanner = CanonicalBytesScanner::new(br#"{"enabled":true}"#);
     scanner.literal(r#"{"enabled":"#).unwrap();
