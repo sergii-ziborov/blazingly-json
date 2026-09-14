@@ -33,6 +33,13 @@ pub use ser::{
 };
 pub use value::{from_value, Value, ValueIndex};
 
+/// Hidden hook so benches and fuzz targets can compare SWAR against scalar.
+#[doc(hidden)]
+#[must_use]
+pub fn __find_string_special(bytes: &[u8]) -> Option<usize> {
+    swar::find_string_special(bytes)
+}
+
 #[cfg(feature = "derive")]
 pub use blazingly_json_derive::JsonObject;
 

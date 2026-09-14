@@ -18,6 +18,9 @@ concurrency:
   group: publish-crate-${{ github.repository }}
   cancel-in-progress: false
 
+env:
+  CRATES_UA: weavatrix-release-verifier/1.0 (https://github.com/sergii-ziborov/blazingly-json)
+
 jobs:
   crates-io:
     runs-on: ubuntu-24.04
@@ -55,12 +58,16 @@ jobs:
         shell: bash
         run: |
           VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="blazingly-json") | .version')"
-          if curl --fail --silent --show-error \
-            "https://crates.io/api/v1/crates/blazingly-json/$VERSION" |
-            jq -e --arg version "$VERSION" '.version.num == $version' >/dev/null; then
+          CODE="$(curl --silent --show-error --output /tmp/crate.json --write-out '%{http_code}' \
+            --user-agent "$CRATES_UA" \
+            "https://crates.io/api/v1/crates/blazingly-json/$VERSION")"
+          if [[ "$CODE" == "200" ]] && jq -e --arg version "$VERSION" '.version.num == $version' /tmp/crate.json >/dev/null; then
             echo "published=true" >> "$GITHUB_OUTPUT"
-          else
+          elif [[ "$CODE" == "404" ]]; then
             echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "crates.io returned HTTP $CODE for blazingly-json@$VERSION" >&2
+            exit 1
           fi
       - name: Publish derive crate first
         if: steps.registry.outputs.published != 'true'
@@ -68,23 +75,17 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           DERIVE_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="blazingly-json-derive") | .version')"
-          if curl --fail --silent --show-error \
-            "https://crates.io/api/v1/crates/blazingly-json-derive/$DERIVE_VERSION" |
-            jq -e --arg version "$DERIVE_VERSION" '.version.num == $version' >/dev/null; then
+          CODE="$(curl --silent --show-error --output /tmp/derive.json --write-out '%{http_code}' \
+            --user-agent "$CRATES_UA" \
+            "https://crates.io/api/v1/crates/blazingly-json-derive/$DERIVE_VERSION")"
+          if [[ "$CODE" == "200" ]] && jq -e --arg version "$DERIVE_VERSION" '.version.num == $version' /tmp/derive.json >/dev/null; then
             echo "blazingly-json-derive@$DERIVE_VERSION already published"
-          else
+          elif [[ "$CODE" == "404" ]]; then
             cargo publish -p blazingly-json-derive --locked --no-verify
+          else
+            echo "crates.io returned HTTP $CODE for blazingly-json-derive@$DERIVE_VERSION" >&2
+            exit 1
           fi
-          for attempt in $(seq 1 24); do
-            if curl --fail --silent --show-error \
-              "https://crates.io/api/v1/crates/blazingly-json-derive/$DERIVE_VERSION" |
-              jq -e --arg version "$DERIVE_VERSION" '.version.num == $version' >/dev/null; then
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "blazingly-json-derive@$DERIVE_VERSION did not become visible on crates.io" >&2
-          exit 1
       - name: Publish immutable crate
         if: steps.registry.outputs.published != 'true'
         env:
@@ -96,7 +97,7 @@ jobs:
           VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="blazingly-json") | .version')"
           for attempt in $(seq 1 24); do
             if curl --fail --silent --show-error \
-              --user-agent "weavatrix-release-verifier/1.0 (https://github.com/sergii-ziborov/blazingly-json)" \
+              --user-agent "$CRATES_UA" \
               "https://crates.io/api/v1/crates/blazingly-json/$VERSION" |
               jq -e --arg version "$VERSION" '.version.num == $version' >/dev/null; then
               exit 0

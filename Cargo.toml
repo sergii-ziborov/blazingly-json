@@ -15,6 +15,13 @@ readme = "README.md"
 keywords = ["json", "serde", "mcp", "json-rpc", "performance"]
 categories = ["encoding", "parser-implementations", "web-programming"]
 
+exclude = [
+    "fuzz",
+    "bench-simd",
+    "tests/json_test_suite/test_parsing",
+    "WEAVATRIX.md",
+]
+
 [features]
 default = []
 derive = ["dep:blazingly-json-derive"]
@@ -82,4 +89,12 @@ harness = false
 
 [[bench]]
 name = "mixed_traffic"
+harness = false
+
+[[bench]]
+name = "string_scan"
+harness = false
+
+[[bench]]
+name = "competitors_linux"
 harness = false

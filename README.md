@@ -316,7 +316,9 @@ if let Some((method, limit)) = recognized {
 - expected-layout `CanonicalScanner` and `CanonicalBytesScanner`;
 - `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io;
 - `Limits` applied to every parser path;
-- strict RFC 8259 parsing with recursion limits and source locations.
+- strict RFC 8259 parsing with recursion limits and source locations;
+- vendored JSONTestSuite `y_`/`n_` fixtures plus a locked `i_` policy;
+- coverage-guided fuzz targets in `fuzz/` (nightly / libFuzzer).
 
 Deliberate 0.1 exclusions:
 
@@ -381,6 +383,10 @@ cargo bench --bench mcport_end_to_end
 cargo bench --bench raw_value_comparison
 cargo bench --bench raw_value_allocations
 cargo bench --bench mixed_traffic
+cargo bench --bench string_scan
+cargo bench --bench competitors_linux
+cargo run --release --manifest-path bench-simd/Cargo.toml
+cargo +nightly fuzz build
 ```
 
 ## License

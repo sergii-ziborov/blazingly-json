@@ -1,0 +1,58 @@
+[package]
+name = "blazingly-json-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+blazingly-json = { path = "..", features = ["derive"] }
+libfuzzer-sys = "0.4"
+serde = { version = "1", features = ["derive"] }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "parse_value"
+path = "fuzz_targets/parse_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "from_str_slice"
+path = "fuzz_targets/from_str_slice.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typed_vs_value"
+path = "fuzz_targets/typed_vs_value.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raw_paths"
+path = "fuzz_targets/raw_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_paths"
+path = "fuzz_targets/codec_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "swar_scalar"
+path = "fuzz_targets/swar_scalar.rs"
+test = false
+doc = false
+bench = false

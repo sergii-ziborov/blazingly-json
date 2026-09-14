@@ -166,7 +166,19 @@ cargo bench --bench mcp_allocations
 cargo bench --bench raw_value_comparison
 cargo bench --bench raw_value_allocations
 cargo bench --bench mixed_traffic
+cargo bench --bench string_scan
+cargo bench --bench competitors_linux
+cargo run --release --manifest-path bench-simd/Cargo.toml
 ```
+
+Linux x86_64 and ARM64 snapshots are produced by `.github/workflows/benches.yml`.
+`string_scan` compares memchr-then-validate with the shared SWAR scanner; it
+does not switch the canonical path by itself. A local Windows x86_64 snapshot
+had SWAR faster at 4/8/16/32/128/4096 bytes for ASCII, Unicode, and escaped
+payloads (about 3-5x on long unescaped strings). That is one host, not a
+reason to change the scanner without Linux/ARM numbers. `bench-simd` reports a
+copied mutable input and a prepared scratch buffer as two different simd-json
+costs.
 
 `mixed_traffic` reports exact-layout hits plus whitespace, reordered keys,
 extra fields, and a late truncated near-miss. Average dispatch time is

@@ -1,0 +1,41 @@
+name: Benches
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1"
+  push:
+    paths:
+      - benches/**
+      - .github/workflows/benches.yml
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Mixed traffic and string scan
+        run: |
+          cargo bench --bench mixed_traffic
+          cargo bench --bench string_scan
+      - name: Competitor snapshot
+        run: |
+          cargo bench --bench competitors_linux
+          cargo run --release --manifest-path bench-simd/Cargo.toml
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benches-${{ matrix.os }}
+          path: |
+            target/criterion
+          if-no-files-found: ignore

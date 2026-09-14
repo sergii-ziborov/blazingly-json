@@ -33,3 +33,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-features --lib
       - run: cargo check -p blazingly-json-derive
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-fuzz
+      - run: cargo fuzz build

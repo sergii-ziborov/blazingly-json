@@ -226,7 +226,14 @@ fn dispatch_cursor_typed(input: &[u8]) {
         })
         .unwrap();
     cursor.end().unwrap();
-    black_box((id, method, name, query, limit, include_source));
+    black_box((
+        id.expect("id"),
+        method.expect("method"),
+        name.expect("name"),
+        query.expect("query"),
+        limit.expect("limit"),
+        include_source.expect("include_source"),
+    ));
 }
 
 fn dispatch_reference_typed(input: &[u8]) {
