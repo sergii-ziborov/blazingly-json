@@ -44,6 +44,15 @@ impl Number {
     }
 
     #[must_use]
+    pub fn as_i128(&self) -> Option<i128> {
+        match self.0 {
+            Repr::I64(value) => Some(i128::from(value)),
+            Repr::U64(value) => Some(i128::from(value)),
+            Repr::F64(_) => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
         match self.0 {
             Repr::I64(value) => u64::try_from(value).ok(),

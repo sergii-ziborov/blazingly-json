@@ -200,6 +200,15 @@ impl<W: Write, F: Formatter> Serializer<W, F> {
     }
 
     #[inline]
+    fn write_f32(&mut self, value: f32) -> Result<()> {
+        if value.is_finite() {
+            self.write(zmij::Buffer::new().format_finite(value).as_bytes())
+        } else {
+            self.write(b"null")
+        }
+    }
+
+    #[inline]
     fn write_f64(&mut self, value: f64) -> Result<()> {
         if value.is_finite() {
             self.write(zmij::Buffer::new().format_finite(value).as_bytes())
@@ -350,7 +359,7 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
 
     #[inline]
     fn serialize_f32(self, value: f32) -> Result<()> {
-        self.write_f64(f64::from(value))
+        self.write_f32(value)
     }
 
     #[inline]
@@ -1256,9 +1265,13 @@ impl ser::Serializer for ValueSerializer {
     }
 
     fn serialize_i128(self, value: i128) -> Result<Value> {
-        let value =
-            i64::try_from(value).map_err(|_| Error::message("i128 is outside JSON range"))?;
-        Ok(Value::from(value))
+        if let Ok(value) = u64::try_from(value) {
+            Ok(Value::from(value))
+        } else if let Ok(value) = i64::try_from(value) {
+            Ok(Value::from(value))
+        } else {
+            Err(Error::message("i128 is outside JSON range"))
+        }
     }
 
     fn serialize_u8(self, value: u8) -> Result<Value> {

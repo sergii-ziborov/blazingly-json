@@ -82,6 +82,14 @@ impl Value {
     }
 
     #[must_use]
+    pub fn as_i128(&self) -> Option<i128> {
+        match self {
+            Self::Number(value) => value.as_i128(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(value) => value.as_u64(),

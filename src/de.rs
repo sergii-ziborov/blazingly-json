@@ -65,7 +65,10 @@ fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
 }
 
 #[inline]
-fn compact_number_array_end(bytes: &[u8], start: usize) -> Option<usize> {
+fn compact_number_array_end(bytes: &[u8], start: usize, remaining_depth: usize) -> Option<usize> {
+    if remaining_depth < 1 {
+        return None;
+    }
     let mut index = start;
     if bytes.get(index) != Some(&b'[') {
         return None;
@@ -108,9 +111,16 @@ fn compact_scalar_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 #[inline]
-fn compact_flat_object_array_end(bytes: &[u8], start: usize) -> Option<usize> {
+fn compact_flat_object_array_end(
+    bytes: &[u8],
+    start: usize,
+    remaining_depth: usize,
+) -> Option<usize> {
     if bytes.get(start..start + 2) == Some(b"[]") {
-        return Some(start + 2);
+        return (remaining_depth >= 1).then_some(start + 2);
+    }
+    if remaining_depth < 2 {
+        return None;
     }
     if bytes.get(start..start + 2) != Some(b"[{") {
         return None;
@@ -195,6 +205,7 @@ pub struct Deserializer<'de> {
     source: Option<&'de str>,
     index: usize,
     depth: usize,
+    value_pending: bool,
 }
 
 /// A low-level, allocation-free cursor for routing selected object fields.
@@ -214,7 +225,11 @@ pub struct Object<'cursor, 'de> {
 }
 
 /// One object member. The value must be consumed with one of this type's
-/// methods before requesting the next field.
+/// methods before requesting the next field or finishing the object.
+///
+/// Dropping an unread field is treated as an error on the next
+/// [`Object::next_field`] call or when the object is completed.
+#[must_use = "unread object fields leave the cursor in an invalid state"]
 pub struct Field<'cursor, 'de> {
     name: Cow<'de, str>,
     deserializer: &'cursor mut Deserializer<'de>,
@@ -278,6 +293,9 @@ impl<'de> Object<'_, 'de> {
         if self.finished {
             return Ok(None);
         }
+        if self.deserializer.value_pending {
+            return Err(self.deserializer.error("object value was not consumed"));
+        }
         self.deserializer.skip_whitespace();
         if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
             self.deserializer.index += 1;
@@ -295,6 +313,7 @@ impl<'de> Object<'_, 'de> {
         }
         let name = self.deserializer.parse_string()?;
         self.deserializer.expect_byte(b':')?;
+        self.deserializer.value_pending = true;
         Ok(Some(Field {
             name,
             deserializer: self.deserializer,
@@ -333,6 +352,7 @@ impl<'de> Field<'_, 'de> {
     /// Returns an error for malformed JSON.
     #[inline]
     pub fn skip(self) -> Result<()> {
+        self.deserializer.value_pending = false;
         self.deserializer.skip_value()
     }
 
@@ -343,6 +363,7 @@ impl<'de> Field<'_, 'de> {
     /// Returns an error for malformed JSON.
     #[inline]
     pub fn raw(self) -> Result<crate::RawJson<'de>> {
+        self.deserializer.value_pending = false;
         self.deserializer.capture_raw().map(crate::RawJson::new)
     }
 
@@ -353,6 +374,7 @@ impl<'de> Field<'_, 'de> {
     /// Returns an error when the value is not a valid JSON string.
     #[inline]
     pub fn string(self) -> Result<Cow<'de, str>> {
+        self.deserializer.value_pending = false;
         self.deserializer.parse_string()
     }
 
@@ -363,6 +385,7 @@ impl<'de> Field<'_, 'de> {
     /// Returns an error for malformed JSON or a type mismatch.
     #[inline]
     pub fn deserialize<T: Deserialize<'de>>(self) -> Result<T> {
+        self.deserializer.value_pending = false;
         T::deserialize(&mut *self.deserializer)
     }
 
@@ -375,6 +398,7 @@ impl<'de> Field<'_, 'de> {
     /// Returns an error for malformed JSON or when the value is not an object.
     #[inline]
     pub fn object<T>(self, visitor: impl FnOnce(&mut Object<'_, 'de>) -> Result<T>) -> Result<T> {
+        self.deserializer.value_pending = false;
         visit_object(self.deserializer, visitor)
     }
 }
@@ -404,6 +428,7 @@ impl<'de> Deserializer<'de> {
             source: None,
             index: 0,
             depth: 0,
+            value_pending: false,
         }
     }
 
@@ -415,6 +440,7 @@ impl<'de> Deserializer<'de> {
             source: Some(input),
             index: 0,
             depth: 0,
+            value_pending: false,
         }
     }
 
@@ -811,8 +837,9 @@ impl<'de> Deserializer<'de> {
         self.utf8_source()?;
         self.skip_whitespace();
         let start = self.index;
-        if let Some(end) = compact_number_array_end(self.input, start)
-            .or_else(|| compact_flat_object_array_end(self.input, start))
+        let remaining_depth = MAX_DEPTH.saturating_sub(self.depth);
+        if let Some(end) = compact_number_array_end(self.input, start, remaining_depth)
+            .or_else(|| compact_flat_object_array_end(self.input, start, remaining_depth))
         {
             self.index = end;
         } else {
@@ -1428,10 +1455,12 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             finished: false,
             value_pending: false,
         });
-        if value.is_err() {
-            self.leave();
+        let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
+        self.leave();
+        match (value, end) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (_, Err(error)) => Err(error),
         }
-        value
     }
 
     #[inline]
@@ -1547,8 +1576,6 @@ impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
         }
         self.deserializer.skip_whitespace();
         if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
-            self.deserializer.index += 1;
-            self.deserializer.leave();
             self.finished = true;
             return Ok(None);
         }

@@ -29,13 +29,8 @@ impl<'de> de::Deserializer<'de> for Value {
                     .expect("a JSON number must be representable as f64"),
             ),
             Self::String(value) => visitor.visit_string(value),
-            Self::Array(values) => visitor.visit_seq(ValueSeqAccess {
-                values: values.into_iter(),
-            }),
-            Self::Object(values) => visitor.visit_map(ValueMapAccess {
-                values: values.into_iter(),
-                pending: None,
-            }),
+            Self::Array(values) => visit_array(values, visitor),
+            Self::Object(values) => visit_object(values, visitor),
         }
     }
 
@@ -63,7 +58,7 @@ impl<'de> de::Deserializer<'de> for Value {
     }
 
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_i128(integer(&self)?)
+        visitor.visit_i128(signed_i128(&self)?)
     }
 
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -165,9 +160,7 @@ impl<'de> de::Deserializer<'de> for Value {
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self {
-            Self::Array(values) => visitor.visit_seq(ValueSeqAccess {
-                values: values.into_iter(),
-            }),
+            Self::Array(values) => visit_array(values, visitor),
             other => Err(type_error("array", &other)),
         }
     }
@@ -187,10 +180,7 @@ impl<'de> de::Deserializer<'de> for Value {
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self {
-            Self::Object(values) => visitor.visit_map(ValueMapAccess {
-                values: values.into_iter(),
-                pending: None,
-            }),
+            Self::Object(values) => visit_object(values, visitor),
             other => Err(type_error("object", &other)),
         }
     }
@@ -229,11 +219,46 @@ impl<'de> de::Deserializer<'de> for Value {
     }
 }
 
+fn visit_array<'de, V: Visitor<'de>>(values: Vec<Value>, visitor: V) -> Result<V::Value> {
+    let mut access = ValueSeqAccess {
+        values: values.into_iter(),
+    };
+    let value: V::Value = visitor.visit_seq(&mut access)?;
+    if access.values.next().is_some() {
+        return Err(Error::message("expected fewer elements in array"));
+    }
+    Ok(value)
+}
+
+fn visit_object<'de, V: Visitor<'de>>(
+    values: crate::Map<String, Value>,
+    visitor: V,
+) -> Result<V::Value> {
+    let mut access = ValueMapAccess {
+        values: values.into_iter(),
+        pending: None,
+    };
+    let value: V::Value = visitor.visit_map(&mut access)?;
+    if access.pending.is_some() {
+        return Err(Error::message("object value was not consumed"));
+    }
+    if access.values.next().is_some() {
+        return Err(Error::message("expected end of object"));
+    }
+    Ok(value)
+}
+
 fn integer<T: TryFrom<i64>>(value: &Value) -> Result<T> {
     let value = value
         .as_i64()
         .ok_or_else(|| type_error("signed integer", value))?;
     T::try_from(value).map_err(|_| Error::message("integer is out of range"))
+}
+
+fn signed_i128(value: &Value) -> Result<i128> {
+    value
+        .as_i128()
+        .ok_or_else(|| type_error("signed integer", value))
 }
 
 fn unsigned<T: TryFrom<u64>>(value: &Value) -> Result<T> {
