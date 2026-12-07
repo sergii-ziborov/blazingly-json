@@ -397,6 +397,30 @@ fn eisel_lemire<
     Some((mantissa, power2 as u64))
 }
 
+/// Converts `mantissa * 10^exp10` to the nearest `f64` without a fallback:
+/// Clinger's exact path, then Eisel-Lemire. `None` means "uncertain, use
+/// `core`'s parser". The caller guarantees `mantissa` holds every digit.
+#[inline]
+pub(crate) fn f64_from_parts(negative: bool, mantissa: u64, exp10: i64) -> Option<f64> {
+    let sign = u64::from(negative) << 63;
+    if mantissa == 0 {
+        return Some(f64::from_bits(sign));
+    }
+    if FAST_PATH && mantissa <= (1 << 53) {
+        let magnitude = match exp10 {
+            0 => Some(mantissa as f64),
+            1..=22 => Some(mantissa as f64 * POW10_F64[exp10 as usize]),
+            -22..=-1 => Some(mantissa as f64 / POW10_F64[(-exp10) as usize]),
+            _ => None,
+        };
+        if let Some(magnitude) = magnitude {
+            return Some(f64::from_bits(magnitude.to_bits() | sign));
+        }
+    }
+    let (mantissa, power2) = eisel_lemire::<52, -1023, 0x7FF, -4, 23>(exp10, mantissa)?;
+    Some(f64::from_bits(sign | (power2 << 52) | mantissa))
+}
+
 /// Parses the JSON number at the start of `bytes` as an `f64`.
 ///
 /// Returns the value and the number of bytes consumed, or `None` if the
@@ -405,28 +429,8 @@ fn eisel_lemire<
 pub(crate) fn parse_f64(bytes: &[u8]) -> Option<(f64, usize)> {
     let scanned = scan(bytes)?;
     if !scanned.truncated {
-        let sign = u64::from(scanned.negative) << 63;
-        if scanned.mantissa == 0 {
-            return Some((f64::from_bits(sign), scanned.len));
-        }
-        if FAST_PATH && scanned.mantissa <= (1 << 53) {
-            let magnitude = match scanned.exp10 {
-                0 => Some(scanned.mantissa as f64),
-                1..=22 => Some(scanned.mantissa as f64 * POW10_F64[scanned.exp10 as usize]),
-                -22..=-1 => Some(scanned.mantissa as f64 / POW10_F64[(-scanned.exp10) as usize]),
-                _ => None,
-            };
-            if let Some(magnitude) = magnitude {
-                return Some((f64::from_bits(magnitude.to_bits() | sign), scanned.len));
-            }
-        }
-        if let Some((mantissa, power2)) =
-            eisel_lemire::<52, -1023, 0x7FF, -4, 23>(scanned.exp10, scanned.mantissa)
-        {
-            return Some((
-                f64::from_bits(sign | (power2 << 52) | mantissa),
-                scanned.len,
-            ));
+        if let Some(value) = f64_from_parts(scanned.negative, scanned.mantissa, scanned.exp10) {
+            return Some((value, scanned.len));
         }
     }
     let value = std::str::from_utf8(&bytes[..scanned.len])
@@ -435,7 +439,6 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Option<(f64, usize)> {
         .ok()?;
     Some((value, scanned.len))
 }
-
 /// Parses the JSON number at the start of `bytes` as an `f32`, rounding
 /// directly from the decimal digits (never through `f64`).
 #[inline]

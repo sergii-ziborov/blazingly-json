@@ -8,7 +8,7 @@
     clippy::format_push_string
 )]
 
-use blazingly_json::{from_str, Value};
+use blazingly_json::{from_str, DocValue, Document, Value};
 
 struct Rng(u64);
 
@@ -184,4 +184,107 @@ fn syntax_rules_are_unchanged() {
     );
     assert!(from_str::<f32>("3.4028236e38").is_err());
     assert_eq!(from_str::<f64>("1e-999").unwrap(), 0.0);
+}
+
+/// Every number token of a JSON text that is a float (has `.`, `e` or `E`).
+fn float_tokens(json: &str) -> Vec<&str> {
+    let bytes = json.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                index += 1;
+                while bytes[index] != b'"' {
+                    index += if bytes[index] == b'\\' { 2 } else { 1 };
+                }
+                index += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = index;
+                while index < bytes.len()
+                    && matches!(bytes[index], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+                {
+                    index += 1;
+                }
+                let token = &json[start..index];
+                if token.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+                    tokens.push(token);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    tokens
+}
+
+fn value_floats(value: &Value, out: &mut Vec<u64>) {
+    match value {
+        Value::Number(number) if number.is_f64() => out.push(number.as_f64().unwrap().to_bits()),
+        Value::Array(items) => items.iter().for_each(|item| value_floats(item, out)),
+        Value::Object(map) => map.iter().for_each(|(_, item)| value_floats(item, out)),
+        _ => {}
+    }
+}
+
+fn doc_floats(value: DocValue<'_>, out: &mut Vec<u64>) {
+    if let Some(elements) = value.is_array().then(|| value.elements()) {
+        elements.for_each(|item| doc_floats(item, out));
+    } else if value.is_object() {
+        value
+            .members()
+            .for_each(|(_, member)| doc_floats(member, out));
+    } else if let Some(number) = value.as_number() {
+        if number.is_f64() {
+            out.push(number.as_f64().unwrap().to_bits());
+        }
+    }
+}
+
+/// Every float in a realistic document parses bit-identically to `core`'s
+/// `str::parse` as a typed `f64`, in a `Value` and in a `Document`.
+#[test]
+fn medium_document_floats_match_core_for_value_document_and_typed() {
+    const MEDIUM: &str = include_str!("data/medium.json");
+    let tokens = float_tokens(MEDIUM);
+    assert!(tokens.len() > 100, "fixture lost its floats");
+    let mut want: Vec<u64> = tokens
+        .iter()
+        .map(|token| token.parse::<f64>().unwrap().to_bits())
+        .collect();
+
+    // Typed `f64`, token by token and as one array in source order.
+    for (token, bits) in tokens.iter().zip(&want) {
+        assert_eq!(from_str::<f64>(token).unwrap().to_bits(), *bits, "{token}");
+    }
+    let typed: Vec<f64> = from_str(&format!("[{}]", tokens.join(","))).unwrap();
+    let typed: Vec<u64> = typed.iter().map(|value| value.to_bits()).collect();
+    assert_eq!(typed, want, "typed Vec<f64>");
+
+    // `Value` and `Document`, token by token.
+    for (token, bits) in tokens.iter().zip(&want) {
+        let value: Value = from_str(token).unwrap();
+        assert_eq!(
+            value.as_f64().map(f64::to_bits),
+            Some(*bits),
+            "Value {token}"
+        );
+        let doc = Document::parse(token).unwrap();
+        assert_eq!(
+            doc.root().as_f64().map(f64::to_bits),
+            Some(*bits),
+            "Document {token}"
+        );
+    }
+
+    // The whole document: same multiset of floats (map order differs).
+    want.sort_unstable();
+    let mut from_value = Vec::new();
+    value_floats(&from_str::<Value>(MEDIUM).unwrap(), &mut from_value);
+    from_value.sort_unstable();
+    assert_eq!(from_value, want, "Value of the whole document");
+    let mut from_doc = Vec::new();
+    doc_floats(Document::parse(MEDIUM).unwrap().root(), &mut from_doc);
+    from_doc.sort_unstable();
+    assert_eq!(from_doc, want, "Document of the whole document");
 }
