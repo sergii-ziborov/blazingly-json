@@ -134,3 +134,63 @@ fn i_fixtures_match_the_documented_policy() {
         }
     }
 }
+
+/// `from_reader` buffers and then parses like `from_slice`, so every fixture
+/// gets the same result, error category and position, read in any chunk size.
+#[cfg(feature = "std")]
+#[test]
+fn from_reader_matches_from_slice_on_every_fixture() {
+    use blazingly_json::from_reader;
+
+    for prefix in ["y_", "n_", "i_"] {
+        for (name, bytes) in fixtures(prefix) {
+            let expected = from_slice::<Value>(&bytes);
+            for chunk in [1, 7, 4096] {
+                let actual = from_reader::<_, Value>(ChunkedReader::new(&bytes, chunk));
+                match (&expected, actual) {
+                    (Ok(expected), Ok(actual)) => assert_eq!(expected, &actual, "{name}"),
+                    (Err(expected), Err(actual)) => assert_eq!(
+                        (
+                            expected.category(),
+                            expected.line(),
+                            expected.column(),
+                            expected.byte_offset()
+                        ),
+                        (
+                            actual.category(),
+                            actual.line(),
+                            actual.column(),
+                            actual.byte_offset()
+                        ),
+                        "{name}"
+                    ),
+                    (expected, actual) => panic!("{name}: slice {expected:?}, reader {actual:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// A reader that hands out at most `chunk` bytes per call.
+#[cfg(feature = "std")]
+struct ChunkedReader<'a> {
+    data: &'a [u8],
+    chunk: usize,
+}
+
+#[cfg(feature = "std")]
+impl<'a> ChunkedReader<'a> {
+    fn new(data: &'a [u8], chunk: usize) -> Self {
+        Self { data, chunk }
+    }
+}
+
+#[cfg(feature = "std")]
+impl std::io::Read for ChunkedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.chunk.min(buf.len()).min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}

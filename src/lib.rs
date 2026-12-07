@@ -45,6 +45,8 @@ mod map_key;
 mod number;
 mod raw;
 mod raw_value;
+#[cfg(feature = "std")]
+mod read;
 mod ser;
 mod stream;
 mod swar;
@@ -65,6 +67,8 @@ pub use map::Map;
 pub use number::Number;
 pub use raw::RawJson;
 pub use raw_value::{to_raw_value, RawValue};
+#[cfg(feature = "std")]
+pub use read::{from_reader, from_reader_with};
 pub use ser::{
     append_to_vec, limit_capacity, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
     to_vec_reuse, to_writer, Serializer,
