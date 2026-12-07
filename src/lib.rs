@@ -46,6 +46,7 @@ mod number;
 mod raw;
 mod raw_value;
 mod ser;
+mod stream;
 mod swar;
 pub mod value;
 mod value_de;
@@ -68,6 +69,7 @@ pub use ser::{
     append_to_vec, limit_capacity, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
     to_vec_reuse, to_writer, Serializer,
 };
+pub use stream::StreamDeserializer;
 pub use value::{from_value, Value, ValueIndex};
 
 /// Hidden hook so benches and fuzz targets can compare SWAR against scalar.

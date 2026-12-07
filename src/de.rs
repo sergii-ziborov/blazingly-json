@@ -592,6 +592,78 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    /// Turns this deserializer into an iterator over whitespace-separated JSON
+    /// values, like `serde_json`'s `Deserializer::into_iter`.
+    ///
+    /// Values that end in a delimiter (`{}`, `[]`, strings) may follow one
+    /// another directly (`{}{}`); a number or literal must be followed by
+    /// whitespace, the end of input, or one of `"{}[],:`. The iterator stops
+    /// for good after the first error. See
+    /// [`StreamDeserializer`](crate::StreamDeserializer).
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn into_iter<T: Deserialize<'de>>(self) -> crate::stream::StreamDeserializer<'de, T> {
+        crate::stream::StreamDeserializer::new(self)
+    }
+
+    // Helpers for the value streams (`stream.rs`, `read.rs`). They sit off the
+    // hot paths, and the end-of-input check never builds an `Error`: locating
+    // one counts lines from byte 0, which would make a stream loop O(n^2).
+
+    /// Skips whitespace and reports whether the input is exhausted.
+    #[inline]
+    pub(crate) fn at_end(&mut self) -> bool {
+        self.skip_whitespace();
+        self.index == self.input.len()
+    }
+
+    /// Current position in the input.
+    #[inline]
+    pub(crate) const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// The byte at the current position, without skipping whitespace.
+    #[inline]
+    pub(crate) fn current_byte(&self) -> Option<u8> {
+        self.byte()
+    }
+
+    /// Whether a value that started with `started_with` may end here: after a
+    /// number or literal the next byte must be whitespace, the end of input or
+    /// one of `"{}[],:` (`serde_json`'s `peek_end_of_value`). Containers and
+    /// strings delimit themselves.
+    #[inline]
+    pub(crate) fn after_value_ok(&self, started_with: u8) -> bool {
+        matches!(started_with, b'{' | b'[' | b'"')
+            || matches!(
+                self.byte(),
+                None | Some(
+                    b' ' | b'\n' | b'\r' | b'\t' | b'"' | b'{' | b'}' | b'[' | b']' | b',' | b':'
+                )
+            )
+    }
+
+    /// The error for a value that is followed by a byte it may not touch.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn trailing_characters(&self) -> Error {
+        self.error("trailing characters")
+    }
+
+    /// Deserializes the next value, locating any unlocated error like
+    /// [`from_str_with`] does.
+    #[inline]
+    pub(crate) fn deserialize_next<T: Deserialize<'de>>(&mut self) -> Result<T> {
+        T::deserialize(&mut *self).map_err(|error| self.locate(error))
+    }
+
+    /// Applies `Limits::max_input` to the whole input, like [`from_str_with`].
+    #[inline]
+    pub(crate) fn check_input_limit(&self) -> Result<()> {
+        self.ensure_input_limit()
+    }
+
     fn error(&self, message: impl Into<String>) -> Error {
         Error::syntax(message, self.input, self.index)
     }
