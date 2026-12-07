@@ -9,31 +9,67 @@ use serde::Serialize;
 use std::fmt;
 use std::io::Write;
 
-const ESCAPE_UNICODE: u8 = b'u';
+/// The escape for every byte a JSON string cannot carry literally, indexed by
+/// the byte. Written out as `&str` so the serializer only ever emits `str`
+/// pieces, which is what lets `to_string` fill a `String` without the UTF-8
+/// re-validation a `Vec<u8>` would need.
+const CONTROL_ESCAPES: [&str; 0x20] = [
+    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007", "\\b",
+    "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f", "\\u0010", "\\u0011", "\\u0012",
+    "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019", "\\u001a",
+    "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+];
 
-const fn escape_table() -> [u8; 256] {
-    let mut table = [0_u8; 256];
-    let mut index = 0;
-    while index < 0x20 {
-        table[index] = ESCAPE_UNICODE;
-        index += 1;
+#[inline]
+fn escape_for(byte: u8) -> &'static str {
+    match byte {
+        b'"' => "\\\"",
+        b'\\' => "\\\\",
+        _ => CONTROL_ESCAPES[usize::from(byte & 0x1f)],
     }
-    table[8] = b'b';
-    table[9] = b't';
-    table[10] = b'n';
-    table[12] = b'f';
-    table[13] = b'r';
-    table[34] = b'"';
-    table[92] = b'\\';
-    table
 }
 
-static ESCAPE: [u8; 256] = escape_table();
+/// Destination of the serializer's output.
+///
+/// The serializer only emits whole `str` pieces (punctuation, escapes, number
+/// text and slices of the input strings cut at ASCII bytes), so a `String`
+/// sink can take them as they are. Every [`std::io::Write`] is an output.
+#[doc(hidden)]
+pub trait Output {
+    /// Appends `text` to the output.
+    ///
+    /// # Errors
+    ///
+    /// Returns the writer's error.
+    fn write_str(&mut self, text: &str) -> std::io::Result<()>;
+
+    /// Appends `text` between double quotes. `text` needs no escaping.
+    ///
+    /// # Errors
+    ///
+    /// Returns the writer's error.
+    #[inline]
+    fn write_quoted(&mut self, text: &str) -> std::io::Result<()> {
+        self.write_str("\"")?;
+        self.write_str(text)?;
+        self.write_str("\"")
+    }
+}
+
+impl<W: Write + ?Sized> Output for W {
+    #[inline]
+    fn write_str(&mut self, text: &str) -> std::io::Result<()> {
+        self.write_all(text.as_bytes())
+    }
+}
 
 #[doc(hidden)]
 pub trait Formatter {
-    fn indent<W: Write>(&mut self, writer: &mut W, depth: usize) -> std::io::Result<()>;
-    fn write_colon<W: Write>(&mut self, writer: &mut W) -> std::io::Result<()>;
+    /// True when `indent` writes nothing and `write_colon` writes `:`.
+    const COMPACT: bool = false;
+
+    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> std::io::Result<()>;
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> std::io::Result<()>;
 }
 
 #[doc(hidden)]
@@ -41,14 +77,16 @@ pub trait Formatter {
 pub struct CompactFormatter;
 
 impl Formatter for CompactFormatter {
+    const COMPACT: bool = true;
+
     #[inline]
-    fn indent<W: Write>(&mut self, _writer: &mut W, _depth: usize) -> std::io::Result<()> {
+    fn indent<W: Output>(&mut self, _writer: &mut W, _depth: usize) -> std::io::Result<()> {
         Ok(())
     }
 
     #[inline]
-    fn write_colon<W: Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        writer.write_all(b":")
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_str(":")
     }
 }
 
@@ -58,20 +96,22 @@ pub struct PrettyFormatter;
 
 impl Formatter for PrettyFormatter {
     #[inline]
-    fn indent<W: Write>(&mut self, writer: &mut W, depth: usize) -> std::io::Result<()> {
-        writer.write_all(b"\n")?;
+    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> std::io::Result<()> {
+        writer.write_str("\n")?;
         for _ in 0..depth {
-            writer.write_all(b"  ")?;
+            writer.write_str("  ")?;
         }
         Ok(())
     }
 
     #[inline]
-    fn write_colon<W: Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        writer.write_all(b": ")
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        writer.write_str(": ")
     }
 }
 
+/// In-memory sink of `to_vec`. It does not go through `io::Write`, whose
+/// `Result` plumbing is pure overhead for a vector.
 struct VecWriter {
     bytes: Vec<u8>,
 }
@@ -84,20 +124,52 @@ impl VecWriter {
     }
 }
 
-impl Write for VecWriter {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
+/// In-memory sink of `to_string`: every piece is already a `str`, so the
+/// result needs no UTF-8 check.
+struct StringWriter {
+    text: String,
+}
 
+impl StringWriter {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            text: String::with_capacity(capacity),
+        }
+    }
+}
+
+// `VecWriter` and `StringWriter` do not implement `io::Write`, so these impls
+// do not overlap the blanket one.
+impl Output for VecWriter {
     #[inline]
-    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.bytes.extend_from_slice(bytes);
+    fn write_str(&mut self, text: &str) -> std::io::Result<()> {
+        self.bytes.extend_from_slice(text.as_bytes());
         Ok(())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    #[inline]
+    fn write_quoted(&mut self, text: &str) -> std::io::Result<()> {
+        self.bytes.reserve(text.len() + 2);
+        self.bytes.push(b'"');
+        self.bytes.extend_from_slice(text.as_bytes());
+        self.bytes.push(b'"');
+        Ok(())
+    }
+}
+
+impl Output for StringWriter {
+    #[inline]
+    fn write_str(&mut self, text: &str) -> std::io::Result<()> {
+        self.text.push_str(text);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_quoted(&mut self, text: &str) -> std::io::Result<()> {
+        self.text.reserve(text.len() + 2);
+        self.text.push('"');
+        self.text.push_str(text);
+        self.text.push('"');
         Ok(())
     }
 }
@@ -131,14 +203,14 @@ impl<W> Serializer<W, PrettyFormatter> {
     }
 }
 
-impl<W: Write, F: Formatter> Serializer<W, F> {
+impl<W: Output, F: Formatter> Serializer<W, F> {
     pub fn into_inner(self) -> W {
         self.writer
     }
 
     #[inline]
-    fn write(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer.write_all(bytes).map_err(Error::from)
+    fn write(&mut self, text: &str) -> Result<()> {
+        self.writer.write_str(text).map_err(Error::from)
     }
 
     #[inline]
@@ -157,69 +229,68 @@ impl<W: Write, F: Formatter> Serializer<W, F> {
 
     #[inline]
     fn write_string(&mut self, value: &str) -> Result<()> {
-        self.write(b"\"")?;
         // Jump to the next byte that needs escaping eight at a time rather than
         // asking a 256-entry table about every byte. Most strings answer "none"
-        // on the first word and are then written in one call.
-        let mut bytes = value.as_bytes();
-        while let Some(index) = find_string_special(bytes) {
+        // and are then written with their quotes in one reservation.
+        match find_string_special(value.as_bytes()) {
+            None => self.writer.write_quoted(value).map_err(Error::from),
+            Some(first) => self.write_escaped_string(value, first),
+        }
+    }
+
+    /// `value` has a byte to escape at `first`. Every such byte is ASCII, so
+    /// each cut below is on a char boundary.
+    fn write_escaped_string(&mut self, value: &str, first: usize) -> Result<()> {
+        self.write("\"")?;
+        if first > 0 {
+            self.write(&value[..first])?;
+        }
+        self.write(escape_for(value.as_bytes()[first]))?;
+        let mut rest = &value[first + 1..];
+        while let Some(index) = find_string_special(rest.as_bytes()) {
             if index > 0 {
-                self.write(&bytes[..index])?;
+                self.write(&rest[..index])?;
             }
-            let byte = bytes[index];
-            let escape = ESCAPE[usize::from(byte)];
-            if escape == ESCAPE_UNICODE {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                self.write(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[usize::from(byte >> 4)],
-                    HEX[usize::from(byte & 0x0f)],
-                ])?;
-            } else {
-                self.write(&[b'\\', escape])?;
-            }
-            bytes = &bytes[index + 1..];
+            self.write(escape_for(rest.as_bytes()[index]))?;
+            rest = &rest[index + 1..];
         }
-        if !bytes.is_empty() {
-            self.write(bytes)?;
+        if !rest.is_empty() {
+            self.write(rest)?;
         }
-        self.write(b"\"")
+        self.write("\"")
     }
 
     #[inline]
     fn write_i64(&mut self, value: i64) -> Result<()> {
-        self.write(itoa::Buffer::new().format(value).as_bytes())
+        self.write(itoa::Buffer::new().format(value))
     }
 
     #[inline]
     fn write_u64(&mut self, value: u64) -> Result<()> {
-        self.write(itoa::Buffer::new().format(value).as_bytes())
+        self.write(itoa::Buffer::new().format(value))
     }
 
     #[inline]
     fn write_f32(&mut self, value: f32) -> Result<()> {
         if value.is_finite() {
-            self.write(zmij::Buffer::new().format_finite(value).as_bytes())
+            self.write(zmij::Buffer::new().format_finite(value))
         } else {
-            self.write(b"null")
+            self.write("null")
         }
     }
 
     #[inline]
     fn write_f64(&mut self, value: f64) -> Result<()> {
         if value.is_finite() {
-            self.write(zmij::Buffer::new().format_finite(value).as_bytes())
+            self.write(zmij::Buffer::new().format_finite(value))
         } else {
-            self.write(b"null")
+            self.write("null")
         }
     }
 
     #[inline]
-    fn begin(&mut self, byte: u8) -> Result<()> {
-        self.write(&[byte])?;
+    fn begin(&mut self, delimiter: &'static str) -> Result<()> {
+        self.write(delimiter)?;
         self.depth += 1;
         Ok(())
     }
@@ -258,8 +329,9 @@ pub fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 /// Returns an error when `value` cannot be represented as supported JSON.
 #[inline]
 pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    String::from_utf8(to_vec(value)?)
-        .map_err(|_| Error::message("serializer emitted invalid UTF-8"))
+    let mut serializer = Serializer::new(StringWriter::with_capacity(initial_capacity(value, 128)));
+    value.serialize(&mut serializer)?;
+    Ok(serializer.into_inner().text)
 }
 
 /// Serializes a value into a pretty-printed byte vector.
@@ -279,8 +351,10 @@ pub fn to_vec_pretty<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 ///
 /// Returns an error when `value` cannot be represented as supported JSON.
 pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    String::from_utf8(to_vec_pretty(value)?)
-        .map_err(|_| Error::message("serializer emitted invalid UTF-8"))
+    let mut serializer =
+        Serializer::pretty(StringWriter::with_capacity(initial_capacity(value, 256)));
+    value.serialize(&mut serializer)?;
+    Ok(serializer.into_inner().text)
 }
 
 /// Serializes a value into an output writer.
@@ -341,7 +415,7 @@ pub fn limit_capacity(buf: &mut Vec<u8>, max_retained: usize) {
     }
 }
 
-impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
+impl<'a, W: Output, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
     type Ok = ();
     type Error = Error;
     type SerializeSeq = Compound<'a, W, F>;
@@ -354,7 +428,7 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
 
     #[inline]
     fn serialize_bool(self, value: bool) -> Result<()> {
-        self.write(if value { b"true" } else { b"false" })
+        self.write(if value { "true" } else { "false" })
     }
 
     #[inline]
@@ -378,7 +452,7 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
     }
 
     fn serialize_i128(self, value: i128) -> Result<()> {
-        self.write(itoa::Buffer::new().format(value).as_bytes())
+        self.write(itoa::Buffer::new().format(value))
     }
 
     #[inline]
@@ -402,7 +476,7 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
     }
 
     fn serialize_u128(self, value: u128) -> Result<()> {
-        self.write(itoa::Buffer::new().format(value).as_bytes())
+        self.write(itoa::Buffer::new().format(value))
     }
 
     #[inline]
@@ -444,7 +518,7 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
 
     #[inline]
     fn serialize_unit(self) -> Result<()> {
-        self.write(b"null")
+        self.write("null")
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
@@ -475,19 +549,19 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
         variant: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.begin(b'{')?;
+        self.begin("{")?;
         self.indent()?;
         self.write_string(variant)?;
         self.write_colon()?;
         value.serialize(&mut *self)?;
         self.depth -= 1;
         self.indent()?;
-        self.write(b"}")
+        self.write("}")
     }
 
     #[inline]
     fn serialize_seq(self, length: Option<usize>) -> Result<Self::SerializeSeq> {
-        self.begin(b'[')?;
+        self.begin("[")?;
         Ok(Compound::new(self, Kind::Array, length, false))
     }
 
@@ -510,17 +584,17 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
         variant: &'static str,
         length: usize,
     ) -> Result<Self::SerializeTupleVariant> {
-        self.begin(b'{')?;
+        self.begin("{")?;
         self.indent()?;
         self.write_string(variant)?;
         self.write_colon()?;
-        self.begin(b'[')?;
+        self.begin("[")?;
         Ok(Compound::new(self, Kind::Array, Some(length), true))
     }
 
     #[inline]
     fn serialize_map(self, length: Option<usize>) -> Result<Self::SerializeMap> {
-        self.begin(b'{')?;
+        self.begin("{")?;
         Ok(Compound::new(self, Kind::Object, length, false))
     }
 
@@ -540,11 +614,11 @@ impl<'a, W: Write, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
         variant: &'static str,
         length: usize,
     ) -> Result<Self::SerializeStructVariant> {
-        self.begin(b'{')?;
+        self.begin("{")?;
         self.indent()?;
         self.write_string(variant)?;
         self.write_colon()?;
-        self.begin(b'{')?;
+        self.begin("{")?;
         Ok(Compound::new(self, Kind::Object, Some(length), true))
     }
 
@@ -585,7 +659,7 @@ pub struct Compound<'a, W, F> {
     _length: Option<usize>,
 }
 
-impl<'a, W: Write, F: Formatter> Compound<'a, W, F> {
+impl<'a, W: Output, F: Formatter> Compound<'a, W, F> {
     fn new(
         serializer: &'a mut Serializer<W, F>,
         kind: Kind,
@@ -622,7 +696,7 @@ impl<'a, W: Write, F: Formatter> Compound<'a, W, F> {
             return Err(invalid_raw_value());
         }
         if self.state != CompoundState::Empty {
-            self.serializer.write(b",")?;
+            self.serializer.write(",")?;
         }
         self.serializer.indent()?;
         self.state = CompoundState::Complete;
@@ -631,13 +705,27 @@ impl<'a, W: Write, F: Formatter> Compound<'a, W, F> {
 
     #[inline]
     fn key(&mut self, key: &str) -> Result<()> {
-        // A struct field name is a compile-time constant with nothing to
-        // escape, and it is emitted once per field of every value serialized.
-        // Assembling `,"name":` in a stack buffer turns five writes and an
-        // indent call into one write.
-        self.separator()?;
-        self.serializer.write_string(key)?;
-        self.serializer.write_colon()?;
+        // A struct field name is a compile-time constant that almost never
+        // needs escaping, and it is emitted once per field of every value
+        // serialized. In compact output `,"name":` is then three writes
+        // instead of five plus an indent call.
+        if F::COMPACT && find_string_special(key.as_bytes()).is_none() {
+            if self.kind == Kind::RawValue {
+                return Err(invalid_raw_value());
+            }
+            self.serializer
+                .write(if self.state == CompoundState::Empty {
+                    "\""
+                } else {
+                    ",\""
+                })?;
+            self.serializer.write(key)?;
+            self.serializer.write("\":")?;
+        } else {
+            self.separator()?;
+            self.serializer.write_string(key)?;
+            self.serializer.write_colon()?;
+        }
         self.state = CompoundState::KeyPending;
         Ok(())
     }
@@ -659,20 +747,20 @@ impl<'a, W: Write, F: Formatter> Compound<'a, W, F> {
             self.serializer.indent()?;
         }
         self.serializer.write(match self.kind {
-            Kind::Array => b"]",
-            Kind::Object => b"}",
+            Kind::Array => "]",
+            Kind::Object => "}",
             Kind::RawValue => unreachable!("raw value handled before delimiter"),
         })?;
         if matches!(self.wrapper, Wrapper::Object) {
             self.serializer.depth -= 1;
             self.serializer.indent()?;
-            self.serializer.write(b"}")?;
+            self.serializer.write("}")?;
         }
         Ok(())
     }
 }
 
-impl<W: Write, F: Formatter> SerializeSeq for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeSeq for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -687,7 +775,7 @@ impl<W: Write, F: Formatter> SerializeSeq for Compound<'_, W, F> {
     }
 }
 
-impl<W: Write, F: Formatter> SerializeTuple for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeTuple for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -700,7 +788,7 @@ impl<W: Write, F: Formatter> SerializeTuple for Compound<'_, W, F> {
     }
 }
 
-impl<W: Write, F: Formatter> SerializeTupleStruct for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeTupleStruct for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -713,7 +801,7 @@ impl<W: Write, F: Formatter> SerializeTupleStruct for Compound<'_, W, F> {
     }
 }
 
-impl<W: Write, F: Formatter> SerializeTupleVariant for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeTupleVariant for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -726,7 +814,7 @@ impl<W: Write, F: Formatter> SerializeTupleVariant for Compound<'_, W, F> {
     }
 }
 
-impl<W: Write, F: Formatter> SerializeMap for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeMap for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -755,7 +843,7 @@ impl<W: Write, F: Formatter> SerializeMap for Compound<'_, W, F> {
     }
 }
 
-impl<W: Write, F: Formatter> SerializeStruct for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeStruct for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -785,7 +873,7 @@ impl<W: Write, F: Formatter> SerializeStruct for Compound<'_, W, F> {
     }
 }
 
-impl<W: Write, F: Formatter> SerializeStructVariant for Compound<'_, W, F> {
+impl<W: Output, F: Formatter> SerializeStructVariant for Compound<'_, W, F> {
     type Ok = ();
     type Error = Error;
 
@@ -821,7 +909,7 @@ macro_rules! reject_raw_value_scalars {
     };
 }
 
-impl<W: Write, F: Formatter> ser::Serializer for RawValueStrEmitter<'_, W, F> {
+impl<W: Output, F: Formatter> ser::Serializer for RawValueStrEmitter<'_, W, F> {
     type Ok = ();
     type Error = Error;
     type SerializeSeq = Impossible<(), Error>;
@@ -851,7 +939,7 @@ impl<W: Write, F: Formatter> ser::Serializer for RawValueStrEmitter<'_, W, F> {
 
     #[inline]
     fn serialize_str(self, value: &str) -> Result<()> {
-        self.serializer.write(value.as_bytes())
+        self.serializer.write(value)
     }
 
     fn serialize_bytes(self, _value: &[u8]) -> Result<()> {
@@ -970,7 +1058,7 @@ macro_rules! write_key_integer {
     };
 }
 
-impl<W: Write, F: Formatter> ser::Serializer for WriteKeySerializer<'_, W, F> {
+impl<W: Output, F: Formatter> ser::Serializer for WriteKeySerializer<'_, W, F> {
     type Ok = ();
     type Error = Error;
     type SerializeSeq = Impossible<(), Error>;

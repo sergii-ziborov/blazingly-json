@@ -225,6 +225,8 @@ pub struct Deserializer<'de> {
     limits: Limits,
     value_pending: bool,
     open_limits: bool,
+    /// Reused buffer for decoding escaped strings; see `parse_escaped_string`.
+    scratch: String,
 }
 
 #[inline]
@@ -551,6 +553,7 @@ impl<'de> Deserializer<'de> {
             limits,
             value_pending: false,
             open_limits: limits_are_open(limits),
+            scratch: String::new(),
         }
     }
 
@@ -570,6 +573,7 @@ impl<'de> Deserializer<'de> {
             limits,
             value_pending: false,
             open_limits: limits_are_open(limits),
+            scratch: String::new(),
         }
     }
 
@@ -783,6 +787,50 @@ impl<'de> Deserializer<'de> {
         self.error(format!("expected `{}`", char::from(expected)))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn trailing_comma(&self, message: &'static str) -> Error {
+        self.error(message)
+    }
+
+    /// Steps over the `,` before the next element or member of a container
+    /// that is already open, and returns `false` at its `closing` byte.
+    ///
+    /// The container's opening already checked the input limit, so it is not
+    /// checked again for every element: this runs once per element of every
+    /// array and object, where the redundant checks and the second and third
+    /// whitespace skips of the general helpers were measurable.
+    #[inline]
+    fn next_member(&mut self, first: bool, closing: u8, trailing: &'static str) -> Result<bool> {
+        self.skip_whitespace();
+        match self.byte() {
+            Some(byte) if byte == closing => Ok(false),
+            Some(b',') if !first => {
+                self.index += 1;
+                self.skip_whitespace();
+                if self.byte() == Some(closing) {
+                    Err(self.trailing_comma(trailing))
+                } else {
+                    Ok(true)
+                }
+            }
+            _ if !first => Err(self.expect_byte_error(b',')),
+            _ => Ok(true),
+        }
+    }
+
+    /// The `:` after an object key, inside an object that is already open.
+    #[inline]
+    fn expect_colon(&mut self) -> Result<()> {
+        self.skip_whitespace();
+        if self.byte() == Some(b':') {
+            self.index += 1;
+            Ok(())
+        } else {
+            Err(self.expect_byte_error(b':'))
+        }
+    }
+
     /// Opens the `[` or `{` of a value requested by type, so a value of another
     /// JSON type is a Data error rather than a syntax error.
     #[inline]
@@ -991,19 +1039,6 @@ impl<'de> Deserializer<'de> {
         self.located(result)
     }
 
-    /// Hands an object key, which must be a string, to `visitor`. An error the
-    /// visitor raises for the key, such as an unknown field, is located by the
-    /// enclosing object once it has finished, as `serde_json` does.
-    #[inline]
-    fn visit_json_key<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
-        self.ensure_input_limit()?;
-        self.skip_whitespace();
-        if self.byte() != Some(b'"') {
-            return Err(self.expected_string());
-        }
-        self.visit_string_at(visitor)
-    }
-
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn visit_string_at<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
@@ -1035,15 +1070,30 @@ impl<'de> Deserializer<'de> {
 
     fn parse_escaped_string(&mut self, start: usize) -> Result<Cow<'de, str>> {
         let source = self.utf8_source()?;
-        let prefix = &source[start..self.index];
-        // Raw span up to the closing quote bounds the decoded length (escape
-        // sequences only shrink), so the output never reallocates. A quote
-        // preceded by an odd backslash run is escaped; runs before distinct
-        // candidates are disjoint, keeping the scan linear.
-        //
-        // `max_string` is the source payload between quotes. Checking it
-        // before allocation keeps materialize, skip, and raw on the same
-        // unit and rejects oversize tokens before they become a `String`.
+        if !self.open_limits {
+            self.check_escaped_string_len(start)?;
+        }
+        // Decode into the reused scratch buffer and copy the result out once,
+        // as `serde_json` does. Sizing a fresh `String` up front instead needs
+        // a second scan to the closing quote, which cost more than the copy
+        // (about 10% on escape-heavy strings).
+        let mut output = std::mem::take(&mut self.scratch);
+        output.clear();
+        output.push_str(&source[start..self.index]);
+        let result = self.decode_escapes(source, &mut output);
+        let value = result.map(|()| Cow::Owned(String::from(output.as_str())));
+        self.scratch = output;
+        value
+    }
+
+    /// `max_string` is the source payload between quotes. Checking it before
+    /// decoding keeps materialize, skip, and raw on the same unit and rejects
+    /// oversize tokens before they become a `String`. A quote preceded by an
+    /// odd backslash run is escaped; runs before distinct candidates are
+    /// disjoint, keeping the scan linear.
+    #[cold]
+    #[inline(never)]
+    fn check_escaped_string_len(&self, start: usize) -> Result<()> {
         let rest = &self.input[self.index..];
         let mut probe = 0;
         let estimated = loop {
@@ -1060,11 +1110,11 @@ impl<'de> Deserializer<'de> {
             }
             probe = pos + 1;
         };
-        let encoded_len = prefix.len().saturating_add(estimated);
-        self.check_string_len(encoded_len)?;
-        let mut output = String::with_capacity(encoded_len);
-        output.push_str(prefix);
+        self.check_string_len((self.index - start).saturating_add(estimated))
+    }
 
+    /// Decodes from the first `\` (at `self.index`) through the closing quote.
+    fn decode_escapes(&mut self, source: &'de str, output: &mut String) -> Result<()> {
         loop {
             let Some(relative) = find_string_special(&self.input[self.index..]) else {
                 return Err(self.error("unterminated string"));
@@ -1077,7 +1127,7 @@ impl<'de> Deserializer<'de> {
             match self.input[self.index] {
                 b'"' => {
                     self.index += 1;
-                    return Ok(Cow::Owned(output));
+                    return Ok(());
                 }
                 b'\\' => {
                     self.index += 1;
@@ -2067,17 +2117,12 @@ impl<'de> SeqAccess<'de> for SliceSeqAccess<'_, 'de> {
         if self.finished {
             return Ok(None);
         }
-        self.deserializer.skip_whitespace();
-        if self.deserializer.input.get(self.deserializer.index) == Some(&b']') {
+        if !self
+            .deserializer
+            .next_member(self.first, b']', "trailing comma in array")?
+        {
             self.finished = true;
             return Ok(None);
-        }
-        if !self.first {
-            self.deserializer.expect_byte(b',')?;
-            self.deserializer.skip_whitespace();
-            if self.deserializer.input.get(self.deserializer.index) == Some(&b']') {
-                return Err(self.deserializer.error("trailing comma in array"));
-            }
         }
         self.first = false;
         self.count += 1;
@@ -2105,23 +2150,21 @@ impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
         if self.value_pending {
             return Err(self.deserializer.error("object value was not consumed"));
         }
-        self.deserializer.skip_whitespace();
-        if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
+        if !self
+            .deserializer
+            .next_member(self.first, b'}', "trailing comma in object")?
+        {
             self.finished = true;
             return Ok(None);
-        }
-        if !self.first {
-            self.deserializer.expect_byte(b',')?;
-            self.deserializer.skip_whitespace();
-            if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
-                return Err(self.deserializer.error("trailing comma in object"));
-            }
         }
         self.first = false;
         self.count += 1;
         self.deserializer.check_collection(self.count)?;
-        let key = self.deserializer.parse_string()?;
-        self.deserializer.expect_byte(b':')?;
+        if self.deserializer.byte() != Some(b'"') {
+            return Err(self.deserializer.expected_string());
+        }
+        let key = self.deserializer.parse_string_at()?;
+        self.deserializer.expect_colon()?;
         self.value_pending = true;
         seed.deserialize(KeyDeserializer { key }).map(Some)
     }
@@ -2136,6 +2179,8 @@ impl<'de> MapAccess<'de> for SliceMapAccess<'_, 'de> {
     }
 }
 
+/// A struct field name. Built only once the cursor is on the key's opening
+/// quote, so it goes straight to the string reader.
 struct StructKeyDeserializer<'a, 'de> {
     de: &'a mut Deserializer<'de>,
 }
@@ -2145,22 +2190,22 @@ impl<'de> de::Deserializer<'de> for StructKeyDeserializer<'_, 'de> {
 
     #[inline]
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_key(visitor)
+        self.de.visit_string_at(visitor)
     }
 
     #[inline]
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_key(visitor)
+        self.de.visit_string_at(visitor)
     }
 
     #[inline]
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_key(visitor)
+        self.de.visit_string_at(visitor)
     }
 
     #[inline]
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_key(visitor)
+        self.de.visit_string_at(visitor)
     }
 
     serde::forward_to_deserialize_any! {
@@ -2189,25 +2234,23 @@ impl<'de> MapAccess<'de> for StructMapAccess<'_, 'de> {
         if self.value_pending {
             return Err(self.deserializer.error("object value was not consumed"));
         }
-        self.deserializer.skip_whitespace();
-        if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
+        if !self
+            .deserializer
+            .next_member(self.first, b'}', "trailing comma in object")?
+        {
             self.finished = true;
             return Ok(None);
-        }
-        if !self.first {
-            self.deserializer.expect_byte(b',')?;
-            self.deserializer.skip_whitespace();
-            if self.deserializer.input.get(self.deserializer.index) == Some(&b'}') {
-                return Err(self.deserializer.error("trailing comma in object"));
-            }
         }
         self.first = false;
         self.count += 1;
         self.deserializer.check_collection(self.count)?;
+        if self.deserializer.byte() != Some(b'"') {
+            return Err(self.deserializer.expected_string());
+        }
         let key = seed.deserialize(StructKeyDeserializer {
             de: self.deserializer,
         })?;
-        self.deserializer.expect_byte(b':')?;
+        self.deserializer.expect_colon()?;
         self.value_pending = true;
         Ok(Some(key))
     }

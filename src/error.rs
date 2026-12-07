@@ -23,13 +23,35 @@ pub enum ErrorCategory {
 }
 
 /// Error returned while parsing or encoding JSON.
-#[derive(Debug)]
+///
+/// The details live behind one pointer, as in `serde_json`, so `Result<T>` is
+/// at most a word larger than `T`. Every parser and writer step returns a
+/// `Result`; with the 64-byte unboxed error each of them went through memory
+/// instead of registers, which cost 5-10% on typed parsing and serializing.
 pub struct Error {
+    inner: Box<ErrorImpl>,
+}
+
+struct ErrorImpl {
     kind: ErrorKind,
     category: ErrorCategory,
     line: usize,
     column: usize,
     offset: Option<usize>,
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Same output as the former `#[derive(Debug)]` on the unboxed struct.
+        formatter
+            .debug_struct("Error")
+            .field("kind", &self.inner.kind)
+            .field("category", &self.inner.category)
+            .field("line", &self.inner.line)
+            .field("column", &self.inner.column)
+            .field("offset", &self.inner.offset)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -55,9 +77,27 @@ impl Error {
         Self::located(ErrorCategory::Data, message, input, index)
     }
 
+    #[inline]
+    fn new(inner: ErrorImpl) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+
     pub(crate) fn located(
         category: ErrorCategory,
         message: impl Into<String>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
+        Self::located_message(category, message.into(), input, index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn located_message(
+        category: ErrorCategory,
+        message: String,
         input: &[u8],
         index: usize,
     ) -> Self {
@@ -67,13 +107,13 @@ impl Error {
             .iter()
             .rposition(|&byte| byte == b'\n')
             .map_or(end + 1, |position| end - position);
-        Self {
-            kind: ErrorKind::Message(message.into()),
+        Self::new(ErrorImpl {
+            kind: ErrorKind::Message(message),
             category,
             line,
             column,
             offset: Some(end),
-        }
+        })
     }
 
     /// Like [`Self::located`], but the position is the end of the input
@@ -87,7 +127,7 @@ impl Error {
         index: usize,
     ) -> Self {
         let mut error = Self::located(category, message, input, index);
-        error.column -= 1;
+        error.inner.column -= 1;
         error
     }
 
@@ -98,26 +138,24 @@ impl Error {
     /// Gives a text-decoding error that carries no position (raised through
     /// `serde::de::Error::custom` and friends) the position just after the
     /// input consumed up to `index`. Already located and I/O errors are kept.
-    pub(crate) fn fix_position(self, input: &[u8], index: usize) -> Self {
-        match self {
-            Self {
-                kind: ErrorKind::Message(message),
-                category,
-                offset: None,
-                ..
-            } => Self::located_after(category, message, input, index),
-            other => other,
+    pub(crate) fn fix_position(mut self, input: &[u8], index: usize) -> Self {
+        if self.inner.offset.is_none() {
+            if let ErrorKind::Message(message) = &mut self.inner.kind {
+                let message = std::mem::take(message);
+                return Self::located_after(self.inner.category, message, input, index);
+            }
         }
+        self
     }
 
     pub(crate) fn classified(category: ErrorCategory, message: impl Into<String>) -> Self {
-        Self {
+        Self::new(ErrorImpl {
             kind: ErrorKind::Message(message.into()),
             category,
             line: 0,
             column: 0,
             offset: None,
-        }
+        })
     }
 
     pub(crate) fn message(message: impl Into<String>) -> Self {
@@ -130,7 +168,7 @@ impl Error {
     /// [`from_value`](crate::from_value), which has no source text, are not.
     #[must_use]
     pub const fn line(&self) -> usize {
-        self.line
+        self.inner.line
     }
 
     /// Column of a located error, or zero when no source position exists.
@@ -142,7 +180,7 @@ impl Error {
     /// column is the number of bytes read on that line.
     #[must_use]
     pub const fn column(&self) -> usize {
-        self.column
+        self.inner.column
     }
 
     /// Byte offset into the input, when the error has a source position.
@@ -152,20 +190,20 @@ impl Error {
     /// `serde::de::Error`.
     #[must_use]
     pub const fn byte_offset(&self) -> Option<usize> {
-        self.offset
+        self.inner.offset
     }
 
     /// Machine-readable error class.
     #[must_use]
     pub const fn category(&self) -> ErrorCategory {
-        self.category
+        self.inner.category
     }
 
     /// Shifts a fragment error so [`Self::byte_offset`] refers to the original
     /// request that contained this raw subdocument.
     #[must_use]
     pub fn with_base_offset(mut self, base: usize) -> Self {
-        if let Some(offset) = &mut self.offset {
+        if let Some(offset) = &mut self.inner.offset {
             *offset = offset.saturating_add(base);
         }
         self
@@ -174,18 +212,18 @@ impl Error {
     /// Returns true when the error originated from an output writer.
     #[must_use]
     pub const fn is_io(&self) -> bool {
-        matches!(self.kind, ErrorKind::Io(_))
+        matches!(self.inner.kind, ErrorKind::Io(_))
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ErrorKind::Message(message) if self.line != 0 => {
+        match &self.inner.kind {
+            ErrorKind::Message(message) if self.inner.line != 0 => {
                 write!(
                     formatter,
                     "{message} at line {} column {}",
-                    self.line, self.column
+                    self.inner.line, self.inner.column
                 )
             }
             ErrorKind::Message(message) => formatter.write_str(message),
@@ -196,7 +234,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
+        match &self.inner.kind {
             ErrorKind::Io(error) => Some(error),
             ErrorKind::Message(_) => None,
         }
@@ -216,20 +254,21 @@ impl serde::ser::Error for Error {
 }
 
 impl From<io::Error> for Error {
+    #[cold]
     fn from(error: io::Error) -> Self {
-        Self {
+        Self::new(ErrorImpl {
             kind: ErrorKind::Io(error),
             category: ErrorCategory::Io,
             line: 0,
             column: 0,
             offset: None,
-        }
+        })
     }
 }
 
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
-        match error.kind {
+        match error.inner.kind {
             ErrorKind::Io(error) => error,
             ErrorKind::Message(message) => Self::new(io::ErrorKind::InvalidData, message),
         }
