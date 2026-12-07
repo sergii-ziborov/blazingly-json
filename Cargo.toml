@@ -32,14 +32,16 @@ derive = ["dep:blazingly-json-derive"]
 [dependencies]
 blazingly-json-derive = { version = "0.1.9", path = "derive", optional = true }
 itoa = "1.0.18"
-lexical-core = { version = "1.0.6", default-features = false, features = ["format", "parse-floats"] }
 memchr = "2.8.3"
-serde = { version = "1.0.229", features = ["derive"] }
+# No "derive" feature: the library only uses the Serialize/Deserialize traits.
+# Derive macros are a dev-dependency (tests, benches, examples).
+serde = "1.0.229"
 zmij = "1.0.23"
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 proptest = "1.11.0"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 stats_alloc = "0.1.10"
 

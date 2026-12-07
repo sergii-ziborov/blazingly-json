@@ -375,8 +375,10 @@ Deliberate 0.1 exclusions:
 
 ## Dependencies and safety
 
-The runtime dependencies are `serde`, `memchr`, `itoa`, `lexical-core`, and
-`zmij`. `serde_json` is a development-only oracle for differential tests and
+The runtime dependencies are `serde` (traits only, without its `derive`
+feature), `memchr`, `itoa`, and `zmij`. Float parsing is in-crate (a
+safe Clinger and Eisel-Lemire fast path over `core`'s correctly rounded
+`FromStr`). `serde_json` is a development-only oracle for differential tests and
 benchmarks. Tokio, Hyper, and Axum are absent.
 
 `unsafe_code` is denied crate-wide. The sole exception is `raw_value.rs`,

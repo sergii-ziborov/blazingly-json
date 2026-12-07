@@ -1581,12 +1581,8 @@ impl<'de> Deserializer<'de> {
     #[inline]
     fn parse_f32_value(&mut self) -> Result<f32> {
         let start = self.numeric_start()?;
-        let (value, consumed) =
-            lexical_core::parse_partial_with_options::<f32, { lexical_core::format::JSON }>(
-                &self.input[start..],
-                &lexical_core::parse_float_options::JSON,
-            )
-            .map_err(|_| self.number_out_of_range(start, "number is out of range"))?;
+        let (value, consumed) = crate::float::parse_f32(&self.input[start..])
+            .ok_or_else(|| self.number_out_of_range(start, "number is out of range"))?;
         self.index = start + consumed;
         self.check_number_len(consumed)?;
         if value.is_finite() {
@@ -1599,12 +1595,8 @@ impl<'de> Deserializer<'de> {
     #[inline]
     fn parse_f64_value(&mut self) -> Result<f64> {
         let start = self.numeric_start()?;
-        let (value, consumed) =
-            lexical_core::parse_partial_with_options::<f64, { lexical_core::format::JSON }>(
-                &self.input[start..],
-                &lexical_core::parse_float_options::JSON,
-            )
-            .map_err(|_| self.number_out_of_range(start, "number is out of range"))?;
+        let (value, consumed) = crate::float::parse_f64(&self.input[start..])
+            .ok_or_else(|| self.number_out_of_range(start, "number is out of range"))?;
         self.index = start + consumed;
         self.check_number_len(consumed)?;
         if value.is_finite() {
@@ -1635,11 +1627,10 @@ struct ParsedNumber<'de> {
 impl ParsedNumber<'_> {
     fn visit_any<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         if self.float || self.raw == "-0" {
-            let value = lexical_core::parse_with_options::<f64, { lexical_core::format::JSON }>(
-                self.raw.as_bytes(),
-                &lexical_core::parse_float_options::JSON,
-            )
-            .map_err(|_| Error::message("number is out of range"))?;
+            let value = crate::float::parse_f64(self.raw.as_bytes())
+                .filter(|&(_, consumed)| consumed == self.raw.len())
+                .map(|(value, _)| value)
+                .ok_or_else(|| Error::message("number is out of range"))?;
             if !value.is_finite() {
                 return Err(Error::message("number is out of range"));
             }

@@ -4,6 +4,7 @@ mod canonical;
 mod codec;
 mod de;
 mod error;
+mod float;
 mod limits;
 mod map;
 mod map_key;
