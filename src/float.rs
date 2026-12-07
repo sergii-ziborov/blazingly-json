@@ -433,7 +433,7 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Option<(f64, usize)> {
             return Some((value, scanned.len));
         }
     }
-    let value = std::str::from_utf8(&bytes[..scanned.len])
+    let value = core::str::from_utf8(&bytes[..scanned.len])
         .ok()?
         .parse::<f64>()
         .ok()?;
@@ -469,7 +469,7 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Option<(f32, usize)> {
             ));
         }
     }
-    let value = std::str::from_utf8(&bytes[..scanned.len])
+    let value = core::str::from_utf8(&bytes[..scanned.len])
         .ok()?
         .parse::<f32>()
         .ok()?;

@@ -1,5 +1,5 @@
+use core::fmt;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 
 /// A finite JSON number represented without losing signed or unsigned integers.
 #[derive(Clone, Copy, Debug)]

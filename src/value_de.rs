@@ -1,12 +1,14 @@
 use crate::map_key::KeyDeserializer;
 use crate::{Error, Result, Value};
+use alloc::borrow::Cow;
+use alloc::collections::btree_map;
+use alloc::vec;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
     Visitor,
 };
-use std::borrow::Cow;
-use std::collections::btree_map;
-use std::vec;
+
+use crate::prelude::*;
 
 impl<'de> de::Deserializer<'de> for Value {
     type Error = Error;

@@ -1,5 +1,7 @@
-use std::fmt;
-use std::io;
+use core::fmt;
+
+use crate::io;
+use crate::prelude::*;
 
 /// Machine-readable class of a parse or encode failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -141,7 +143,7 @@ impl Error {
     pub(crate) fn fix_position(mut self, input: &[u8], index: usize) -> Self {
         if self.inner.offset.is_none() {
             if let ErrorKind::Message(message) = &mut self.inner.kind {
-                let message = std::mem::take(message);
+                let message = core::mem::take(message);
                 return Self::located_after(self.inner.category, message, input, index);
             }
         }
@@ -232,6 +234,10 @@ impl fmt::Display for Error {
     }
 }
 
+#[cfg(not(feature = "std"))]
+impl serde::de::StdError for Error {}
+
+#[cfg(feature = "std")]
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.inner.kind {
@@ -266,6 +272,7 @@ impl From<io::Error> for Error {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<Error> for io::Error {
     fn from(error: Error) -> Self {
         match error.inner.kind {
@@ -276,4 +283,4 @@ impl From<Error> for io::Error {
 }
 
 /// Result alias used by this crate.
-pub type Result<T> = std::result::Result<T, Error>;
+pub type Result<T> = core::result::Result<T, Error>;

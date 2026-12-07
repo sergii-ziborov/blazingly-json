@@ -373,6 +373,21 @@ Deliberate 0.1 exclusions:
 - private `serde_json` implementation details other than the established
   `RawValue` Serde token used for serializer interoperability.
 
+## Features and 
+o_std`
+
+- std (default): enables std::io and the std::error::Error impl.
+- lloc: the library is #![no_std] and needs only a global allocator. Use
+  default-features = false, features = ["alloc"]. 	o_writer, Serializer and
+  RawValue::write_to stay available through the lazingly_json::io::Write`n  shim; with std that path is std::io::Write. As with serde_json, a
+  #![no_std] crate that implements the shim trait for its own type breaks if
+  another crate in the graph enables std.
+- derive: #[derive(JsonObject)]. The generated code and json! also expand
+  in a #![no_std] crate.
+
+CI builds the library for 	humbv7em-none-eabihf and
+iscv32imac-unknown-none-elf without std.
+
 ## Dependencies and safety
 
 The runtime dependencies are `serde` (traits only, without its `derive`

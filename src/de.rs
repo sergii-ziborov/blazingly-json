@@ -3,15 +3,16 @@ use crate::raw::RAW_JSON_TOKEN;
 use crate::raw_value::RAW_VALUE_TOKEN;
 use crate::swar::find_string_special;
 use crate::{Error, Limits, Result};
+use core::fmt;
+use core::str;
 use serde::de::value::BorrowedStrDeserializer;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
     Visitor,
 };
 use serde::Deserialize;
-use std::borrow::Cow;
-use std::fmt;
-use std::str;
+
+use crate::prelude::*;
 
 #[inline]
 fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
@@ -1077,7 +1078,7 @@ impl<'de> Deserializer<'de> {
         // as `serde_json` does. Sizing a fresh `String` up front instead needs
         // a second scan to the closing quote, which cost more than the copy
         // (about 10% on escape-heavy strings).
-        let mut output = std::mem::take(&mut self.scratch);
+        let mut output = core::mem::take(&mut self.scratch);
         output.clear();
         output.push_str(&source[start..self.index]);
         let result = self.decode_escapes(source, &mut output);

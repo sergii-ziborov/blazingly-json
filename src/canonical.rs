@@ -27,7 +27,7 @@ pub struct CanonicalScanner<'a> {
 /// Same meaning of "canonical" as [`CanonicalScanner`]: one frequent compact
 /// form, not a signature format.
 ///
-/// Unlike converting the complete input with [`std::str::from_utf8`] first,
+/// Unlike converting the complete input with [`core::str::from_utf8`] first,
 /// this scanner validates only captured string fields. Structural fragments
 /// are matched as ASCII bytes. A successful recognizer still proves that the
 /// complete accepted layout is valid UTF-8 JSON because every byte is either
@@ -403,7 +403,7 @@ impl<'a> CanonicalBytesScanner<'a> {
         if value.iter().any(|byte| *byte == b'\\' || *byte < 0x20) {
             return None;
         }
-        let value = std::str::from_utf8(value).ok()?;
+        let value = core::str::from_utf8(value).ok()?;
         self.check_string(value.len())?;
         self.remaining = &input[end + 1..];
         Some(value)
@@ -718,7 +718,7 @@ fn skip_json_string(bytes: &[u8]) -> Option<usize> {
     while index < bytes.len() {
         match bytes[index] {
             b'"' => {
-                std::str::from_utf8(&bytes[1..index]).ok()?;
+                core::str::from_utf8(&bytes[1..index]).ok()?;
                 return Some(index + 1);
             }
             b'\\' => {

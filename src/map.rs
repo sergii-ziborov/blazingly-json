@@ -1,10 +1,11 @@
+use alloc::collections::{btree_map, BTreeMap};
+use core::borrow::Borrow;
+use core::fmt;
+use core::iter::FromIterator;
+use core::ops::{Deref, DerefMut};
 use serde::{Deserialize, Serialize};
-use std::borrow::Borrow;
-use std::collections::btree_map;
-use std::collections::BTreeMap;
-use std::fmt;
-use std::iter::FromIterator;
-use std::ops::{Deref, DerefMut};
+
+use crate::prelude::*;
 
 /// Ordered object storage used by [`crate::Value`].
 pub struct Map<K, V> {

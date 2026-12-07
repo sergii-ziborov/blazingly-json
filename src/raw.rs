@@ -1,10 +1,10 @@
 use crate::raw_value::RAW_VALUE_TOKEN;
 use crate::{from_str, RawValue, Result};
+use core::fmt;
+use core::marker::PhantomData;
 use serde::de::{Deserializer, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::marker::PhantomData;
 
 pub(crate) const RAW_JSON_TOKEN: &str = "$blazingly_json::RawJson";
 
@@ -68,7 +68,7 @@ impl<'de: 'a, 'a> Visitor<'de> for RawJsonVisitor<'a> {
         formatter.write_str("a borrowed raw JSON value")
     }
 
-    fn visit_borrowed_str<E>(self, value: &'de str) -> std::result::Result<Self::Value, E> {
+    fn visit_borrowed_str<E>(self, value: &'de str) -> core::result::Result<Self::Value, E> {
         Ok(RawJson::new(value))
     }
 }
@@ -77,7 +77,7 @@ impl Serialize for RawJson<'_> {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
+    ) -> core::result::Result<S::Ok, S::Error> {
         let mut raw = serializer.serialize_struct(RAW_VALUE_TOKEN, 1)?;
         raw.serialize_field(RAW_VALUE_TOKEN, self.json)?;
         raw.end()
@@ -85,7 +85,7 @@ impl Serialize for RawJson<'_> {
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for RawJson<'a> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {

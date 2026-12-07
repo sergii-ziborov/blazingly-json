@@ -1,13 +1,15 @@
 use crate::raw_value::RAW_VALUE_TOKEN;
 use crate::swar::find_string_special;
 use crate::{Error, Map, Number, Result, Value};
+use core::fmt;
 use serde::ser::{
     self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
     SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::Serialize;
-use std::fmt;
-use std::io::Write;
+
+use crate::io::Write;
+use crate::prelude::*;
 
 /// The escape for every byte a JSON string cannot carry literally, indexed by
 /// the byte. Written out as `&str` so the serializer only ever emits `str`
@@ -33,7 +35,7 @@ fn escape_for(byte: u8) -> &'static str {
 ///
 /// The serializer only emits whole `str` pieces (punctuation, escapes, number
 /// text and slices of the input strings cut at ASCII bytes), so a `String`
-/// sink can take them as they are. Every [`std::io::Write`] is an output.
+/// sink can take them as they are. Every [`crate::io::Write`] is an output.
 #[doc(hidden)]
 pub trait Output {
     /// Appends `text` to the output.
@@ -41,7 +43,7 @@ pub trait Output {
     /// # Errors
     ///
     /// Returns the writer's error.
-    fn write_str(&mut self, text: &str) -> std::io::Result<()>;
+    fn write_str(&mut self, text: &str) -> crate::io::Result<()>;
 
     /// Appends `text` between double quotes. `text` needs no escaping.
     ///
@@ -49,7 +51,7 @@ pub trait Output {
     ///
     /// Returns the writer's error.
     #[inline]
-    fn write_quoted(&mut self, text: &str) -> std::io::Result<()> {
+    fn write_quoted(&mut self, text: &str) -> crate::io::Result<()> {
         self.write_str("\"")?;
         self.write_str(text)?;
         self.write_str("\"")
@@ -58,7 +60,7 @@ pub trait Output {
 
 impl<W: Write + ?Sized> Output for W {
     #[inline]
-    fn write_str(&mut self, text: &str) -> std::io::Result<()> {
+    fn write_str(&mut self, text: &str) -> crate::io::Result<()> {
         self.write_all(text.as_bytes())
     }
 }
@@ -68,8 +70,8 @@ pub trait Formatter {
     /// True when `indent` writes nothing and `write_colon` writes `:`.
     const COMPACT: bool = false;
 
-    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> std::io::Result<()>;
-    fn write_colon<W: Output>(&mut self, writer: &mut W) -> std::io::Result<()>;
+    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> crate::io::Result<()>;
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> crate::io::Result<()>;
 }
 
 #[doc(hidden)]
@@ -80,12 +82,12 @@ impl Formatter for CompactFormatter {
     const COMPACT: bool = true;
 
     #[inline]
-    fn indent<W: Output>(&mut self, _writer: &mut W, _depth: usize) -> std::io::Result<()> {
+    fn indent<W: Output>(&mut self, _writer: &mut W, _depth: usize) -> crate::io::Result<()> {
         Ok(())
     }
 
     #[inline]
-    fn write_colon<W: Output>(&mut self, writer: &mut W) -> std::io::Result<()> {
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> crate::io::Result<()> {
         writer.write_str(":")
     }
 }
@@ -96,7 +98,7 @@ pub struct PrettyFormatter;
 
 impl Formatter for PrettyFormatter {
     #[inline]
-    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> std::io::Result<()> {
+    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> crate::io::Result<()> {
         writer.write_str("\n")?;
         for _ in 0..depth {
             writer.write_str("  ")?;
@@ -105,7 +107,7 @@ impl Formatter for PrettyFormatter {
     }
 
     #[inline]
-    fn write_colon<W: Output>(&mut self, writer: &mut W) -> std::io::Result<()> {
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> crate::io::Result<()> {
         writer.write_str(": ")
     }
 }
@@ -142,13 +144,13 @@ impl StringWriter {
 // do not overlap the blanket one.
 impl Output for VecWriter {
     #[inline]
-    fn write_str(&mut self, text: &str) -> std::io::Result<()> {
+    fn write_str(&mut self, text: &str) -> crate::io::Result<()> {
         self.bytes.extend_from_slice(text.as_bytes());
         Ok(())
     }
 
     #[inline]
-    fn write_quoted(&mut self, text: &str) -> std::io::Result<()> {
+    fn write_quoted(&mut self, text: &str) -> crate::io::Result<()> {
         self.bytes.reserve(text.len() + 2);
         self.bytes.push(b'"');
         self.bytes.extend_from_slice(text.as_bytes());
@@ -159,13 +161,13 @@ impl Output for VecWriter {
 
 impl Output for StringWriter {
     #[inline]
-    fn write_str(&mut self, text: &str) -> std::io::Result<()> {
+    fn write_str(&mut self, text: &str) -> crate::io::Result<()> {
         self.text.push_str(text);
         Ok(())
     }
 
     #[inline]
-    fn write_quoted(&mut self, text: &str) -> std::io::Result<()> {
+    fn write_quoted(&mut self, text: &str) -> crate::io::Result<()> {
         self.text.reserve(text.len() + 2);
         self.text.push('"');
         self.text.push_str(text);
@@ -298,8 +300,8 @@ impl<W: Output, F: Formatter> Serializer<W, F> {
 
 #[inline]
 fn initial_capacity<T: ?Sized>(value: &T, minimum: usize) -> usize {
-    if std::mem::size_of::<&T>() > std::mem::size_of::<usize>() {
-        let size = std::mem::size_of_val(value).saturating_add(2);
+    if core::mem::size_of::<&T>() > core::mem::size_of::<usize>() {
+        let size = core::mem::size_of_val(value).saturating_add(2);
         if size <= 4_096 {
             size.max(minimum)
         } else {

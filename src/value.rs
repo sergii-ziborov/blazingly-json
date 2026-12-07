@@ -1,9 +1,11 @@
 use crate::{Error, Map, Number};
+use core::fmt;
+use core::mem;
+use core::ops::{Index, IndexMut};
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::mem;
-use std::ops::{Index, IndexMut};
+
+use crate::prelude::*;
 
 pub use crate::raw_value::{to_raw_value, RawValue};
 
@@ -210,11 +212,11 @@ impl Value {
     }
 }
 
-fn decode_pointer_token(token: &str) -> std::borrow::Cow<'_, str> {
+fn decode_pointer_token(token: &str) -> Cow<'_, str> {
     if !token.as_bytes().contains(&b'~') {
-        return std::borrow::Cow::Borrowed(token);
+        return Cow::Borrowed(token);
     }
-    std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+    Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
 }
 
 fn parse_index(token: &str) -> Option<usize> {
@@ -231,6 +233,8 @@ pub trait ValueIndex: private::Sealed {
 }
 
 mod private {
+    use crate::prelude::*;
+
     pub trait Sealed {}
     impl Sealed for usize {}
     impl Sealed for &str {}

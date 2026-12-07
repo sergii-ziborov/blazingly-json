@@ -36,9 +36,11 @@
 
 use crate::swar::find_string_special;
 use crate::{Error, Limits, Map, Number, Result, Value};
+use core::fmt;
+use core::str;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
-use std::fmt;
-use std::str;
+
+use crate::prelude::*;
 
 /// One tape entry. Sixteen bytes: a tag plus an eight-byte payload.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,7 +221,7 @@ impl fmt::Debug for Document<'_> {
 }
 
 impl Serialize for Document<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
         self.root().serialize(serializer)
     }
 }
@@ -362,9 +364,9 @@ impl<'d> DocValue<'d> {
         }
         pointer.split('/').skip(1).try_fold(*self, |value, token| {
             let token = if token.contains('~') {
-                std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+                Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
             } else {
-                std::borrow::Cow::Borrowed(token)
+                Cow::Borrowed(token)
             };
             match value.node() {
                 Node::Object { .. } => value.get(&token),
@@ -547,7 +549,7 @@ impl fmt::Display for DocValue<'_> {
 }
 
 impl Serialize for DocValue<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error> {
         match self.node() {
             Node::Null => serializer.serialize_unit(),
             Node::True => serializer.serialize_bool(true),

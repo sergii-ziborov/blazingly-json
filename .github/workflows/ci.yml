@@ -26,8 +26,12 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
+      - run: cargo test --locked --lib --tests
       - run: cargo test --locked --all-features --lib --tests
+      # The library without std, driven by the std test harness.
+      - run: cargo test --locked --no-default-features --features alloc,derive --lib --tests
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features alloc,derive --lib --tests -- -D warnings
       - name: Test the packaged crate
         if: runner.os == 'Linux'
         shell: bash
@@ -46,7 +50,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.78
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --all-features --lib
+      - run: cargo check --locked --no-default-features --features alloc --lib
       - run: cargo check --locked -p blazingly-json-derive
+
+  nostd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7em-none-eabihf, riscv32imac-unknown-none-elf
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive --target riscv32imac-unknown-none-elf
+      - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf -- -D warnings
+      # derive and json! expanded in a #![no_std] user crate that imports no alloc items.
+      - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml --target thumbv7em-none-eabihf
+      - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml --target riscv32imac-unknown-none-elf
 
   fuzz:
     runs-on: ubuntu-24.04
