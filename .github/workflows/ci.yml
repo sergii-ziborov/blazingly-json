@@ -28,6 +28,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --locked --all-features --lib --tests
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
+      - name: Test the packaged crate
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo package --locked --no-verify -p blazingly-json
+          crate=$(ls target/package/blazingly-json-[0-9]*.crate | head -n 1)
+          tar -xzf "$crate" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/$(basename "$crate" .crate)"
+          cargo test --all-features --lib --tests \
+            --config "patch.crates-io.blazingly-json-derive.path=\"$GITHUB_WORKSPACE/derive\""
 
   msrv:
     runs-on: ubuntu-24.04

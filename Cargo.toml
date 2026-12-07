@@ -18,7 +18,10 @@ categories = ["encoding", "parser-implementations", "web-programming"]
 exclude = [
     "fuzz",
     "bench-simd",
-    "tests/json_test_suite/test_parsing",
+    # The JSONTestSuite fixtures stay in the repository only, so the test that
+    # reads them is excluded with them: a packaged crate must pass `cargo test`.
+    "tests/json_test_suite",
+    "tests/json_test_suite.rs",
     "WEAVATRIX.md",
 ]
 
