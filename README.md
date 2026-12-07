@@ -353,7 +353,12 @@ if let Some((method, limit)) = recognized {
 - routing-oriented `JsonCursor`;
 - schema-derived `JsonObject` codecs (`derive` feature);
 - expected-layout `CanonicalScanner` and `CanonicalBytesScanner`;
-- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io;
+- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io; a
+  well-formed value of the wrong type or range is `Data`, and text decoding
+  locates schema errors (missing, unknown and duplicate fields, unknown
+  variants) at the same line and column as `serde_json`. Unlike `serde_json`,
+  a number too large for `f64` is `Data` for every target, and a value of the
+  wrong type is still checked against `Limits`, so it can be `Limit`;
 - `Limits` applied to every parser path;
 - strict RFC 8259 parsing with recursion limits and source locations;
 - vendored JSONTestSuite `y_`/`n_` fixtures plus a locked `i_` policy;

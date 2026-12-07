@@ -511,3 +511,303 @@ impl<'de> JsonObject<'de> for Leaf {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Error categories and positions on the derive paths, checked against serde_json.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, JsonObject, serde::Deserialize)]
+struct Inner {
+    #[allow(dead_code)]
+    x: u64,
+}
+
+#[derive(Debug, JsonObject, serde::Deserialize)]
+struct Mixed {
+    #[allow(dead_code)]
+    count: u64,
+    #[allow(dead_code)]
+    delta: i64,
+    #[allow(dead_code)]
+    name: String,
+    #[allow(dead_code)]
+    inner: Inner,
+    #[allow(dead_code)]
+    tags: Vec<String>,
+}
+
+#[derive(Debug, JsonObject, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tight {
+    #[allow(dead_code)]
+    count: u64,
+}
+
+fn serde_category(error: &serde_json::Error) -> ErrorCategory {
+    match error.classify() {
+        serde_json::error::Category::Syntax => ErrorCategory::Syntax,
+        serde_json::error::Category::Data => ErrorCategory::Data,
+        serde_json::error::Category::Eof => ErrorCategory::Eof,
+        serde_json::error::Category::Io => ErrorCategory::Io,
+    }
+}
+
+// Every JsonObject entry point must agree with serde_json on the category.
+fn assert_derive_category<T>(input: &str)
+where
+    T: for<'de> JsonObject<'de> + for<'de> serde::Deserialize<'de> + std::fmt::Debug,
+{
+    let expected = serde_category(&serde_json::from_str::<T>(input).unwrap_err());
+    let results = [
+        ("from_json_str", T::from_json_str(input)),
+        ("from_json_slice", T::from_json_slice(input.as_bytes())),
+        ("decode_str", T::decode_str(input)),
+        ("decode_slice", T::decode_slice(input.as_bytes())),
+    ];
+    for (entry, result) in results {
+        let error = result.unwrap_err();
+        assert_eq!(error.category(), expected, "{entry} <- {input}: {error}");
+    }
+}
+
+fn mixed_with(field: &str, value: &str) -> String {
+    let mut fields = [
+        ("count", "1"),
+        ("delta", "-1"),
+        ("name", "\"n\""),
+        ("inner", "{\"x\":1}"),
+        ("tags", "[\"t\"]"),
+    ];
+    for (name, current) in &mut fields {
+        if *name == field {
+            *current = value;
+        }
+    }
+    let body: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("\"{name}\":{value}"))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+#[test]
+fn derive_wrong_type_is_data_like_serde_json() {
+    assert!(serde_json::from_str::<Mixed>(&mixed_with("count", "1")).is_ok());
+    assert!(Mixed::from_json_str(&mixed_with("count", "1")).is_ok());
+
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "count",
+            &[
+                "\"x\"",
+                "true",
+                "-1",
+                "1.5",
+                "1e2",
+                "[]",
+                "{}",
+                "null",
+                "18446744073709551616",
+            ],
+        ),
+        (
+            "delta",
+            &[
+                "\"x\"",
+                "true",
+                "1.5",
+                "1e2",
+                "[]",
+                "{}",
+                "null",
+                "9223372036854775808",
+            ],
+        ),
+        ("name", &["1", "-1", "1.5", "true", "[]", "{}", "null"]),
+        (
+            "inner",
+            &["1", "\"x\"", "true", "[]", "null", "{\"x\":\"y\"}", "{}"],
+        ),
+        ("tags", &["1", "\"x\"", "{}", "null", "[1]", "[[]]", "[{}]"]),
+    ];
+    for (field, values) in cases {
+        for value in *values {
+            assert_derive_category::<Mixed>(&mixed_with(field, value));
+        }
+    }
+    // The same through the whitespace-tolerant path and with reordered keys.
+    assert_derive_category::<Mixed>(
+        "{ \"count\" : \"x\" , \"delta\" : 1 , \"name\" : \"\" , \"inner\" : {\"x\":1} , \"tags\" : [] }",
+    );
+    assert_derive_category::<Mixed>(
+        "{\"tags\":[],\"inner\":{\"x\":1},\"name\":\"\",\"delta\":1,\"count\":true}",
+    );
+    assert_derive_category::<Tight>("1");
+    assert_derive_category::<Tight>("[]");
+    assert_derive_category::<Tight>("\"x\"");
+    assert_derive_category::<Tight>("null");
+}
+
+#[test]
+fn derive_wrong_type_is_located_at_the_value() {
+    let input =
+        "{\"count\": 1,\n \"delta\": \"x\", \"name\": \"n\", \"inner\": {\"x\":1}, \"tags\": []}";
+    for error in [
+        Mixed::from_json_str(input).unwrap_err(),
+        Mixed::decode_str(input).unwrap_err(),
+        Mixed::from_json_slice(input.as_bytes()).unwrap_err(),
+    ] {
+        assert_eq!(error.category(), ErrorCategory::Data);
+        assert_eq!((error.line(), error.column()), (2, 11), "{error}");
+        assert_eq!(error.byte_offset(), Some(23));
+    }
+    let error = Mixed::from_json_str("1").unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Data);
+    assert_eq!(error.byte_offset(), Some(0));
+}
+
+#[test]
+fn derive_schema_errors_are_located_like_serde_json() {
+    fn same_position<T>(input: &str)
+    where
+        T: for<'de> JsonObject<'de> + for<'de> serde::Deserialize<'de> + std::fmt::Debug,
+    {
+        let theirs = serde_json::from_str::<T>(input).unwrap_err();
+        for (entry, result) in [
+            ("from_json_str", T::from_json_str(input)),
+            ("from_json_slice", T::from_json_slice(input.as_bytes())),
+            ("decode_str", T::decode_str(input)),
+            ("decode_slice", T::decode_slice(input.as_bytes())),
+        ] {
+            let ours = result.unwrap_err();
+            assert_eq!(ours.category(), serde_category(&theirs), "{entry} {input}");
+            assert_ne!(ours.line(), 0, "{entry} {input} is unlocated: {ours}");
+            assert!(ours.byte_offset().is_some(), "{entry} {input}");
+            assert_eq!(
+                (ours.line(), ours.column()),
+                (theirs.line(), theirs.column()),
+                "{entry} {input}\n  ours:   {ours}\n  theirs: {theirs}"
+            );
+        }
+    }
+
+    // Missing field: after the closing brace.
+    same_position::<Mixed>("{}");
+    same_position::<Mixed>("{\"count\":1,\n \"delta\":1,\n \"name\":\"\"\n}");
+    same_position::<Mixed>(
+        "{ \"tags\" : [] , \"name\" : \"\" , \"inner\" : {\"x\":1} , \"count\":1 }",
+    );
+    // Nested missing field.
+    same_position::<Mixed>(
+        "{\"count\":1,\"delta\":1,\"name\":\"\",\n \"inner\": {\n }, \"tags\": []}",
+    );
+    // Unknown field with `deny_unknown_fields`: after the name.
+    same_position::<Tight>("{\"z\":1}");
+    same_position::<Tight>("{ \"z\" : 1 }");
+    same_position::<Tight>("{\"count\":1,\n \"zz\"\n  :1}");
+    // Duplicate field: after the repeated name.
+    same_position::<Mixed>(
+        "{\"count\":1,\n \"count\" : 2,\"delta\":1,\"name\":\"\",\"inner\":{\"x\":1},\"tags\":[]}",
+    );
+    same_position::<Mixed>(
+        "{\"count\":1,\"delta\":1,\"name\":\"\",\"inner\":{\"x\":1},\"tags\":[],\"tags\":[]}",
+    );
+    same_position::<Tight>("{\"count\":1,\"count\":2}");
+}
+
+#[test]
+fn derive_value_errors_inside_nested_objects_are_located() {
+    // An out-of-range value read through the Serde fallback of a derive field
+    // is located after that value, like serde_json.
+    #[derive(Debug, JsonObject, serde::Deserialize)]
+    struct Small {
+        #[allow(dead_code)]
+        n: u8,
+    }
+    let input = "{\n \"n\": 300\n}";
+    let theirs = serde_json::from_str::<Small>(input).unwrap_err();
+    let ours = Small::from_json_str(input).unwrap_err();
+    assert_eq!(ours.category(), ErrorCategory::Data);
+    assert_eq!(
+        (ours.line(), ours.column()),
+        (theirs.line(), theirs.column()),
+        "{ours} vs {theirs}"
+    );
+
+    // A borrowed-string field given an escaped string fails after the value.
+    let error = Ping::from_json_str("{\"method\":\"a\\nb\"}").unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Data);
+    assert_eq!(error.byte_offset(), Some(16));
+}
+
+#[test]
+fn derive_limits_and_syntax_keep_their_categories() {
+    let error = Ping::from_json_str_with("{\"method\":\"ping\"}", Limits::DEFAULT.max_string(2))
+        .unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Limit);
+    for input in [
+        "{\"method\":}",
+        "{\"method\":tru}",
+        "{\"method\"\"ping\"}",
+        "{\"method\":01}",
+    ] {
+        assert_eq!(
+            Ping::from_json_str(input).unwrap_err().category(),
+            ErrorCategory::Syntax,
+            "{input}"
+        );
+        assert_eq!(
+            Ping::decode_str(input).unwrap_err().category(),
+            ErrorCategory::Syntax,
+            "{input}"
+        );
+    }
+    assert_eq!(
+        Ping::from_json_str("{\"method\":").unwrap_err().category(),
+        ErrorCategory::Eof
+    );
+    assert_eq!(
+        Ping::from_json_str("").unwrap_err().category(),
+        ErrorCategory::Eof
+    );
+}
+
+#[test]
+fn cursor_typed_readers_report_wrong_types_as_data() {
+    // (input, reader): the value starts at byte 5 in every case.
+    for (input, reader) in [
+        (r#"{"u":"x"}"#, "unsigned"),
+        (r#"{"u":-1}"#, "unsigned"),
+        (r#"{"u":1.5}"#, "unsigned"),
+        (r#"{"u":null}"#, "unsigned"),
+        (r#"{"u":true}"#, "signed"),
+        (r#"{"u":1.5}"#, "signed"),
+        (r#"{"u":1}"#, "boolean"),
+        (r#"{"u":[]}"#, "string"),
+        (r#"{"u":1}"#, "object"),
+        (r#"{"u":"x"}"#, "object"),
+    ] {
+        let mut cursor = blazingly_json::JsonCursor::from_str(input);
+        let error = cursor
+            .object(|object| {
+                let field = object.next_field()?.expect("field");
+                match reader {
+                    "unsigned" => field.unsigned().map(drop),
+                    "signed" => field.signed().map(drop),
+                    "boolean" => field.boolean().map(drop),
+                    "string" => field.string().map(drop),
+                    _ => field.object(|_| Ok(())),
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Data, "{input} {reader}");
+        assert_eq!(error.byte_offset(), Some(5), "{input} {reader}");
+    }
+
+    // A value that is not an object is Data at the top level of the cursor too.
+    let error = blazingly_json::JsonCursor::from_str("  []")
+        .object(|_| Ok(()))
+        .unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Data);
+    assert_eq!(error.byte_offset(), Some(2));
+}

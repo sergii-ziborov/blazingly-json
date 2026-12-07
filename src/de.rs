@@ -372,6 +372,20 @@ impl<'de> Object<'_, 'de> {
         }
         Ok(())
     }
+
+    /// Locates an unlocated error returned by the visitor, such as a missing,
+    /// duplicate or unknown field. When a field name was read but its value was
+    /// not, the error is positioned after that name, like `serde_json`.
+    #[cold]
+    #[inline(never)]
+    fn locate(&self, error: Error) -> Error {
+        if self.deserializer.value_pending {
+            self.deserializer
+                .locate_at(error, self.deserializer.index.saturating_sub(1))
+        } else {
+            self.deserializer.locate(error)
+        }
+    }
 }
 
 impl Drop for Object<'_, '_> {
@@ -420,7 +434,7 @@ impl<'de> Field<'_, 'de> {
     #[inline]
     pub fn string(self) -> Result<Cow<'de, str>> {
         self.deserializer.value_pending = false;
-        self.deserializer.parse_string()
+        self.deserializer.parse_string_value()
     }
 
     /// Decodes this member as a boolean.
@@ -505,7 +519,7 @@ fn visit_object<'de, T>(
     deserializer: &mut Deserializer<'de>,
     visitor: impl FnOnce(&mut Object<'_, 'de>) -> Result<T>,
 ) -> Result<T> {
-    deserializer.expect_byte(b'{')?;
+    deserializer.expect_open(b'{', "expected an object")?;
     deserializer.enter()?;
     let mut object = Object {
         deserializer,
@@ -513,7 +527,10 @@ fn visit_object<'de, T>(
         finished: false,
         members: 0,
     };
-    let value = visitor(&mut object)?;
+    let value = match visitor(&mut object) {
+        Ok(value) => value,
+        Err(error) => return Err(object.locate(error)),
+    };
     object.finish()?;
     Ok(value)
 }
@@ -584,6 +601,90 @@ impl<'de> Deserializer<'de> {
 
     fn data_err(&self, message: impl Into<String>) -> Error {
         Error::data_at(message, self.input, self.index)
+    }
+
+    /// Data error positioned after the value consumed so far, like `serde_json`.
+    #[cold]
+    #[inline(never)]
+    fn out_of_range(&self, message: &'static str) -> Error {
+        Error::data_after(message, self.input, self.index)
+    }
+
+    /// The next JSON value is not of the requested type.
+    ///
+    /// A value that starts like some other well-formed JSON value (`{`, `[`,
+    /// `"`, a number, `true`, `false` or `null`) is a Data error located at its
+    /// start. Scalars are checked in full first, so malformed input stays
+    /// Syntax and input that ends early stays Eof. The cursor is left on the
+    /// error, so call this only after a failed match on the value's first byte.
+    #[cold]
+    #[inline(never)]
+    fn type_mismatch(&mut self, message: &'static str) -> Error {
+        let start = self.index;
+        match self.input.get(start) {
+            None => self.eof("unexpected end of input"),
+            Some(b'{' | b'[') => self.data_err(message),
+            Some(b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n') => match self.skip_value_at() {
+                Ok(()) => {
+                    self.index = start;
+                    self.data_err(message)
+                }
+                Err(error) => error,
+            },
+            Some(_) => self.error("expected a JSON value"),
+        }
+    }
+
+    /// Restarts at `start` and decides whether a number that does not fit the
+    /// requested integer or float type is malformed (Syntax) or well-formed but
+    /// out of range (Data, located after the number).
+    #[cold]
+    #[inline(never)]
+    fn number_out_of_range(&mut self, start: usize, message: &'static str) -> Error {
+        self.index = start;
+        match self.skip_number() {
+            Ok(()) => self.out_of_range(message),
+            Err(error) => error,
+        }
+    }
+
+    /// Locates an error that has no position, such as one raised by a visitor
+    /// through `serde::de::Error::custom`, after the input consumed so far.
+    #[cold]
+    #[inline(never)]
+    fn locate(&self, error: Error) -> Error {
+        error.fix_position(self.input, self.index)
+    }
+
+    /// Like [`Self::locate`], at an explicit position. An error raised for an
+    /// object key (a duplicate or unknown field) is put just before the key's
+    /// colon, which is where `serde_json` reports it.
+    #[cold]
+    #[inline(never)]
+    fn locate_at(&self, error: Error, index: usize) -> Error {
+        error.fix_position(self.input, index)
+    }
+
+    /// Locates an unlocated error that escaped a map visitor after a value. The
+    /// position is the end of that value plus any whitespace and a closing `}`,
+    /// but never a `,`, as in `serde_json`'s `end_map`. The container's own
+    /// look-ahead for the separator must not move the reported position.
+    #[cold]
+    #[inline(never)]
+    fn locate_map_end(&self, error: Error, from: usize) -> Error {
+        let mut index = from;
+        while let Some(b' ' | b'\n' | b'\r' | b'\t') = self.input.get(index) {
+            index += 1;
+        }
+        if self.input.get(index) == Some(&b'}') {
+            index += 1;
+        }
+        error.fix_position(self.input, index)
+    }
+
+    #[inline]
+    fn located<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| self.locate(error))
     }
 
     #[inline]
@@ -682,6 +783,20 @@ impl<'de> Deserializer<'de> {
         self.error(format!("expected `{}`", char::from(expected)))
     }
 
+    /// Opens the `[` or `{` of a value requested by type, so a value of another
+    /// JSON type is a Data error rather than a syntax error.
+    #[inline]
+    fn expect_open(&mut self, expected: u8, message: &'static str) -> Result<()> {
+        self.ensure_input_limit()?;
+        self.skip_whitespace();
+        if self.byte() == Some(expected) {
+            self.index += 1;
+            Ok(())
+        } else {
+            Err(self.type_mismatch(message))
+        }
+    }
+
     #[inline]
     fn end_container(
         &mut self,
@@ -745,7 +860,20 @@ impl<'de> Deserializer<'de> {
                 self.eat_literal(b"false")?;
                 Ok(false)
             }
-            _ => Err(self.data_err("expected a boolean")),
+            _ => Err(self.type_mismatch("expected a boolean")),
+        }
+    }
+
+    /// Consumes `null` for a unit value.
+    #[inline]
+    fn parse_null(&mut self) -> Result<()> {
+        self.ensure_input_limit()?;
+        self.skip_whitespace();
+        if self.input.get(self.index..self.index.saturating_add(4)) == Some(b"null") {
+            self.index += 4;
+            Ok(())
+        } else {
+            Err(self.type_mismatch("expected null"))
         }
     }
 
@@ -778,13 +906,36 @@ impl<'de> Deserializer<'de> {
         self.error("input is not valid UTF-8")
     }
 
-    #[inline]
+    /// Parses an object key, which must be a string.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn parse_string(&mut self) -> Result<Cow<'de, str>> {
         self.ensure_input_limit()?;
         self.skip_whitespace();
         if self.byte() != Some(b'"') {
             return Err(self.expected_string());
         }
+        self.parse_string_at()
+    }
+
+    /// Parses a string value, where another JSON type is a Data error.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn parse_string_value(&mut self) -> Result<Cow<'de, str>> {
+        self.ensure_input_limit()?;
+        self.skip_whitespace();
+        if self.byte() != Some(b'"') {
+            return Err(self.type_mismatch("expected a string"));
+        }
+        self.parse_string_at()
+    }
+
+    // The string readers are forced inline so each caller still gets one
+    // straight-line string path, as before the key and value variants were split;
+    // with plain `#[inline]` the cursor decoder lost about 4%.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn parse_string_at(&mut self) -> Result<Cow<'de, str>> {
         self.index += 1;
         let start = self.index;
 
@@ -827,13 +978,35 @@ impl<'de> Deserializer<'de> {
         self.error("control character in string")
     }
 
+    /// Hands a string value to `visitor`, where another JSON type is a Data
+    /// error.
     #[inline]
     fn visit_json_string<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
         self.ensure_input_limit()?;
         self.skip_whitespace();
         if self.byte() != Some(b'"') {
+            return Err(self.type_mismatch("expected a string"));
+        }
+        let result = self.visit_string_at(visitor);
+        self.located(result)
+    }
+
+    /// Hands an object key, which must be a string, to `visitor`. An error the
+    /// visitor raises for the key, such as an unknown field, is located by the
+    /// enclosing object once it has finished, as `serde_json` does.
+    #[inline]
+    fn visit_json_key<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        self.ensure_input_limit()?;
+        self.skip_whitespace();
+        if self.byte() != Some(b'"') {
             return Err(self.expected_string());
         }
+        self.visit_string_at(visitor)
+    }
+
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn visit_string_at<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
         self.index += 1;
         let start = self.index;
         let Some(relative) = find_string_hot(&self.input[self.index..]) else {
@@ -1256,6 +1429,7 @@ impl<'de> Deserializer<'de> {
                     self.index += 1;
                 }
             }
+            _ if !negative => return Err(self.type_mismatch("expected a number")),
             _ => return Err(self.error("invalid number")),
         }
 
@@ -1303,23 +1477,14 @@ impl<'de> Deserializer<'de> {
         self.ensure_input_limit()?;
         self.skip_whitespace();
         let start = self.index;
-        let first = self
-            .input
-            .get(self.index)
-            .copied()
-            .ok_or_else(|| self.error("invalid number"))?;
-        if first == b'-' {
-            return Err(self.error("expected an unsigned integer"));
-        }
-
-        let mut value = match first {
-            b'0' => 0,
-            b'1'..=b'9' => u64::from(first - b'0'),
-            _ => return Err(self.error("invalid number")),
+        let mut value = match self.input.get(start).copied() {
+            Some(b'0') => 0,
+            Some(first @ b'1'..=b'9') => u64::from(first - b'0'),
+            _ => return Err(self.type_mismatch("expected an unsigned integer")),
         };
         self.index += 1;
 
-        if first == b'0' && self.input.get(self.index).is_some_and(u8::is_ascii_digit) {
+        if value == 0 && self.input.get(self.index).is_some_and(u8::is_ascii_digit) {
             return Err(self.error("leading zero in number"));
         }
 
@@ -1327,12 +1492,13 @@ impl<'de> Deserializer<'de> {
             value = value
                 .checked_mul(10)
                 .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-                .ok_or_else(|| self.error("integer is out of range"))?;
+                .ok_or_else(|| self.number_out_of_range(start, "integer is out of range"))?;
             self.index += 1;
         }
 
         if matches!(self.input.get(self.index), Some(b'.' | b'e' | b'E')) {
-            return Err(self.error("expected an unsigned integer"));
+            self.index = start;
+            return Err(self.type_mismatch("expected an unsigned integer"));
         }
         self.check_number_len(self.index.saturating_sub(start))?;
         Ok(value)
@@ -1347,31 +1513,28 @@ impl<'de> Deserializer<'de> {
         if negative {
             self.index += 1;
         }
-        let first = self
-            .input
-            .get(self.index)
-            .copied()
-            .ok_or_else(|| self.error("invalid number"))?;
-
-        let mut magnitude = match first {
-            b'0' => 0,
-            b'1'..=b'9' => u64::from(first - b'0'),
+        let mut magnitude = match self.input.get(self.index).copied() {
+            Some(b'0') => 0,
+            Some(first @ b'1'..=b'9') => u64::from(first - b'0'),
+            // Without a sign this is another JSON type; after one it is malformed.
+            _ if !negative => return Err(self.type_mismatch("expected an integer")),
             _ => return Err(self.error("invalid number")),
         };
         self.index += 1;
 
-        if first == b'0' && self.input.get(self.index).is_some_and(u8::is_ascii_digit) {
+        if magnitude == 0 && self.input.get(self.index).is_some_and(u8::is_ascii_digit) {
             return Err(self.error("leading zero in number"));
         }
         while let Some(digit @ b'0'..=b'9') = self.input.get(self.index).copied() {
             magnitude = magnitude
                 .checked_mul(10)
                 .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-                .ok_or_else(|| self.error("integer is out of range"))?;
+                .ok_or_else(|| self.number_out_of_range(start, "integer is out of range"))?;
             self.index += 1;
         }
         if matches!(self.input.get(self.index), Some(b'.' | b'e' | b'E')) {
-            return Err(self.error("expected an integer"));
+            self.index = start;
+            return Err(self.type_mismatch("expected an integer"));
         }
 
         self.check_number_len(self.index.saturating_sub(start))?;
@@ -1381,10 +1544,10 @@ impl<'de> Deserializer<'de> {
             } else {
                 i64::try_from(magnitude)
                     .map(|value| -value)
-                    .map_err(|_| self.error("integer is out of range"))
+                    .map_err(|_| self.out_of_range("integer is out of range"))
             }
         } else {
-            i64::try_from(magnitude).map_err(|_| self.error("integer is out of range"))
+            i64::try_from(magnitude).map_err(|_| self.out_of_range("integer is out of range"))
         }
     }
 
@@ -1398,15 +1561,13 @@ impl<'de> Deserializer<'de> {
         } else {
             start
         };
-        let first = self
-            .input
-            .get(unsigned_start)
-            .copied()
-            .ok_or_else(|| self.error("invalid number"))?;
-        if !first.is_ascii_digit() {
-            return Err(self.error("invalid number"));
+        let first = self.input.get(unsigned_start).copied();
+        if !first.is_some_and(|first| first.is_ascii_digit()) {
+            // `start` is where the value begins, so this is Syntax for `-x`
+            // and Data for a string, `true`, an array and so on.
+            return Err(self.type_mismatch("expected a number"));
         }
-        if first == b'0'
+        if first == Some(b'0')
             && self
                 .input
                 .get(unsigned_start + 1)
@@ -1425,13 +1586,13 @@ impl<'de> Deserializer<'de> {
                 &self.input[start..],
                 &lexical_core::parse_float_options::JSON,
             )
-            .map_err(|_| self.error("number is out of range"))?;
+            .map_err(|_| self.number_out_of_range(start, "number is out of range"))?;
         self.index = start + consumed;
         self.check_number_len(consumed)?;
         if value.is_finite() {
             Ok(value)
         } else {
-            Err(self.error("number is out of range"))
+            Err(self.out_of_range("number is out of range"))
         }
     }
 
@@ -1443,13 +1604,13 @@ impl<'de> Deserializer<'de> {
                 &self.input[start..],
                 &lexical_core::parse_float_options::JSON,
             )
-            .map_err(|_| self.error("number is out of range"))?;
+            .map_err(|_| self.number_out_of_range(start, "number is out of range"))?;
         self.index = start + consumed;
         self.check_number_len(consumed)?;
         if value.is_finite() {
             Ok(value)
         } else {
-            Err(self.error("number is out of range"))
+            Err(self.out_of_range("number is out of range"))
         }
     }
 }
@@ -1553,7 +1714,7 @@ pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T> {
 pub fn from_str_with<'de, T: Deserialize<'de>>(input: &'de str, limits: Limits) -> Result<T> {
     let mut deserializer = Deserializer::from_str_with(input, limits);
     deserializer.ensure_input_limit()?;
-    let value = T::deserialize(&mut deserializer)?;
+    let value = T::deserialize(&mut deserializer).map_err(|error| deserializer.locate(error))?;
     deserializer.end()?;
     Ok(value)
 }
@@ -1566,13 +1727,19 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         match self.peek() {
             Some(b'n') => {
                 self.parse_literal(b"null")?;
-                visitor.visit_unit()
+                self.located(visitor.visit_unit())
             }
-            Some(b't' | b'f') => visitor.visit_bool(self.parse_bool()?),
+            Some(b't' | b'f') => {
+                let value = self.parse_bool()?;
+                self.located(visitor.visit_bool(value))
+            }
             Some(b'"') => self.visit_json_string(visitor),
             Some(b'[') => self.deserialize_seq(visitor),
             Some(b'{') => self.deserialize_map(visitor),
-            Some(b'-' | b'0'..=b'9') => self.parse_number()?.visit_any(visitor),
+            Some(b'-' | b'0'..=b'9') => {
+                let number = self.parse_number()?;
+                self.located(number.visit_any(visitor))
+            }
             Some(_) => Err(self.error("expected a JSON value")),
             None => Err(self.eof("unexpected end of input")),
         }
@@ -1580,88 +1747,89 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     #[inline]
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_bool(self.parse_bool()?)
+        let value = self.parse_bool()?;
+        self.located(visitor.visit_bool(value))
     }
 
     fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_i8(
-            i8::try_from(self.parse_i64_value()?)
-                .map_err(|_| self.error("integer is out of range"))?,
-        )
+        let value = i8::try_from(self.parse_i64_value()?)
+            .map_err(|_| self.out_of_range("integer is out of range"))?;
+        self.located(visitor.visit_i8(value))
     }
 
     fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_i16(
-            i16::try_from(self.parse_i64_value()?)
-                .map_err(|_| self.error("integer is out of range"))?,
-        )
+        let value = i16::try_from(self.parse_i64_value()?)
+            .map_err(|_| self.out_of_range("integer is out of range"))?;
+        self.located(visitor.visit_i16(value))
     }
 
     fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_i32(
-            i32::try_from(self.parse_i64_value()?)
-                .map_err(|_| self.error("integer is out of range"))?,
-        )
+        let value = i32::try_from(self.parse_i64_value()?)
+            .map_err(|_| self.out_of_range("integer is out of range"))?;
+        self.located(visitor.visit_i32(value))
     }
 
     #[inline]
     fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_i64(self.parse_i64_value()?)
+        let value = self.parse_i64_value()?;
+        self.located(visitor.visit_i64(value))
     }
 
     fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_i128(self.parse_integer()?)
+        let value = self.parse_integer()?;
+        self.located(visitor.visit_i128(value))
     }
 
     fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u8(
-            u8::try_from(self.parse_u64_value()?)
-                .map_err(|_| self.error("integer is out of range"))?,
-        )
+        let value = u8::try_from(self.parse_u64_value()?)
+            .map_err(|_| self.out_of_range("integer is out of range"))?;
+        self.located(visitor.visit_u8(value))
     }
 
     fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u16(
-            u16::try_from(self.parse_u64_value()?)
-                .map_err(|_| self.error("integer is out of range"))?,
-        )
+        let value = u16::try_from(self.parse_u64_value()?)
+            .map_err(|_| self.out_of_range("integer is out of range"))?;
+        self.located(visitor.visit_u16(value))
     }
 
     fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u32(
-            u32::try_from(self.parse_u64_value()?)
-                .map_err(|_| self.error("integer is out of range"))?,
-        )
+        let value = u32::try_from(self.parse_u64_value()?)
+            .map_err(|_| self.out_of_range("integer is out of range"))?;
+        self.located(visitor.visit_u32(value))
     }
 
     #[inline]
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u64(self.parse_u64_value()?)
+        let value = self.parse_u64_value()?;
+        self.located(visitor.visit_u64(value))
     }
 
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u128(self.parse_unsigned()?)
+        let value = self.parse_unsigned()?;
+        self.located(visitor.visit_u128(value))
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_f32(self.parse_f32_value()?)
+        let value = self.parse_f32_value()?;
+        self.located(visitor.visit_f32(value))
     }
 
     #[inline]
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_f64(self.parse_f64_value()?)
+        let value = self.parse_f64_value()?;
+        self.located(visitor.visit_f64(value))
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let value = self.parse_string()?;
+        let value = self.parse_string_value()?;
         let mut characters = value.chars();
         let character = characters
             .next()
-            .ok_or_else(|| self.error("expected one character"))?;
+            .ok_or_else(|| self.out_of_range("expected one character"))?;
         if characters.next().is_some() {
-            return Err(self.error("expected one character"));
+            return Err(self.out_of_range("expected one character"));
         }
-        visitor.visit_char(character)
+        self.located(visitor.visit_char(character))
     }
 
     #[inline]
@@ -1671,10 +1839,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     #[inline]
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match self.parse_string()? {
+        let value = self.parse_string_value()?;
+        self.located(match value {
             Cow::Borrowed(value) => visitor.visit_str(value),
             Cow::Owned(value) => visitor.visit_string(value),
-        }
+        })
     }
 
     fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -1689,15 +1858,15 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         if self.peek() == Some(b'n') {
             self.parse_literal(b"null")?;
-            visitor.visit_none()
+            self.located(visitor.visit_none())
         } else {
             visitor.visit_some(self)
         }
     }
 
     fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.parse_literal(b"null")?;
-        visitor.visit_unit()
+        self.parse_null()?;
+        self.located(visitor.visit_unit())
     }
 
     fn deserialize_unit_struct<V: Visitor<'de>>(
@@ -1725,7 +1894,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     #[inline]
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.expect_byte(b'[')?;
+        self.expect_open(b'[', "expected an array")?;
         self.enter()?;
         let value = visitor.visit_seq(SliceSeqAccess {
             deserializer: self,
@@ -1737,7 +1906,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         self.leave();
         match (value, end) {
             (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) | (_, Err(error)) => Err(error),
+            (Err(error), _) | (_, Err(error)) => Err(self.locate(error)),
         }
     }
 
@@ -1756,7 +1925,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     #[inline]
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.expect_byte(b'{')?;
+        self.expect_open(b'{', "expected an object")?;
         self.enter()?;
         let mut access = SliceMapAccess {
             deserializer: self,
@@ -1766,16 +1935,25 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             count: 0,
         };
         let value = visitor.visit_map(&mut access);
-        let pending = if access.value_pending {
+        let key_pending = access.value_pending;
+        let pending = if key_pending {
             Err(access.deserializer.error("object value was not consumed"))
         } else {
             Ok(())
         };
+        // Where the key's colon is: errors raised for the key are located there.
+        let colon = self.index.wrapping_sub(1);
+        let after_value = self.index;
+
         let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
         self.leave();
         match (value, pending, end) {
             (Ok(value), Ok(()), Ok(())) => Ok(value),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(if key_pending {
+                self.locate_at(error, colon)
+            } else {
+                self.locate_map_end(error, after_value)
+            }),
         }
     }
 
@@ -1786,7 +1964,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        self.expect_byte(b'{')?;
+        self.expect_open(b'{', "expected an object")?;
         self.enter()?;
         let mut access = StructMapAccess {
             deserializer: self,
@@ -1796,16 +1974,25 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             count: 0,
         };
         let value = visitor.visit_map(&mut access);
-        let pending = if access.value_pending {
+        let key_pending = access.value_pending;
+        let pending = if key_pending {
             Err(access.deserializer.error("object value was not consumed"))
         } else {
             Ok(())
         };
+        // Where the key's colon is: errors raised for the key are located there.
+        let colon = self.index.wrapping_sub(1);
+        let after_value = self.index;
+
         let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
         self.leave();
         match (value, pending, end) {
             (Ok(value), Ok(()), Ok(())) => Ok(value),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(error),
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(if key_pending {
+                self.locate_at(error, colon)
+            } else {
+                self.locate_map_end(error, after_value)
+            }),
         }
     }
 
@@ -1816,16 +2003,20 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.peek() {
-            Some(b'"') => match self.parse_string()? {
-                Cow::Borrowed(value) => visitor.visit_enum(value.into_deserializer()),
-                Cow::Owned(value) => visitor.visit_enum(value.into_deserializer()),
-            },
+            Some(b'"') => {
+                let value = self.parse_string()?;
+                self.located(match value {
+                    Cow::Borrowed(value) => visitor.visit_enum(value.into_deserializer()),
+                    Cow::Owned(value) => visitor.visit_enum(value.into_deserializer()),
+                })
+            }
             Some(b'{') => {
                 self.expect_byte(b'{')?;
                 self.enter()?;
-                visitor.visit_enum(SliceEnumAccess { deserializer: self })
+                let value = visitor.visit_enum(SliceEnumAccess { deserializer: self });
+                self.located(value)
             }
-            _ => Err(self.error("expected an enum string or object")),
+            _ => Err(self.type_mismatch("expected an enum string or object")),
         }
     }
 
@@ -1842,25 +2033,31 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
 impl Deserializer<'_> {
     fn parse_integer<T: str::FromStr>(&mut self) -> Result<T> {
+        self.skip_whitespace();
+        let start = self.index;
         let number = self.parse_number()?;
         if number.float {
-            return Err(self.error("expected an integer"));
+            self.index = start;
+            return Err(self.data_err("expected an integer"));
         }
         number
             .raw
             .parse()
-            .map_err(|_| self.error("integer is out of range"))
+            .map_err(|_| self.out_of_range("integer is out of range"))
     }
 
     fn parse_unsigned<T: str::FromStr>(&mut self) -> Result<T> {
+        self.skip_whitespace();
+        let start = self.index;
         let number = self.parse_number()?;
         if number.float || number.raw.starts_with('-') {
-            return Err(self.error("expected an unsigned integer"));
+            self.index = start;
+            return Err(self.data_err("expected an unsigned integer"));
         }
         number
             .raw
             .parse()
-            .map_err(|_| self.error("integer is out of range"))
+            .map_err(|_| self.out_of_range("integer is out of range"))
     }
 }
 
@@ -1957,22 +2154,22 @@ impl<'de> de::Deserializer<'de> for StructKeyDeserializer<'_, 'de> {
 
     #[inline]
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_string(visitor)
+        self.de.visit_json_key(visitor)
     }
 
     #[inline]
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_string(visitor)
+        self.de.visit_json_key(visitor)
     }
 
     #[inline]
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_string(visitor)
+        self.de.visit_json_key(visitor)
     }
 
     #[inline]
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        self.de.visit_json_string(visitor)
+        self.de.visit_json_key(visitor)
     }
 
     serde::forward_to_deserialize_any! {
@@ -2044,8 +2241,9 @@ impl<'de, 'a> EnumAccess<'de> for SliceEnumAccess<'a, 'de> {
 
     fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant)> {
         let key = self.deserializer.parse_string()?;
-        self.deserializer.expect_byte(b':')?;
+        // An unknown variant is reported right after its name, before the colon.
         let value = seed.deserialize(KeyDeserializer { key })?;
+        self.deserializer.expect_byte(b':')?;
         Ok((
             value,
             SliceVariantAccess {
@@ -2071,7 +2269,7 @@ impl<'de> VariantAccess<'de> for SliceVariantAccess<'_, 'de> {
     type Error = Error;
 
     fn unit_variant(self) -> Result<()> {
-        self.deserializer.parse_literal(b"null")?;
+        self.deserializer.parse_null()?;
         self.finish()
     }
 

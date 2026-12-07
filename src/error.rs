@@ -7,6 +7,12 @@ pub enum ErrorCategory {
     /// The input is not grammatically valid JSON.
     Syntax,
     /// The JSON is well-formed but does not match the requested type or schema.
+    ///
+    /// This covers a value of another JSON type than the one requested, a
+    /// number that is out of range for its target, and the errors a `Deserialize`
+    /// implementation raises through `serde::de::Error` (missing, duplicate and
+    /// unknown fields, unknown variants, custom validation). Malformed input is
+    /// [`Self::Syntax`] and input that ends early is [`Self::Eof`].
     Data,
     /// The input ended before a complete value.
     Eof,
@@ -70,6 +76,40 @@ impl Error {
         }
     }
 
+    /// Like [`Self::located`], but the position is the end of the input
+    /// consumed so far, which is how `serde_json` positions errors raised by a
+    /// visitor: the column counts the bytes already read on the line, so it is
+    /// one less than the column of the byte at `index`.
+    pub(crate) fn located_after(
+        category: ErrorCategory,
+        message: impl Into<String>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
+        let mut error = Self::located(category, message, input, index);
+        error.column -= 1;
+        error
+    }
+
+    pub(crate) fn data_after(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+        Self::located_after(ErrorCategory::Data, message, input, index)
+    }
+
+    /// Gives a text-decoding error that carries no position (raised through
+    /// `serde::de::Error::custom` and friends) the position just after the
+    /// input consumed up to `index`. Already located and I/O errors are kept.
+    pub(crate) fn fix_position(self, input: &[u8], index: usize) -> Self {
+        match self {
+            Self {
+                kind: ErrorKind::Message(message),
+                category,
+                offset: None,
+                ..
+            } => Self::located_after(category, message, input, index),
+            other => other,
+        }
+    }
+
     pub(crate) fn classified(category: ErrorCategory, message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Message(message.into()),
@@ -85,18 +125,31 @@ impl Error {
     }
 
     /// One-based line of a located error, or zero when no source position exists.
+    ///
+    /// Errors from text input are located. Errors from
+    /// [`from_value`](crate::from_value), which has no source text, are not.
     #[must_use]
     pub const fn line(&self) -> usize {
         self.line
     }
 
-    /// One-based column of a located error, or zero when no source position exists.
+    /// Column of a located error, or zero when no source position exists.
+    ///
+    /// Syntax errors and a value of the wrong JSON type report the column of
+    /// the offending byte (one-based). An error raised through
+    /// `serde::de::Error` (a missing field, an out-of-range integer, ...) is
+    /// positioned like `serde_json` does, after the input read so far, so its
+    /// column is the number of bytes read on that line.
     #[must_use]
     pub const fn column(&self) -> usize {
         self.column
     }
 
     /// Byte offset into the input, when the error has a source position.
+    ///
+    /// It is the start of the offending byte for syntax errors and wrong-type
+    /// values, and the end of the input read so far for errors raised through
+    /// `serde::de::Error`.
     #[must_use]
     pub const fn byte_offset(&self) -> Option<usize> {
         self.offset
