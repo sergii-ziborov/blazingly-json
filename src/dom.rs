@@ -849,6 +849,23 @@ impl Parser<'_> {
         Error::limit_at(message, self.bytes, self.pos)
     }
 
+    /// Like `Value`, a number over `max_number` is reported at its end.
+    #[cold]
+    #[inline(never)]
+    fn number_limit(&self, end: usize) -> Error {
+        Error::limit_at("number exceeds configured limit", self.bytes, end)
+    }
+
+    /// `max_collection`, checked where `Value` checks it: at the start of each
+    /// element, after whitespace. A trailing comma (the close follows) is a
+    /// syntax error rather than an element over the limit.
+    #[inline]
+    fn check_element(&mut self, count: u32, close: u8) -> Result<()> {
+        if !self.open && count as usize > self.limits.max_collection && self.peek() != Some(close) {
+            return Err(self.limit("collection exceeds configured limit"));
+        }
+        Ok(())
+    }
     // ---- driver
 
     /// The next non-whitespace byte, leaving `pos` on it.
@@ -894,11 +911,12 @@ impl Parser<'_> {
                 }
                 b'-' | b'0'..=b'9' => self.parse_number()?,
                 b'{' | b'[' => {
+                    // Depth is checked after the bracket, as in `Value`.
+                    self.pos += 1;
                     if depth >= self.limits.max_depth {
                         return Err(self.limit("recursion limit exceeded"));
                     }
                     let object = byte == b'{';
-                    self.pos += 1;
                     let node = self.nodes.len();
                     self.nodes.push(Node::Null);
                     let close = if object { b'}' } else { b']' };
@@ -911,6 +929,7 @@ impl Parser<'_> {
                             Node::Array { len: 0, end }
                         };
                     } else {
+                        self.check_element(1, close)?;
                         if depth > 0 {
                             stack.push(current);
                         }
@@ -939,9 +958,7 @@ impl Parser<'_> {
                     Some(b',') => {
                         self.pos += 1;
                         current.count += 1;
-                        if !self.open && current.count as usize > self.limits.max_collection {
-                            return Err(self.limit("collection exceeds configured limit"));
-                        }
+                        self.check_element(current.count, close)?;
                         if current.object {
                             self.parse_key()?;
                         }
@@ -1030,6 +1047,20 @@ impl Parser<'_> {
             self.pos = special + 1;
             Ok(())
         } else {
+            // `max_string` counts source bytes between the quotes; like
+            // `Value`, an escaped string is measured up to its closing quote
+            // before it is decoded, and the error is at the first `\`.
+            if !self.open
+                && self.bytes[special] == b'\\'
+                && relative.saturating_add(crate::de::escaped_payload_len(&self.bytes[special..]))
+                    > self.limits.max_string
+            {
+                return Err(Error::limit_at(
+                    "string exceeds configured limit",
+                    self.bytes,
+                    special,
+                ));
+            }
             self.parse_escaped(start, special)
         }
     }
@@ -1064,10 +1095,7 @@ impl Parser<'_> {
                 pos = special;
             }
         }
-        // `max_string` counts source bytes between the quotes.
-        if !self.open && pos - 1 - start > self.limits.max_string {
-            return Err(self.limit("string exceeds configured limit"));
-        }
+        // `max_string` was checked in `parse_string`, before decoding.
         self.pos = pos;
         self.nodes.push(Node::Esc {
             start: arena_start as u32,
@@ -1191,7 +1219,7 @@ impl Parser<'_> {
             return self.parse_float(start, digits_start, int_end, magnitude, negative);
         }
         if !self.open && index - start > self.limits.max_number {
-            return Err(self.limit("number exceeds configured limit"));
+            return Err(self.number_limit(index));
         }
         // Up to 19 digits cannot overflow a u64; longer runs are re-checked.
         if index - digits_start > 19 {
@@ -1268,7 +1296,7 @@ impl Parser<'_> {
             }
         }
         if !self.open && index - start > self.limits.max_number {
-            return Err(self.limit("number exceeds configured limit"));
+            return Err(self.number_limit(index));
         }
         self.push_text_number(start, index);
         Ok(())
@@ -1339,7 +1367,7 @@ impl Parser<'_> {
             }
         }
         if !self.open && index - start > self.limits.max_number {
-            return Err(self.limit("number exceeds configured limit"));
+            return Err(self.number_limit(index));
         }
 
         let significant_digits = (int_end - digits_start) + fraction_digits;

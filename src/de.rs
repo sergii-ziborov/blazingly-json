@@ -681,6 +681,13 @@ impl<'de> Deserializer<'de> {
     fn malformed(&self, message: impl Into<String>) -> Error {
         Error::syntax(message, self.input, self.index)
     }
+    /// An unknown escape, located at the character after the backslash (the
+    /// one just consumed), like `serde_json` and the `Document` parser.
+    #[cold]
+    #[inline(never)]
+    fn invalid_escape(&self) -> Error {
+        Error::syntax("invalid string escape", self.input, self.index - 1)
+    }
     fn eof(&self, message: impl Into<String>) -> Error {
         Error::eof(message, self.input, self.index)
     }
@@ -1212,22 +1219,7 @@ impl<'de> Deserializer<'de> {
     #[cold]
     #[inline(never)]
     fn check_escaped_string_len(&self, start: usize) -> Result<()> {
-        let rest = &self.input[self.index..];
-        let mut probe = 0;
-        let estimated = loop {
-            let Some(found) = memchr::memchr(b'"', &rest[probe..]) else {
-                break rest.len();
-            };
-            let pos = probe + found;
-            let mut run = 0;
-            while run < pos && rest[pos - 1 - run] == b'\\' {
-                run += 1;
-            }
-            if run % 2 == 0 {
-                break pos;
-            }
-            probe = pos + 1;
-        };
+        let estimated = escaped_payload_len(&self.input[self.index..]);
         self.check_string_len((self.index - start).saturating_add(estimated))
     }
 
@@ -1291,7 +1283,7 @@ impl<'de> Deserializer<'de> {
                                 );
                             }
                         }
-                        _ => return Err(self.malformed("invalid string escape")),
+                        _ => return Err(self.invalid_escape()),
                     }
                 }
                 _ => return Err(self.error("control character in string")),
@@ -1347,7 +1339,7 @@ impl<'de> Deserializer<'de> {
                                 return Err(self.malformed("unexpected low surrogate"));
                             }
                         }
-                        _ => return Err(self.malformed("invalid string escape")),
+                        _ => return Err(self.invalid_escape()),
                     }
                 }
                 _ => {
@@ -1785,6 +1777,32 @@ impl<'de> Deserializer<'de> {
         } else {
             Err(self.out_of_range("number is out of range"))
         }
+    }
+}
+
+/// The source length of a string payload from its first `\` (the start of
+/// `rest`) up to the closing quote, or to the end of the input when there is
+/// none: the unit `max_string` is checked in before an escaped string is
+/// decoded, by both `Value` and `Document`. A quote preceded by an odd
+/// backslash run is escaped; runs before distinct candidates are disjoint,
+/// keeping the scan linear.
+#[cold]
+#[inline(never)]
+pub(crate) fn escaped_payload_len(rest: &[u8]) -> usize {
+    let mut probe = 0;
+    loop {
+        let Some(found) = memchr::memchr(b'"', &rest[probe..]) else {
+            return rest.len();
+        };
+        let pos = probe + found;
+        let mut run = 0;
+        while run < pos && rest[pos - 1 - run] == b'\\' {
+            run += 1;
+        }
+        if run % 2 == 0 {
+            return pos;
+        }
+        probe = pos + 1;
     }
 }
 

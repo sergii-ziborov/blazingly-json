@@ -20,9 +20,9 @@ fn check(name: &str, bytes: &[u8]) {
         }
         (Err(expected), Err(actual)) => {
             assert_eq!(
-                expected.category(),
-                actual.category(),
-                "{name}: category differs ({expected} vs {actual})"
+                (expected.category(), expected.byte_offset()),
+                (actual.category(), actual.byte_offset()),
+                "{name}: error differs ({expected} vs {actual})"
             );
         }
         (expected, actual) => {
@@ -152,6 +152,95 @@ fn escapes_at_every_offset_match_value() {
                     format!("{{\"{body}\":[\"{body}\",1]}}").as_bytes(),
                 );
                 check("unterminated", format!("[\"{body}").as_bytes());
+            }
+        }
+    }
+}
+
+/// The same error (category and position) as `Value` under every limit, so
+/// the documented promise holds whichever limit trips first.
+fn check_limits(name: &str, bytes: &[u8], limits: Limits) {
+    let expected = from_slice_with::<Value>(bytes, limits);
+    let actual = Document::parse_slice_with(bytes, limits);
+    match (expected, actual) {
+        (Ok(value), Ok(doc)) => assert_eq!(value, doc.to_value(), "{name}"),
+        (Err(expected), Err(actual)) => assert_eq!(
+            (
+                expected.category(),
+                expected.line(),
+                expected.column(),
+                expected.byte_offset()
+            ),
+            (
+                actual.category(),
+                actual.line(),
+                actual.column(),
+                actual.byte_offset()
+            ),
+            "{name}: Value {expected} vs Document {actual}"
+        ),
+        (expected, actual) => panic!(
+            "{name}: Value ok {} vs Document ok {}",
+            expected.is_ok(),
+            actual.is_ok()
+        ),
+    }
+}
+
+#[test]
+fn limit_errors_match_value() {
+    let limit_sets = [
+        Limits::DEFAULT,
+        Limits::DEFAULT.max_depth(0),
+        Limits::DEFAULT.max_depth(1),
+        Limits::DEFAULT.max_depth(2),
+        Limits::DEFAULT.max_string(0),
+        Limits::DEFAULT.max_string(3),
+        Limits::DEFAULT.max_number(4),
+        Limits::DEFAULT.max_collection(0),
+        Limits::DEFAULT.max_collection(2),
+        Limits::DEFAULT.max_input(30),
+        Limits::DEFAULT
+            .max_depth(1)
+            .max_string(5)
+            .max_number(6)
+            .max_collection(3),
+    ];
+    // The review's minimal cases, one per limit.
+    for (text, limits) in [
+        ("[1,2,]", Limits::DEFAULT.max_collection(2)),
+        ("[1,2,3]", Limits::DEFAULT.max_collection(2)),
+        ("[1,2,\n 3]", Limits::DEFAULT.max_collection(2)),
+        ("[1]", Limits::DEFAULT.max_collection(0)),
+        ("\"a\\u", Limits::DEFAULT.max_string(0)),
+        ("\"ab\\x\"", Limits::DEFAULT.max_string(1)),
+        ("{\"ab\\n\":1}", Limits::DEFAULT.max_string(3)),
+        ("[12345]", Limits::DEFAULT.max_number(4)),
+        ("[1.2345]", Limits::DEFAULT.max_number(4)),
+        ("[[1]]", Limits::DEFAULT.max_depth(1)),
+        ("\"\\x\"", Limits::DEFAULT),
+    ] {
+        check_limits(text, text.as_bytes(), limits);
+    }
+    let base = r#"{"id":12345,"text":"caf\u00e9 \"q\" \ud83d\ude80 \n end","f":-12.5e-3,"a":[true,false,null,{"k":[1,22,333]}],"n":-0, "s":"plain"}"#;
+    let bytes = base.as_bytes();
+    let replacements = [
+        b' ', b'"', b'\\', b',', b':', b'[', b']', b'{', b'}', b'0', b'-', b'e', b'.', b'u', b'x',
+        0x01,
+    ];
+    for limits in limit_sets {
+        for end in 0..=bytes.len() {
+            check_limits(&format!("prefix {end} {limits:?}"), &bytes[..end], limits);
+        }
+        for at in 0..bytes.len() {
+            for &byte in &replacements {
+                let mut mutated = bytes.to_vec();
+                mutated[at] = byte;
+                check_limits(
+                    &format!("mutate {at} -> {byte:#x} {limits:?}"),
+                    &mutated,
+                    limits,
+                );
             }
         }
     }

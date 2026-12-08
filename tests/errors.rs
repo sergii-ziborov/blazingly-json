@@ -560,3 +560,18 @@ fn custom_errors_can_be_built_without_a_position() {
     assert_eq!((error.line(), error.column()), (0, 0));
     assert_eq!(error.byte_offset(), None);
 }
+
+#[test]
+fn invalid_escape_is_located_at_the_escaped_character_like_serde_json() {
+    #[derive(Deserialize, Debug)]
+    #[allow(dead_code)]
+    struct Keyed {
+        a: String,
+    }
+    for input in ["\"\\x\"", "\"ab\\0\"", "[\"\\q\"]", "{\"a\\x\":1}"] {
+        same_position::<Value>(input);
+    }
+    same_position::<String>("\"ab\\0\"");
+    // The skip path (an ignored field) locates it the same way.
+    same_position::<Keyed>("{\"a\":\"\",\"b\":\"\\x\"}");
+}
