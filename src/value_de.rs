@@ -301,7 +301,12 @@ fn type_error(expected: &str, value: &Value) -> Error {
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     };
-    Error::message(format!("expected {expected}, found {actual}"))
+    Error::message(crate::error::concat(&[
+        "expected ",
+        expected,
+        ", found ",
+        actual,
+    ]))
 }
 
 struct ValueSeqAccess {

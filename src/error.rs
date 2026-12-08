@@ -64,24 +64,36 @@ impl fmt::Debug for Error {
 
 #[derive(Debug)]
 enum ErrorKind {
-    Message(String),
+    Message(Cow<'static, str>),
     Io(io::Error),
 }
 
 impl Error {
-    pub(crate) fn syntax(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+    pub(crate) fn syntax(
+        message: impl Into<Cow<'static, str>>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
         Self::located(ErrorCategory::Syntax, message, input, index)
     }
 
-    pub(crate) fn eof(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+    pub(crate) fn eof(message: impl Into<Cow<'static, str>>, input: &[u8], index: usize) -> Self {
         Self::located(ErrorCategory::Eof, message, input, index)
     }
 
-    pub(crate) fn limit_at(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+    pub(crate) fn limit_at(
+        message: impl Into<Cow<'static, str>>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
         Self::located(ErrorCategory::Limit, message, input, index)
     }
 
-    pub(crate) fn data_at(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+    pub(crate) fn data_at(
+        message: impl Into<Cow<'static, str>>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
         Self::located(ErrorCategory::Data, message, input, index)
     }
 
@@ -94,7 +106,7 @@ impl Error {
 
     pub(crate) fn located(
         category: ErrorCategory,
-        message: impl Into<String>,
+        message: impl Into<Cow<'static, str>>,
         input: &[u8],
         index: usize,
     ) -> Self {
@@ -105,16 +117,11 @@ impl Error {
     #[inline(never)]
     fn located_message(
         category: ErrorCategory,
-        message: String,
+        message: Cow<'static, str>,
         input: &[u8],
         index: usize,
     ) -> Self {
-        let end = index.min(input.len());
-        let line = 1 + memchr::memchr_iter(b'\n', &input[..end]).count();
-        let column = input[..end]
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(end + 1, |position| end - position);
+        let (line, column, end) = locate(input, index);
         Self::new(ErrorImpl {
             kind: ErrorKind::Message(message),
             category,
@@ -130,7 +137,7 @@ impl Error {
     /// one less than the column of the byte at `index`.
     pub(crate) fn located_after(
         category: ErrorCategory,
-        message: impl Into<String>,
+        message: impl Into<Cow<'static, str>>,
         input: &[u8],
         index: usize,
     ) -> Self {
@@ -139,7 +146,11 @@ impl Error {
         error
     }
 
-    pub(crate) fn data_after(message: impl Into<String>, input: &[u8], index: usize) -> Self {
+    pub(crate) fn data_after(
+        message: impl Into<Cow<'static, str>>,
+        input: &[u8],
+        index: usize,
+    ) -> Self {
         Self::located_after(ErrorCategory::Data, message, input, index)
     }
 
@@ -147,22 +158,24 @@ impl Error {
     /// `serde::de::Error::custom` and friends) the position just after the
     /// input consumed up to `index`. Already located and I/O errors are kept.
     pub(crate) fn fix_position(mut self, input: &[u8], index: usize) -> Self {
-        if self.inner.offset.is_none() {
-            if let ErrorKind::Message(message) = &mut self.inner.kind {
-                let message = core::mem::take(message);
-                return Self::located_after(self.inner.category, message, input, index);
-            }
+        let inner = &mut *self.inner;
+        if inner.offset.is_none() && matches!(inner.kind, ErrorKind::Message(_)) {
+            let (line, column, end) = locate(input, index);
+            inner.line = line;
+            inner.column = column - 1;
+            inner.offset = Some(end);
         }
         self
     }
 
     /// Moves an `Eof` error to the end of `input`. Other errors are kept.
     pub(crate) fn moved_to_end(mut self, input: &[u8]) -> Self {
-        if self.inner.category == ErrorCategory::Eof {
-            if let ErrorKind::Message(message) = &mut self.inner.kind {
-                let message = core::mem::take(message);
-                return Self::eof(message, input, input.len());
-            }
+        let inner = &mut *self.inner;
+        if inner.category == ErrorCategory::Eof && matches!(inner.kind, ErrorKind::Message(_)) {
+            let (line, column, end) = locate(input, input.len());
+            inner.line = line;
+            inner.column = column;
+            inner.offset = Some(end);
         }
         self
     }
@@ -181,7 +194,10 @@ impl Error {
         self
     }
 
-    pub(crate) fn classified(category: ErrorCategory, message: impl Into<String>) -> Self {
+    pub(crate) fn classified(
+        category: ErrorCategory,
+        message: impl Into<Cow<'static, str>>,
+    ) -> Self {
         Self::new(ErrorImpl {
             kind: ErrorKind::Message(message.into()),
             category,
@@ -191,7 +207,7 @@ impl Error {
         })
     }
 
-    pub(crate) fn message(message: impl Into<String>) -> Self {
+    pub(crate) fn message(message: impl Into<Cow<'static, str>>) -> Self {
         Self::classified(ErrorCategory::Data, message)
     }
 
@@ -297,6 +313,15 @@ impl std::error::Error for Error {
     }
 }
 
+/// `parts` joined, without `core::fmt`.
+pub(crate) fn concat(parts: &[&str]) -> String {
+    let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        text.push_str(part);
+    }
+    text
+}
+
 impl serde::de::Error for Error {
     fn custom<T: fmt::Display>(message: T) -> Self {
         Self::message(message.to_string())
@@ -308,7 +333,6 @@ impl serde::ser::Error for Error {
         Self::message(message.to_string())
     }
 }
-
 impl From<io::Error> for Error {
     #[cold]
     fn from(error: io::Error) -> Self {
@@ -330,6 +354,17 @@ impl From<Error> for io::Error {
             ErrorKind::Message(message) => Self::new(io::ErrorKind::InvalidData, message),
         }
     }
+}
+
+/// One-based line, one-based column and clamped offset of `index` in `input`.
+fn locate(input: &[u8], index: usize) -> (usize, usize, usize) {
+    let end = index.min(input.len());
+    let line = 1 + memchr::memchr_iter(b'\n', &input[..end]).count();
+    let column = input[..end]
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(end + 1, |position| end - position);
+    (line, column, end)
 }
 
 /// Whether `rest` is a proper prefix of `token`, that is, the input ended

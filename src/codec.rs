@@ -223,17 +223,26 @@ pub trait JsonObject<'de>: Sized {
 
 #[must_use]
 pub fn missing_field(name: &str) -> Error {
-    Error::classified(ErrorCategory::Data, format!("missing field `{name}`"))
+    Error::classified(
+        ErrorCategory::Data,
+        crate::error::concat(&["missing field `", name, "`"]),
+    )
 }
 
 #[must_use]
 pub fn duplicate_field(name: &str) -> Error {
-    Error::classified(ErrorCategory::Data, format!("duplicate field `{name}`"))
+    Error::classified(
+        ErrorCategory::Data,
+        crate::error::concat(&["duplicate field `", name, "`"]),
+    )
 }
 
 #[must_use]
 pub fn unknown_field(name: &str) -> Error {
-    Error::classified(ErrorCategory::Data, format!("unknown field `{name}`"))
+    Error::classified(
+        ErrorCategory::Data,
+        crate::error::concat(&["unknown field `", name, "`"]),
+    )
 }
 
 #[must_use]

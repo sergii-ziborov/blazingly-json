@@ -170,6 +170,14 @@ fn compact_flat_object_array_end(
     }
 }
 
+/// How a container failed to end, before the error text is built.
+#[derive(Clone, Copy)]
+enum EndError {
+    TrailingComma,
+    Trailing,
+    Eof,
+}
+
 struct BorrowedRawMap<'de> {
     raw: Option<&'de str>,
     key_emitted: bool,
@@ -668,7 +676,7 @@ impl<'de> Deserializer<'de> {
     /// A syntax error at the current position, or an `Eof` error when the
     /// parser has run out of input there: input that ends early is `Eof`,
     /// whatever the parser was expecting.
-    fn error(&self, message: impl Into<String>) -> Error {
+    fn error(&self, message: impl Into<Cow<'static, str>>) -> Error {
         if self.index >= self.input.len() {
             self.eof(message)
         } else {
@@ -679,7 +687,7 @@ impl<'de> Deserializer<'de> {
     /// A syntax error at the current position even when that is the end of the
     /// input: the offending byte was consumed already (a bad escape, a lone
     /// surrogate) and no continuation can make the document valid.
-    fn malformed(&self, message: impl Into<String>) -> Error {
+    fn malformed(&self, message: impl Into<Cow<'static, str>>) -> Error {
         Error::syntax(message, self.input, self.index)
     }
     /// An unknown escape, located at the character after the backslash (the
@@ -689,7 +697,7 @@ impl<'de> Deserializer<'de> {
     fn invalid_escape(&self) -> Error {
         Error::syntax("invalid string escape", self.input, self.index - 1)
     }
-    fn eof(&self, message: impl Into<String>) -> Error {
+    fn eof(&self, message: impl Into<Cow<'static, str>>) -> Error {
         Error::eof(message, self.input, self.index)
     }
 
@@ -721,11 +729,11 @@ impl<'de> Deserializer<'de> {
         self.token_error(b"\\u", "high surrogate without low surrogate")
     }
 
-    fn limit_err(&self, message: impl Into<String>) -> Error {
+    fn limit_err(&self, message: impl Into<Cow<'static, str>>) -> Error {
         Error::limit_at(message, self.input, self.index)
     }
 
-    fn data_err(&self, message: impl Into<String>) -> Error {
+    fn data_err(&self, message: impl Into<Cow<'static, str>>) -> Error {
         Error::data_at(message, self.input, self.index)
     }
 
@@ -916,7 +924,17 @@ impl<'de> Deserializer<'de> {
     #[cold]
     #[inline(never)]
     fn expect_byte_error(&self, expected: u8) -> Error {
-        self.error(format!("expected `{}`", char::from(expected)))
+        match expected {
+            b',' => self.error("expected `,`"),
+            b':' => self.error("expected `:`"),
+            b'{' => self.error("expected `{`"),
+            b'}' => self.error("expected `}`"),
+            _ => self.error(crate::error::concat(&[
+                "expected `",
+                char::from(expected).encode_utf8(&mut [0; 4]),
+                "`",
+            ])),
+        }
     }
 
     #[cold]
@@ -977,13 +995,13 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    /// Steps over the `closing` byte of a container whose visitor is done. A
+    /// failure only says what was wrong: the error is built by
+    /// [`Self::end_error`] and only when nothing else failed first (a visitor
+    /// error wins), so a container whose visitor failed allocates no second
+    /// error to throw away.
     #[inline]
-    fn end_container(
-        &mut self,
-        closing: u8,
-        trailing_comma: &'static str,
-        unexpected_end: &'static str,
-    ) -> Result<()> {
+    fn end_container(&mut self, closing: u8) -> core::result::Result<(), EndError> {
         self.skip_whitespace();
         match self.input.get(self.index) {
             Some(byte) if *byte == closing => {
@@ -994,13 +1012,28 @@ impl<'de> Deserializer<'de> {
                 self.index += 1;
                 self.skip_whitespace();
                 if self.input.get(self.index) == Some(&closing) {
-                    Err(self.error(trailing_comma))
+                    Err(EndError::TrailingComma)
                 } else {
-                    Err(self.error("trailing characters"))
+                    Err(EndError::Trailing)
                 }
             }
-            Some(_) => Err(self.error("trailing characters")),
-            None => Err(self.eof(unexpected_end)),
+            Some(_) => Err(EndError::Trailing),
+            None => Err(EndError::Eof),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_error(
+        &self,
+        end: EndError,
+        trailing_comma: &'static str,
+        unexpected_end: &'static str,
+    ) -> Error {
+        match end {
+            EndError::TrailingComma => self.error(trailing_comma),
+            EndError::Trailing => self.error("trailing characters"),
+            EndError::Eof => self.eof(unexpected_end),
         }
     }
 
@@ -2142,11 +2175,14 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             finished: false,
             count: 0,
         });
-        let end = self.end_container(b']', "trailing comma in array", "unexpected end of array");
+        let end = self.end_container(b']');
         self.leave();
         match (value, end) {
             (Ok(value), Ok(())) => Ok(value),
-            (Err(error), _) | (_, Err(error)) => Err(self.locate(error)),
+            (Err(error), _) => Err(self.locate(error)),
+            (Ok(_), Err(end)) => {
+                Err(self.end_error(end, "trailing comma in array", "unexpected end of array"))
+            }
         }
     }
 
@@ -2185,15 +2221,18 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         let colon = self.index.wrapping_sub(1);
         let after_value = self.index;
 
-        let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
+        let end = self.end_container(b'}');
         self.leave();
         match (value, pending, end) {
             (Ok(value), Ok(()), Ok(())) => Ok(value),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(if key_pending {
+            (Err(error), _, _) | (_, Err(error), _) => Err(if key_pending {
                 self.locate_at(error, colon)
             } else {
                 self.locate_map_end(error, after_value)
             }),
+            (Ok(_), Ok(()), Err(end)) => {
+                Err(self.end_error(end, "trailing comma in object", "unexpected end of object"))
+            }
         }
     }
 
@@ -2224,15 +2263,18 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         let colon = self.index.wrapping_sub(1);
         let after_value = self.index;
 
-        let end = self.end_container(b'}', "trailing comma in object", "unexpected end of object");
+        let end = self.end_container(b'}');
         self.leave();
         match (value, pending, end) {
             (Ok(value), Ok(()), Ok(())) => Ok(value),
-            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => Err(if key_pending {
+            (Err(error), _, _) | (_, Err(error), _) => Err(if key_pending {
                 self.locate_at(error, colon)
             } else {
                 self.locate_map_end(error, after_value)
             }),
+            (Ok(_), Ok(()), Err(end)) => {
+                Err(self.end_error(end, "trailing comma in object", "unexpected end of object"))
+            }
         }
     }
 
