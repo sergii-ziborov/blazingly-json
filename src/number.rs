@@ -230,6 +230,8 @@ impl Number {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn visit_text<'de, V: serde::de::Visitor<'de>>(
     text: Box<str>,
     visitor: V,
@@ -355,6 +357,8 @@ impl Serialize for Number {
 /// when it fits one (serde's data model carries those, and `serde_json`,
 /// CBOR, `postcard` and `bincode` write them exactly), and as the token
 /// struct otherwise. This crate's serializers write the digits either way.
+#[cold]
+#[inline(never)]
 pub(crate) fn serialize_text<S: serde::Serializer>(
     text: &str,
     serializer: S,
