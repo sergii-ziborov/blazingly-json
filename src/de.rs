@@ -1024,12 +1024,12 @@ impl<'de> Deserializer<'de> {
 
     #[cold]
     #[inline(never)]
-    fn end_error(
-        &self,
-        end: EndError,
-        trailing_comma: &'static str,
-        unexpected_end: &'static str,
-    ) -> Error {
+    fn end_error(&self, end: EndError, object: bool) -> Error {
+        let (trailing_comma, unexpected_end) = if object {
+            ("trailing comma in object", "unexpected end of object")
+        } else {
+            ("trailing comma in array", "unexpected end of array")
+        };
         match end {
             EndError::TrailingComma => self.error(trailing_comma),
             EndError::Trailing => self.error("trailing characters"),
@@ -2180,9 +2180,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         match (value, end) {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), _) => Err(self.locate(error)),
-            (Ok(_), Err(end)) => {
-                Err(self.end_error(end, "trailing comma in array", "unexpected end of array"))
-            }
+            (Ok(_), Err(end)) => Err(self.end_error(end, false)),
         }
     }
 
@@ -2230,9 +2228,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             } else {
                 self.locate_map_end(error, after_value)
             }),
-            (Ok(_), Ok(()), Err(end)) => {
-                Err(self.end_error(end, "trailing comma in object", "unexpected end of object"))
-            }
+            (Ok(_), Ok(()), Err(end)) => Err(self.end_error(end, true)),
         }
     }
 
@@ -2272,9 +2268,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             } else {
                 self.locate_map_end(error, after_value)
             }),
-            (Ok(_), Ok(()), Err(end)) => {
-                Err(self.end_error(end, "trailing comma in object", "unexpected end of object"))
-            }
+            (Ok(_), Ok(()), Err(end)) => Err(self.end_error(end, true)),
         }
     }
 
