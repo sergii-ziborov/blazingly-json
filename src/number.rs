@@ -1,47 +1,55 @@
 use core::fmt;
 use core::str::FromStr;
+use serde::de::{DeserializeSeed, MapAccess};
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
-
-#[cfg(feature = "arbitrary_precision")]
 use crate::prelude::*;
-#[cfg(feature = "arbitrary_precision")]
-use serde::de::{DeserializeSeed, MapAccess};
+use crate::Error;
 
 /// Serde's private name for a number carried as its JSON text.
 ///
 /// It is `serde_json`'s `arbitrary_precision` token, so a number kept as text
 /// passes between this crate's and `serde_json`'s serializers, deserializers
 /// and `Value`s in both directions.
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) const NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+/// The longest integer text that can fit a 128-bit integer: `u128::MAX` has 39
+/// digits, `i128::MIN` is a sign and 39 digits. A longer text is rejected
+/// without being scanned, so a huge integer costs O(1) to ask about.
+const MAX_128_LEN: usize = 40;
 
 /// A finite JSON number represented without losing signed or unsigned integers.
 ///
-/// Integers that fit `i64` or `u64` are stored as such, other numbers as an
-/// `f64`. `Number` is `Clone` but not `Copy` (since 0.2.0), so that the
-/// `arbitrary_precision` feature can keep a number's text without changing
-/// the type's traits.
+/// Integers that fit `i64` or `u64` are stored as such, and other numbers as
+/// an `f64`. An integer outside that range is never rounded: it is kept as its
+/// decimal digits, in every build, however many there are (a `Limits`
+/// `max_number` bounds the length of untrusted input). [`Number::as_u128`] and
+/// [`Number::as_i128`] read one that fits 128 bits, [`Number::as_str`] returns
+/// its digits, and [`Number::as_f64`] rounds it on request. A `Number` field
+/// of a typed struct therefore holds any JSON integer exactly.
+///
+/// `Number` is `Clone` but not `Copy` (since 0.2.0), because it may own those
+/// digits.
 ///
 /// With the `arbitrary_precision` feature, a parsed number that has a
-/// fraction or an exponent, `-0`, and an integer outside the `i64`/`u64`
-/// range keep their JSON text exactly as written and are serialized back
-/// verbatim. Integers in range are still stored as `i64`/`u64` whatever their
-/// source, so they have one spelling and never allocate. Two text numbers are
-/// equal when their text is (`1.0 != 1.00`), as in `serde_json`.
+/// fraction or an exponent and `-0` keep their JSON text exactly as written
+/// too, and are serialized back verbatim. Integers in range are still stored
+/// as `i64`/`u64` whatever their source, so they have one spelling and never
+/// allocate. Two text numbers are equal when their text is (`1.0 != 1.00`), as
+/// in `serde_json`.
 #[derive(Clone, Debug)]
 pub struct Number(Repr);
 
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "arbitrary_precision"), derive(Copy))]
 enum Repr {
     I64(i64),
     U64(u64),
     F64(f64),
-    /// A valid JSON number token that is not an integer in the `i64`/`u64`
-    /// range: it has a fraction or an exponent, is `-0`, or is too large.
-    #[cfg(feature = "arbitrary_precision")]
+    /// A valid JSON number token not stored natively. In every build that is
+    /// an integer outside the `i64`/`u64` range, as its canonical decimal
+    /// digits (JSON has one spelling per integer). With `arbitrary_precision`
+    /// it is also a number with a fraction or an exponent, and `-0`, as
+    /// written.
     Text(Box<str>),
 }
 
@@ -54,41 +62,24 @@ impl Number {
 
     /// Creates a JSON number from an `i128`.
     ///
-    /// Returns `None` when the value fits neither `i64` nor `u64`, unless the
-    /// `arbitrary_precision` feature is on: then every `i128` is accepted.
+    /// Always `Some` since 0.2.1: an integer outside the `i64`/`u64` range is
+    /// kept as its decimal digits (one allocation). The `Option` is kept for
+    /// compatibility with 0.2.0, where it was `None` for such a value unless
+    /// the `arbitrary_precision` feature was on.
     #[must_use]
     pub fn from_i128(value: i128) -> Option<Self> {
-        if let Ok(value) = u64::try_from(value) {
-            Some(Self(Repr::U64(value)))
-        } else if let Ok(value) = i64::try_from(value) {
-            Some(Self(Repr::I64(value)))
-        } else {
-            Self::wide_integer(itoa::Buffer::new().format(value))
-        }
+        Some(Self::from(value))
     }
 
     /// Creates a JSON number from a `u128`.
     ///
-    /// Returns `None` when the value does not fit `u64`, unless the
-    /// `arbitrary_precision` feature is on: then every `u128` is accepted.
+    /// Always `Some` since 0.2.1: an integer outside the `u64` range is kept as
+    /// its decimal digits (one allocation). The `Option` is kept for
+    /// compatibility with 0.2.0, where it was `None` for such a value unless
+    /// the `arbitrary_precision` feature was on.
     #[must_use]
     pub fn from_u128(value: u128) -> Option<Self> {
-        match u64::try_from(value) {
-            Ok(value) => Some(Self(Repr::U64(value))),
-            Err(_) => Self::wide_integer(itoa::Buffer::new().format(value)),
-        }
-    }
-
-    /// An integer outside the 64-bit range, as decimal digits.
-    #[cfg(feature = "arbitrary_precision")]
-    #[allow(clippy::unnecessary_wraps)]
-    fn wide_integer(digits: &str) -> Option<Self> {
-        Some(Self(Repr::Text(digits.into())))
-    }
-
-    #[cfg(not(feature = "arbitrary_precision"))]
-    fn wide_integer(_digits: &str) -> Option<Self> {
-        None
+        Some(Self::from(value))
     }
 
     #[must_use]
@@ -108,7 +99,6 @@ impl Number {
     pub fn is_f64(&self) -> bool {
         match &self.0 {
             Repr::F64(_) => true,
-            #[cfg(feature = "arbitrary_precision")]
             Repr::Text(text) => !is_integer_text(text) && self.as_f64().is_some(),
             Repr::I64(_) | Repr::U64(_) => false,
         }
@@ -119,20 +109,19 @@ impl Number {
         match self.0 {
             Repr::I64(value) => Some(value),
             Repr::U64(value) => i64::try_from(value).ok(),
-            Repr::F64(_) => None,
-            #[cfg(feature = "arbitrary_precision")]
-            Repr::Text(_) => None,
+            Repr::F64(_) | Repr::Text(_) => None,
         }
     }
 
+    /// The number as an `i128`, when it is an integer that fits, however it
+    /// is stored.
     #[must_use]
     pub fn as_i128(&self) -> Option<i128> {
         match &self.0 {
             Repr::I64(value) => Some(i128::from(*value)),
             Repr::U64(value) => Some(i128::from(*value)),
             Repr::F64(_) => None,
-            #[cfg(feature = "arbitrary_precision")]
-            Repr::Text(text) => integer_text(text)?.parse().ok(),
+            Repr::Text(text) => text_i128(text),
         }
     }
 
@@ -141,27 +130,25 @@ impl Number {
         match self.0 {
             Repr::I64(value) => u64::try_from(value).ok(),
             Repr::U64(value) => Some(value),
-            Repr::F64(_) => None,
-            #[cfg(feature = "arbitrary_precision")]
-            Repr::Text(_) => None,
+            Repr::F64(_) | Repr::Text(_) => None,
         }
     }
 
-    /// The number as a `u128`, when it is a nonnegative integer.
+    /// The number as a `u128`, when it is a nonnegative integer that fits,
+    /// however it is stored.
     #[must_use]
     pub fn as_u128(&self) -> Option<u128> {
         match &self.0 {
             Repr::I64(value) => u128::try_from(*value).ok(),
             Repr::U64(value) => Some(u128::from(*value)),
             Repr::F64(_) => None,
-            #[cfg(feature = "arbitrary_precision")]
-            Repr::Text(text) => integer_text(text)?.parse().ok(),
+            Repr::Text(text) => text_u128(text),
         }
     }
 
-    /// The number as an `f64`. With `arbitrary_precision`, a number kept as
-    /// text is converted with correct rounding, and one too large for `f64`
-    /// (`1e400`) gives `None`.
+    /// The number as an `f64`. A number kept as text (an integer outside the
+    /// 64-bit range) is converted with correct rounding, and one too large
+    /// for `f64` (more than 309 digits) gives `None`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn as_f64(&self) -> Option<f64> {
@@ -169,14 +156,13 @@ impl Number {
             Repr::I64(value) => Some(*value as f64),
             Repr::U64(value) => Some(*value as f64),
             Repr::F64(value) => Some(*value),
-            #[cfg(feature = "arbitrary_precision")]
             Repr::Text(text) => text_f64(text),
         }
     }
 
-    /// The number's JSON text: borrowed when it is kept as text, formatted
-    /// otherwise (as [`fmt::Display`] does).
-    #[cfg(feature = "arbitrary_precision")]
+    /// The number's JSON text: borrowed when it is kept as text (the digits
+    /// of an integer outside the 64-bit range), formatted otherwise (as
+    /// [`fmt::Display`] does).
     #[must_use]
     pub fn as_str(&self) -> Cow<'_, str> {
         match &self.0 {
@@ -186,17 +172,20 @@ impl Number {
     }
 
     /// The text of a number kept as text.
-    #[cfg(feature = "arbitrary_precision")]
     pub(crate) fn text(&self) -> Option<&str> {
         match &self.0 {
             Repr::Text(text) => Some(text),
             _ => None,
         }
     }
+
     /// Builds a number from a valid JSON number token, keeping its text
     /// unless it is an integer in the 64-bit range.
-    #[cfg(feature = "arbitrary_precision")]
+    ///
+    /// Without `arbitrary_precision`, callers pass integer tokens only: the
+    /// parser's wide integers and a `Document`'s text nodes.
     pub(crate) fn from_valid_text(text: Cow<'_, str>) -> Self {
+        debug_assert!(cfg!(feature = "arbitrary_precision") || is_integer_text(&text));
         if let Some(integer) = integer_text(&text) {
             if integer.starts_with('-') {
                 if let Ok(value) = integer.parse::<i64>() {
@@ -210,18 +199,24 @@ impl Number {
     }
 
     /// Like [`Self::from_valid_text`], after checking that `text` is one JSON
-    /// number token.
-    #[cfg(feature = "arbitrary_precision")]
+    /// number token. Without `arbitrary_precision`, a fraction, an exponent or
+    /// `-0` is read as an `f64` (`None` when it is not finite).
     pub(crate) fn from_text(text: Cow<'_, str>) -> Option<Self> {
-        is_number_token(text.as_bytes()).then(|| Self::from_valid_text(text))
+        if !is_number_token(text.as_bytes()) {
+            return None;
+        }
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if !is_integer_text(&text) {
+            return text_f64(&text).and_then(Self::from_f64);
+        }
+        Some(Self::from_valid_text(text))
     }
 
     /// Visits the number as `serde_json`'s `Number` deserializer does: an
-    /// integer in range natively, a float as `f64`. With
-    /// `arbitrary_precision`, a number kept as text is visited as `u128` or
-    /// `i128` when it is an integer that fits one, as `f64` when its text is
-    /// exactly how that `f64` is written (so nothing is lost), and through the
-    /// private token map otherwise.
+    /// integer in range natively, a float as `f64`. A number kept as text is
+    /// visited as `u128` or `i128` when it is an integer that fits one, as
+    /// `f64` when its text is exactly how that `f64` is written (so nothing is
+    /// lost), and through the private token map otherwise.
     pub(crate) fn visit<'de, V: serde::de::Visitor<'de>>(
         self,
         visitor: V,
@@ -230,22 +225,20 @@ impl Number {
             Repr::U64(value) => visitor.visit_u64(value),
             Repr::I64(value) => visitor.visit_i64(value),
             Repr::F64(value) => visitor.visit_f64(value),
-            #[cfg(feature = "arbitrary_precision")]
             Repr::Text(text) => visit_text(text, visitor),
         }
     }
 }
 
-#[cfg(feature = "arbitrary_precision")]
 fn visit_text<'de, V: serde::de::Visitor<'de>>(
     text: Box<str>,
     visitor: V,
 ) -> crate::Result<V::Value> {
     if is_integer_text(&text) {
-        if let Ok(value) = text.parse::<u128>() {
+        if let Some(value) = text_u128(&text) {
             return visitor.visit_u128(value);
         }
-        if let Ok(value) = text.parse::<i128>() {
+        if let Some(value) = text_i128(&text) {
             return visitor.visit_i128(value);
         }
     } else if let Some(value) = text_f64(&text) {
@@ -260,18 +253,33 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
 
 /// `text` without a fraction, an exponent, or the `-0` that the parser
 /// reads as a float.
-#[cfg(feature = "arbitrary_precision")]
 fn integer_text(text: &str) -> Option<&str> {
     is_integer_text(text).then_some(text)
 }
 
-#[cfg(feature = "arbitrary_precision")]
 fn is_integer_text(text: &str) -> bool {
     text != "-0" && !text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
 }
 
+/// An integer token as a `u128`, when it fits. A text too long to fit is
+/// rejected by its length, without being scanned.
+fn text_u128(text: &str) -> Option<u128> {
+    if text.len() >= MAX_128_LEN {
+        return None;
+    }
+    integer_text(text)?.parse().ok()
+}
+
+/// An integer token as an `i128`, when it fits. A text too long to fit is
+/// rejected by its length, without being scanned.
+fn text_i128(text: &str) -> Option<i128> {
+    if text.len() > MAX_128_LEN {
+        return None;
+    }
+    integer_text(text)?.parse().ok()
+}
+
 /// A valid number token as a finite `f64`, or `None` when it is too large.
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) fn text_f64(text: &str) -> Option<f64> {
     crate::float::parse_f64(text.as_bytes())
         .filter(|&(value, consumed)| consumed == text.len() && value.is_finite())
@@ -279,12 +287,10 @@ pub(crate) fn text_f64(text: &str) -> Option<f64> {
 }
 
 /// Whether `bytes` is exactly one JSON number token.
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) fn is_number_token(bytes: &[u8]) -> bool {
     crate::de::compact_number_end(bytes, 0) == Some(bytes.len())
 }
 
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) fn invalid_number() -> Error {
     Error::message("invalid JSON number")
 }
@@ -295,7 +301,6 @@ impl PartialEq for Number {
             (Repr::I64(left), Repr::I64(right)) => left == right,
             (Repr::U64(left), Repr::U64(right)) => left == right,
             (Repr::F64(left), Repr::F64(right)) => left == right,
-            #[cfg(feature = "arbitrary_precision")]
             (Repr::Text(left), Repr::Text(right)) => left == right,
             #[cfg(feature = "arbitrary_precision")]
             (Repr::Text(text), Repr::F64(value)) | (Repr::F64(value), Repr::Text(text)) => {
@@ -314,7 +319,6 @@ impl fmt::Display for Number {
             Repr::I64(value) => value.fmt(formatter),
             Repr::U64(value) => value.fmt(formatter),
             Repr::F64(value) => formatter.write_str(zmij::Buffer::new().format_finite(*value)),
-            #[cfg(feature = "arbitrary_precision")]
             Repr::Text(text) => formatter.write_str(text),
         }
     }
@@ -323,10 +327,10 @@ impl fmt::Display for Number {
 /// Parses exactly one JSON number, with no surrounding whitespace.
 ///
 /// The number is classified as the parser classifies it for [`crate::Value`]:
-/// `-0` and any number with a fraction or exponent is a float, and an integer
-/// outside the `i64`/`u64` range is a `Data` error. With the
-/// `arbitrary_precision` feature those are kept as text instead, so every
-/// JSON number is accepted.
+/// `-0` and any number with a fraction or exponent is a float (`1e400`, which
+/// is not finite, is a `Data` error), and an integer outside the `i64`/`u64`
+/// range is kept exactly as its digits. With the `arbitrary_precision`
+/// feature, floats and `-0` are kept as text too.
 impl FromStr for Number {
     type Err = Error;
 
@@ -341,19 +345,35 @@ impl Serialize for Number {
             Repr::I64(value) => serializer.serialize_i64(*value),
             Repr::U64(value) => serializer.serialize_u64(*value),
             Repr::F64(value) => serializer.serialize_f64(*value),
-            #[cfg(feature = "arbitrary_precision")]
             Repr::Text(text) => serialize_text(text, serializer),
         }
     }
 }
 
-/// Serializes a number token as `serde_json`'s arbitrary-precision struct,
-/// which JSON serializers write verbatim.
-#[cfg(feature = "arbitrary_precision")]
+/// Serializes a number kept as text. Without `arbitrary_precision` that is an
+/// integer outside the 64-bit range: it goes out as a native `u128`/`i128`
+/// when it fits one (serde's data model carries those, and `serde_json`,
+/// CBOR, `postcard` and `bincode` write them exactly), and as the token
+/// struct otherwise. This crate's serializers write the digits either way.
 pub(crate) fn serialize_text<S: serde::Serializer>(
     text: &str,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
+    #[cfg(not(feature = "arbitrary_precision"))]
+    {
+        if let Some(value) = text_u128(text) {
+            return serializer.serialize_u128(value);
+        }
+        if let Some(value) = text_i128(text) {
+            return serializer.serialize_i128(value);
+        }
+    }
+    serialize_token(text, serializer)
+}
+
+/// Serializes a number token as `serde_json`'s arbitrary-precision struct,
+/// which JSON serializers write verbatim.
+fn serialize_token<S: serde::Serializer>(text: &str, serializer: S) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct;
 
     let mut number = serializer.serialize_struct(NUMBER_TOKEN, 1)?;
@@ -365,11 +385,6 @@ pub(crate) fn serialize_text<S: serde::Serializer>(
 /// for [`Number::from_str`].
 pub(crate) struct NumberVisitor;
 
-// `'de` is named for `visit_map`, which exists only with arbitrary_precision.
-#[cfg_attr(
-    not(feature = "arbitrary_precision"),
-    allow(clippy::elidable_lifetime_names)
-)]
 impl<'de> serde::de::Visitor<'de> for NumberVisitor {
     type Value = Number;
 
@@ -386,18 +401,17 @@ impl<'de> serde::de::Visitor<'de> for NumberVisitor {
     }
 
     fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
-        Number::from_i128(value).ok_or_else(|| E::custom("integer is out of range"))
+        Ok(Number::from(value))
     }
 
     fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
-        Number::from_u128(value).ok_or_else(|| E::custom("integer is out of range"))
+        Ok(Number::from(value))
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
         Number::from_f64(value).ok_or_else(|| E::custom("non-finite JSON number"))
     }
 
-    #[cfg(feature = "arbitrary_precision")]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         if map.next_key_seed(NumberKey)? != Some(true) {
             return Err(serde::de::Error::invalid_type(
@@ -418,7 +432,6 @@ impl<'de> Deserialize<'de> for Number {
 }
 
 /// The token map must hold the token alone.
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) fn finish_token_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
     if map.next_key::<serde::de::IgnoredAny>()?.is_some() {
         return Err(serde::de::Error::custom("invalid JSON number"));
@@ -427,10 +440,8 @@ pub(crate) fn finish_token_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(),
 }
 
 /// Reads a map key and tells whether it is the number token.
-#[cfg(feature = "arbitrary_precision")]
 struct NumberKey;
 
-#[cfg(feature = "arbitrary_precision")]
 impl<'de> DeserializeSeed<'de> for NumberKey {
     type Value = bool;
 
@@ -439,7 +450,6 @@ impl<'de> DeserializeSeed<'de> for NumberKey {
     }
 }
 
-#[cfg(feature = "arbitrary_precision")]
 impl serde::de::Visitor<'_> for NumberKey {
     type Value = bool;
 
@@ -454,16 +464,13 @@ impl serde::de::Visitor<'_> for NumberKey {
 
 /// The first key of a map given to the `Value` visitor: the number token, or
 /// an ordinary key.
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) enum KeyClass {
     Number,
     Map(String),
 }
 
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) struct KeyClassifier;
 
-#[cfg(feature = "arbitrary_precision")]
 impl<'de> DeserializeSeed<'de> for KeyClassifier {
     type Value = KeyClass;
 
@@ -475,7 +482,6 @@ impl<'de> DeserializeSeed<'de> for KeyClassifier {
     }
 }
 
-#[cfg(feature = "arbitrary_precision")]
 impl serde::de::Visitor<'_> for KeyClassifier {
     type Value = KeyClass;
 
@@ -501,10 +507,8 @@ impl serde::de::Visitor<'_> for KeyClassifier {
 }
 
 /// Reads the token map's value: the number's text, which is validated.
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) struct NumberTextSeed;
 
-#[cfg(feature = "arbitrary_precision")]
 impl<'de> DeserializeSeed<'de> for NumberTextSeed {
     type Value = Number;
 
@@ -513,7 +517,6 @@ impl<'de> DeserializeSeed<'de> for NumberTextSeed {
     }
 }
 
-#[cfg(feature = "arbitrary_precision")]
 impl serde::de::Visitor<'_> for NumberTextSeed {
     type Value = Number;
 
@@ -532,13 +535,11 @@ impl serde::de::Visitor<'_> for NumberTextSeed {
 
 /// A one-entry map `{NUMBER_TOKEN: text}`, how a number kept as text is
 /// handed to a visitor (as `serde_json` does with `arbitrary_precision`).
-#[cfg(feature = "arbitrary_precision")]
 pub(crate) struct NumberTokenMap<'de> {
     text: Option<Cow<'de, str>>,
     key_emitted: bool,
 }
 
-#[cfg(feature = "arbitrary_precision")]
 impl<'de> NumberTokenMap<'de> {
     pub(crate) const fn new(text: Cow<'de, str>) -> Self {
         Self {
@@ -548,7 +549,6 @@ impl<'de> NumberTokenMap<'de> {
     }
 }
 
-#[cfg(feature = "arbitrary_precision")]
 impl<'de> MapAccess<'de> for NumberTokenMap<'de> {
     type Error = Error;
 
@@ -616,3 +616,28 @@ macro_rules! from_unsigned {
 
 from_signed!(i8, i16, i32, i64, isize);
 from_unsigned!(u8, u16, u32, u64, usize);
+
+/// Every 128-bit integer is a JSON integer: outside the `i64`/`u64` range it
+/// is kept as its decimal digits.
+impl From<i128> for Number {
+    fn from(value: i128) -> Self {
+        if let Ok(value) = u64::try_from(value) {
+            Self(Repr::U64(value))
+        } else if let Ok(value) = i64::try_from(value) {
+            Self(Repr::I64(value))
+        } else {
+            Self(Repr::Text(itoa::Buffer::new().format(value).into()))
+        }
+    }
+}
+
+/// Every 128-bit integer is a JSON integer: outside the `u64` range it is kept
+/// as its decimal digits.
+impl From<u128> for Number {
+    fn from(value: u128) -> Self {
+        match u64::try_from(value) {
+            Ok(value) => Self(Repr::U64(value)),
+            Err(_) => Self(Repr::Text(itoa::Buffer::new().format(value).into())),
+        }
+    }
+}

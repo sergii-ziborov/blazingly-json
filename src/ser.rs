@@ -605,7 +605,6 @@ impl<'a, W: Output, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
         if name == RAW_VALUE_TOKEN {
             return Ok(Compound::raw(self, false));
         }
-        #[cfg(feature = "arbitrary_precision")]
         if name == crate::number::NUMBER_TOKEN {
             return Ok(Compound::raw(self, true));
         }
@@ -662,7 +661,7 @@ pub struct Compound<'a, W, F> {
     state: CompoundState,
     wrapper: Wrapper,
     /// A `Kind::RawValue` compound that carries a number's text
-    /// (`arbitrary_precision`) rather than a raw JSON value.
+    /// rather than a raw JSON value.
     number: bool,
     _length: Option<usize>,
 }
@@ -865,7 +864,7 @@ impl<W: Output, F: Formatter> SerializeStruct for Compound<'_, W, F> {
     ) -> Result<()> {
         if self.kind == Kind::RawValue {
             let token = if self.number {
-                marker_token()
+                crate::number::NUMBER_TOKEN
             } else {
                 RAW_VALUE_TOKEN
             };
@@ -911,22 +910,10 @@ fn invalid_raw_value() -> Error {
     Error::message("invalid RawValue serialization")
 }
 
-/// The private token a marker compound for a number expects.
-#[cfg(feature = "arbitrary_precision")]
-const fn marker_token() -> &'static str {
-    crate::number::NUMBER_TOKEN
-}
-
-#[cfg(not(feature = "arbitrary_precision"))]
-const fn marker_token() -> &'static str {
-    RAW_VALUE_TOKEN
-}
-
 /// Writes a raw value's text, or a number's text (checked to be one JSON
 /// number token), verbatim.
 struct RawValueStrEmitter<'a, W, F> {
     serializer: &'a mut Serializer<W, F>,
-    #[cfg_attr(not(feature = "arbitrary_precision"), allow(dead_code))]
     number: bool,
 }
 
@@ -970,7 +957,6 @@ impl<W: Output, F: Formatter> ser::Serializer for RawValueStrEmitter<'_, W, F> {
 
     #[inline]
     fn serialize_str(self, value: &str) -> Result<()> {
-        #[cfg(feature = "arbitrary_precision")]
         if self.number && !crate::number::is_number_token(value.as_bytes()) {
             return Err(crate::number::invalid_number());
         }
@@ -1436,9 +1422,7 @@ impl ser::Serializer for ValueSerializer {
     }
 
     fn serialize_i128(self, value: i128) -> Result<Value> {
-        Number::from_i128(value)
-            .map(Value::Number)
-            .ok_or_else(|| Error::message("i128 is outside JSON range"))
+        Ok(Value::from(value))
     }
 
     fn serialize_u8(self, value: u8) -> Result<Value> {
@@ -1458,9 +1442,7 @@ impl ser::Serializer for ValueSerializer {
     }
 
     fn serialize_u128(self, value: u128) -> Result<Value> {
-        Number::from_u128(value)
-            .map(Value::Number)
-            .ok_or_else(|| Error::message("u128 is outside JSON range"))
+        Ok(Value::from(value))
     }
 
     fn serialize_f32(self, value: f32) -> Result<Value> {
@@ -1560,7 +1542,6 @@ impl ser::Serializer for ValueSerializer {
         if name == RAW_VALUE_TOKEN {
             return Ok(ValueCompound::raw(ValueCompoundKind::RawValue(None)));
         }
-        #[cfg(feature = "arbitrary_precision")]
         if name == crate::number::NUMBER_TOKEN {
             return Ok(ValueCompound::raw(ValueCompoundKind::Number(None)));
         }
@@ -1586,8 +1567,7 @@ enum ValueCompoundKind {
     Array(Vec<Value>),
     Object(Map<String, Value>),
     RawValue(Option<Value>),
-    /// A number kept as text (`arbitrary_precision`).
-    #[cfg(feature = "arbitrary_precision")]
+    /// A number kept as text.
     Number(Option<Value>),
 }
 
@@ -1630,7 +1610,6 @@ impl ValueCompound {
             }
             ValueCompoundKind::Object(_) => Err(Error::message("expected an array")),
             ValueCompoundKind::RawValue(_) => Err(invalid_raw_value()),
-            #[cfg(feature = "arbitrary_precision")]
             ValueCompoundKind::Number(_) => Err(crate::number::invalid_number()),
         }
     }
@@ -1643,7 +1622,6 @@ impl ValueCompound {
             }
             ValueCompoundKind::Array(_) => Err(Error::message("expected an object")),
             ValueCompoundKind::RawValue(_) => Err(invalid_raw_value()),
-            #[cfg(feature = "arbitrary_precision")]
             ValueCompoundKind::Number(_) => Err(crate::number::invalid_number()),
         }
     }
@@ -1658,7 +1636,6 @@ impl ValueCompound {
             ValueCompoundKind::RawValue(value) => {
                 return value.ok_or_else(invalid_raw_value);
             }
-            #[cfg(feature = "arbitrary_precision")]
             ValueCompoundKind::Number(value) => {
                 return value.ok_or_else(crate::number::invalid_number);
             }
@@ -1769,7 +1746,6 @@ impl SerializeStruct for ValueCompound {
                 *output = Some(crate::from_str(&raw)?);
                 Ok(())
             }
-            #[cfg(feature = "arbitrary_precision")]
             ValueCompoundKind::Number(output) => {
                 if key != crate::number::NUMBER_TOKEN || output.is_some() {
                     return Err(crate::number::invalid_number());

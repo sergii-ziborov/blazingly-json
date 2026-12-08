@@ -372,16 +372,12 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Value::from(value))
             }
 
-            fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
-                Number::from_i128(value)
-                    .map(Value::Number)
-                    .ok_or_else(|| E::custom("integer is out of range"))
+            fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E> {
+                Ok(Value::from(value))
             }
 
-            fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
-                Number::from_u128(value)
-                    .map(Value::Number)
-                    .ok_or_else(|| E::custom("integer is out of range"))
+            fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E> {
+                Ok(Value::from(value))
             }
 
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
@@ -417,13 +413,37 @@ impl<'de> Deserialize<'de> for Value {
                 let mut values = Map::new();
                 // A number kept as text arrives as serde_json's one-entry
                 // token map; any other first key starts an ordinary object.
-                #[cfg(feature = "arbitrary_precision")]
+                //
+                // With `arbitrary_precision` the token is strict: its map is a
+                // number or an error. Without it, only a map that holds the
+                // token alone, with one valid number as its text, is read as a
+                // number; every other map with that key stays the object it
+                // was before 0.2.1.
                 match map.next_key_seed(crate::number::KeyClassifier)? {
                     None => return Ok(Value::Object(values)),
                     Some(crate::number::KeyClass::Number) => {
-                        let number = map.next_value_seed(crate::number::NumberTextSeed)?;
-                        crate::number::finish_token_map(map)?;
-                        return Ok(Value::Number(number));
+                        #[cfg(feature = "arbitrary_precision")]
+                        {
+                            let number = map.next_value_seed(crate::number::NumberTextSeed)?;
+                            crate::number::finish_token_map(map)?;
+                            return Ok(Value::Number(number));
+                        }
+                        #[cfg(not(feature = "arbitrary_precision"))]
+                        {
+                            let first: Value = map.next_value()?;
+                            let next: Option<String> = map.next_key()?;
+                            if next.is_none() {
+                                if let Value::String(text) = &first {
+                                    if let Some(number) = Number::from_text(Cow::Borrowed(text)) {
+                                        return Ok(Value::Number(number));
+                                    }
+                                }
+                            }
+                            values.insert(crate::number::NUMBER_TOKEN.to_owned(), first);
+                            if let Some(key) = next {
+                                values.insert(key, map.next_value()?);
+                            }
+                        }
                     }
                     Some(crate::number::KeyClass::Map(key)) => {
                         values.insert(key, map.next_value()?);
@@ -491,7 +511,8 @@ macro_rules! from_number {
     };
 }
 
-from_number!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+// `i128` and `u128` are held exactly: outside the 64-bit range, as digits.
+from_number!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
 
 impl From<f32> for Value {
     fn from(value: f32) -> Self {
@@ -535,7 +556,7 @@ macro_rules! partial_eq_value {
     };
 }
 
-partial_eq_value!(bool, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize, f32, f64);
+partial_eq_value!(bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64);
 
 impl PartialEq<str> for Value {
     fn eq(&self, other: &str) -> bool {

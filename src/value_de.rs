@@ -264,7 +264,8 @@ fn unsigned_u128(value: &Value) -> Result<u128> {
 
 fn float(value: &Value) -> Result<f64> {
     match value {
-        // Only a number kept as text (arbitrary_precision) can be too large.
+        // Only a number kept as text (an integer outside the 64-bit range, or
+        // with `arbitrary_precision` also a float) can be too large.
         Value::Number(number) => number
             .as_f64()
             .ok_or_else(|| Error::message("number is out of range")),
@@ -275,7 +276,6 @@ fn float(value: &Value) -> Result<f64> {
 /// Like the text parser: a number kept as text is rounded once, straight to
 /// `f32`, and a value outside the `f32` range is rejected, not infinity.
 fn float32(value: &Value) -> Result<f32> {
-    #[cfg(feature = "arbitrary_precision")]
     if let Value::Number(number) = value {
         if let Some(text) = number.text() {
             return crate::float::parse_f32(text.as_bytes())

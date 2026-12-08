@@ -18,9 +18,11 @@ pub struct Limits {
     pub max_string: usize,
     /// Maximum accepted number token length in bytes.
     ///
-    /// With the `arbitrary_precision` feature a number may be kept as its
-    /// text, so a 10 MB digit string becomes a 10 MB allocation: set this
-    /// for untrusted input.
+    /// A number kept as text (an integer outside the `i64`/`u64` range, and
+    /// with the `arbitrary_precision` feature also a float or `-0`) is one
+    /// allocation the size of its token in `Value` and `Number`, and none in
+    /// `Document`, so a 10 MB digit string becomes a 10 MB allocation: set
+    /// this for untrusted input.
     pub max_number: usize,
     /// Maximum accepted array length or object member count.
     pub max_collection: usize,
