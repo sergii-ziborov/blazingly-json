@@ -32,14 +32,17 @@ modified by this work.
 - literal and dynamic `json!` object keys;
 - Serde structs, maps, sequences, options, enums, newtypes, and byte sequences.
 
-## Deliberate exclusions for 0.1
+## Deliberate exclusions
 
-- arbitrary-precision numbers;
 - JSON5, comments, trailing commas, NaN, and infinities;
 - `preserve_order`;
-- synchronous `Read`-based incremental parsing;
 - direct compatibility with every private `serde_json` implementation detail
-  other than the established RawValue Serde marker.
+  other than the established RawValue and `arbitrary_precision` number Serde
+  tokens.
+
+Excluded for 0.1 and added in 0.2.0: arbitrary-precision numbers (the
+`arbitrary_precision` feature) and synchronous `Read`-based parsing
+(`from_reader`, `json_lines`, `stream_from_reader`).
 
 An excluded feature is added only after a real consumer call site or a measured
 hot path justifies it.

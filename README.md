@@ -180,7 +180,7 @@ canonical and generated `JsonObject` APIs exist to remove that ownership work.
 
 ```toml
 [dependencies]
-blazingly-json = { version = "0.1", features = ["derive"] }
+blazingly-json = { version = "0.2", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -343,7 +343,11 @@ if let Some((method, limit)) = recognized {
 - `Value`, `Map<String, Value>`, `Number`, and `json!`; `Number` is `Clone`
   but not `Copy` since 0.2.0, and has `as_u128`, `from_i128`, `from_u128` and
   `FromStr` (one JSON number, no surrounding whitespace);
-- `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`;
+- `Document` and `DocValue` (`dom`): a read-only tape DOM with borrowed
+  views, accepting what `Value` accepts and reporting the same errors;
+- `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`,
+  `from_reader`, `json_lines`, `stream_from_reader`, and
+  `Deserializer::into_iter` (see Readers and value streams);
 - `JsonObject::from_json_str_with` / `from_json_slice_with` sharing the same `Limits`;
 - `to_string`, pretty/string/vector/writer variants, `to_vec_reuse`,
   `append_to_vec`, `limit_capacity`, and `to_value`;

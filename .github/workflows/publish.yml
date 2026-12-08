@@ -44,6 +44,18 @@ jobs:
           else
             [[ "$GITHUB_REF_NAME" == "main" ]] || { echo "Version releases may only run from main" >&2; exit 1; }
           fi
+      - name: Verify lib and derive versions move in lockstep
+        shell: bash
+        run: |
+          # The derive crate's generated code uses the lib's hidden __private
+          # module, so each derive release must pair with exactly one lib
+          # release: same version, and an exact (=) requirement on it.
+          METADATA="$(cargo metadata --locked --no-deps --format-version 1)"
+          VERSION="$(jq -r '.packages[] | select(.name=="blazingly-json") | .version' <<<"$METADATA")"
+          DERIVE_VERSION="$(jq -r '.packages[] | select(.name=="blazingly-json-derive") | .version' <<<"$METADATA")"
+          REQ="$(jq -r '.packages[] | select(.name=="blazingly-json") | .dependencies[] | select(.name=="blazingly-json-derive") | .req' <<<"$METADATA")"
+          [[ "$DERIVE_VERSION" == "$VERSION" ]] || { echo "blazingly-json-derive $DERIVE_VERSION does not match blazingly-json $VERSION" >&2; exit 1; }
+          [[ "$REQ" == "=$VERSION" ]] || { echo "blazingly-json must require blazingly-json-derive =$VERSION, not $REQ" >&2; exit 1; }
       - name: Check whether this immutable version already exists
         id: registry
         shell: bash
