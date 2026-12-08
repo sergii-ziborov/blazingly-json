@@ -78,3 +78,6 @@ jobs:
         with:
           workspaces: fuzz
       - run: cargo build --manifest-path fuzz/Cargo.toml --locked
+      - run: cargo install cargo-fuzz --locked
+      # The reader stream against the slice stream under random read sizes.
+      - run: cargo fuzz run stream -- -max_total_time=60
