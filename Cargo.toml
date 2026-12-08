@@ -107,5 +107,9 @@ name = "string_scan"
 harness = false
 
 [[bench]]
+name = "stream"
+harness = false
+
+[[bench]]
 name = "competitors_linux"
 harness = false
