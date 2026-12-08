@@ -50,7 +50,34 @@ enum Repr {
     /// digits (JSON has one spelling per integer). With `arbitrary_precision`
     /// it is also a number with a fraction or an exponent, and `-0`, as
     /// written.
-    Text(Box<str>),
+    Text(TextBox),
+}
+
+/// How a number kept as text is stored. Without rbitrary_precision that is
+/// a wide integer, which is rare, so it sits behind a thin pointer and a
+/// Number stays 16 bytes (a Box<str> would make it 24). With the feature
+/// a float is stored this way too, and the extra hop would cost every one.
+#[cfg(not(feature = "arbitrary_precision"))]
+type TextBox = Box<Box<str>>;
+#[cfg(feature = "arbitrary_precision")]
+type TextBox = Box<str>;
+
+#[cfg(not(feature = "arbitrary_precision"))]
+fn text_box(text: String) -> TextBox {
+    Box::new(text.into_boxed_str())
+}
+#[cfg(feature = "arbitrary_precision")]
+fn text_box(text: String) -> TextBox {
+    text.into_boxed_str()
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+fn text_into_string(text: TextBox) -> String {
+    String::from(*text)
+}
+#[cfg(feature = "arbitrary_precision")]
+fn text_into_string(text: TextBox) -> String {
+    String::from(text)
 }
 
 impl Number {
@@ -195,7 +222,7 @@ impl Number {
                 return Self(Repr::U64(value));
             }
         }
-        Self(Repr::Text(text.into_owned().into_boxed_str()))
+        Self(Repr::Text(text_box(text.into_owned())))
     }
 
     /// Like [`Self::from_valid_text`], after checking that `text` is one JSON
@@ -251,7 +278,7 @@ impl Number {
 #[cold]
 #[inline(never)]
 fn visit_text<'de, V: serde::de::Visitor<'de>>(
-    text: Box<str>,
+    text: TextBox,
     visitor: V,
 ) -> crate::Result<V::Value> {
     // Without `arbitrary_precision` every integer text goes out as the token
@@ -262,7 +289,7 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
     // `as_u128`/`as_i128`).
     #[cfg(not(feature = "arbitrary_precision"))]
     if is_integer_text(&text) {
-        return visitor.visit_map(NumberTokenMap::new(Cow::Owned(text.into_string())));
+        return visitor.visit_map(NumberTokenMap::new(Cow::Owned(text_into_string(text))));
     }
     #[cfg(feature = "arbitrary_precision")]
     if is_integer_text(&text) {
@@ -279,7 +306,7 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
             return visitor.visit_f64(value);
         }
     }
-    visitor.visit_map(NumberTokenMap::new(Cow::Owned(text.into_string())))
+    visitor.visit_map(NumberTokenMap::new(Cow::Owned(text_into_string(text))))
 }
 
 /// `text` without a fraction, an exponent, or the `-0` that the parser
@@ -616,7 +643,9 @@ impl From<i128> for Number {
         } else if let Ok(value) = i64::try_from(value) {
             Self(Repr::I64(value))
         } else {
-            Self(Repr::Text(itoa::Buffer::new().format(value).into()))
+            Self(Repr::Text(text_box(String::from(
+                itoa::Buffer::new().format(value),
+            ))))
         }
     }
 }
@@ -627,7 +656,9 @@ impl From<u128> for Number {
     fn from(value: u128) -> Self {
         match u64::try_from(value) {
             Ok(value) => Self(Repr::U64(value)),
-            Err(_) => Self(Repr::Text(itoa::Buffer::new().format(value).into())),
+            Err(_) => Self(Repr::Text(text_box(String::from(
+                itoa::Buffer::new().format(value),
+            )))),
         }
     }
 }

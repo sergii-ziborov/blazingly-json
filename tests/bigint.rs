@@ -98,7 +98,11 @@ fn from_i128_and_from_u128_accept_every_value() {
 }
 
 #[test]
-fn a_number_is_at_most_24_bytes() {
+fn a_number_is_small() {
+    // A wide integer sits behind a thin pointer, so a plain number stays two words
+    // (with rbitrary_precision a float is kept as text, in a fat pointer).
+    #[cfg(not(feature = "arbitrary_precision"))]
+    assert_eq!(std::mem::size_of::<Number>(), 16);
     assert!(std::mem::size_of::<Number>() <= 24);
 }
 
