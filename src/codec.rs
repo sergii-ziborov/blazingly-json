@@ -205,7 +205,9 @@ pub trait JsonObject<'de>: Sized {
     ///
     /// Returns an error when a field cannot be represented as JSON.
     fn encode_vec(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
+        // One allocation for a small object, like `to_vec`: growing from
+        // nothing was five allocations (8, 16, 32, 64, 128) for a 70-byte one.
+        let mut out = Vec::with_capacity(128);
         self.encode_to(&mut out)?;
         Ok(out)
     }
