@@ -72,9 +72,7 @@ impl<'de> de::Deserializer<'de> for Value {
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        #[allow(clippy::cast_possible_truncation)]
-        let value = float(&self)? as f32;
-        visitor.visit_f32(value)
+        visitor.visit_f32(float32(&self)?)
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -274,6 +272,26 @@ fn float(value: &Value) -> Result<f64> {
     }
 }
 
+/// Like the text parser: a number kept as text is rounded once, straight to
+/// `f32`, and a value outside the `f32` range is rejected, not infinity.
+fn float32(value: &Value) -> Result<f32> {
+    #[cfg(feature = "arbitrary_precision")]
+    if let Value::Number(number) = value {
+        if let Some(text) = number.text() {
+            return crate::float::parse_f32(text.as_bytes())
+                .filter(|&(value, consumed)| consumed == text.len() && value.is_finite())
+                .map(|(value, _)| value)
+                .ok_or_else(|| Error::message("number is out of range"));
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let narrowed = float(value)? as f32;
+    if narrowed.is_finite() {
+        Ok(narrowed)
+    } else {
+        Err(Error::message("number is out of range"))
+    }
+}
 fn type_error(expected: &str, value: &Value) -> Error {
     let actual = match value {
         Value::Null => "null",

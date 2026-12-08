@@ -185,6 +185,14 @@ impl Number {
         }
     }
 
+    /// The text of a number kept as text.
+    #[cfg(feature = "arbitrary_precision")]
+    pub(crate) fn text(&self) -> Option<&str> {
+        match &self.0 {
+            Repr::Text(text) => Some(text),
+            _ => None,
+        }
+    }
     /// Builds a number from a valid JSON number token, keeping its text
     /// unless it is an integer in the 64-bit range.
     #[cfg(feature = "arbitrary_precision")]

@@ -575,3 +575,16 @@ fn invalid_escape_is_located_at_the_escaped_character_like_serde_json() {
     // The skip path (an ignored field) locates it the same way.
     same_position::<Keyed>("{\"a\":\"\",\"b\":\"\\x\"}");
 }
+
+#[test]
+#[allow(clippy::float_cmp)] // exact: the values are representable
+fn from_value_f32_rejects_values_outside_the_f32_range_like_from_str() {
+    let error = from_value::<f32>(json!(3.5e38)).unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Data);
+    assert_eq!(
+        from_str::<f32>("3.5e38").unwrap_err().category(),
+        ErrorCategory::Data
+    );
+    assert_eq!(from_value::<f32>(json!(3.4e38)).unwrap(), 3.4e38_f32);
+    assert_eq!(from_value::<f32>(json!(1)).unwrap(), 1.0);
+}

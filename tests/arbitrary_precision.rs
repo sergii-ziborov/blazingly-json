@@ -396,3 +396,21 @@ fn from_value_visits_shortest_floats_and_wide_integers_natively() {
         *wide.as_number().unwrap()
     );
 }
+
+#[test]
+fn from_value_f32_rounds_the_text_once_and_rejects_overflow() {
+    // As from text: no infinity for a value outside the f32 range.
+    let wide: Value = from_str("340282366920938463463374607431768211455").unwrap();
+    assert!(from_str::<f32>("340282366920938463463374607431768211455").is_err());
+    assert_eq!(
+        from_value::<f32>(wide).unwrap_err().category(),
+        ErrorCategory::Data
+    );
+    // Rounded straight from the decimal text, not through f64: this f32
+    // halfway point plus a tail rounds up once, but down via f64.
+    let text = "1.000000059604644775390625000000000001";
+    let value: Value = from_str(text).unwrap();
+    let want: f32 = text.parse().unwrap();
+    assert_eq!(from_value::<f32>(value).unwrap().to_bits(), want.to_bits());
+    assert_eq!(from_str::<f32>(text).unwrap().to_bits(), want.to_bits());
+}
