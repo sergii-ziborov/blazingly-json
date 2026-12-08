@@ -286,15 +286,19 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Plain `write_str` calls, so a build that never formats anything
+        // else does not link `core::fmt`'s argument machinery for this.
         match &self.inner.kind {
-            ErrorKind::Message(message) if self.inner.line != 0 => {
-                write!(
-                    formatter,
-                    "{message} at line {} column {}",
-                    self.inner.line, self.inner.column
-                )
+            ErrorKind::Message(message) => {
+                formatter.write_str(message)?;
+                if self.inner.line != 0 {
+                    formatter.write_str(" at line ")?;
+                    formatter.write_str(itoa::Buffer::new().format(self.inner.line))?;
+                    formatter.write_str(" column ")?;
+                    formatter.write_str(itoa::Buffer::new().format(self.inner.column))?;
+                }
+                Ok(())
             }
-            ErrorKind::Message(message) => formatter.write_str(message),
             ErrorKind::Io(error) => error.fmt(formatter),
         }
     }
@@ -313,6 +317,65 @@ impl std::error::Error for Error {
     }
 }
 
+/// What `serde::de::Unexpected` looks like in a message, without `core::fmt`'s
+/// float formatting (Grisu, Dragon4 and their bignum, about 11 KB of code).
+///
+/// It is `serde_json`'s wording: floats are written with zmij, like this crate
+/// writes them, and the unit value is `null`, as the data is always JSON.
+struct JsonUnexpected<'a>(serde::de::Unexpected<'a>);
+
+impl fmt::Display for JsonUnexpected<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use serde::de::Unexpected as U;
+        fn quoted(formatter: &mut fmt::Formatter<'_>, kind: &str, text: &str) -> fmt::Result {
+            formatter.write_str(kind)?;
+            formatter.write_str(" `")?;
+            formatter.write_str(text)?;
+            formatter.write_str("`")
+        }
+        match self.0 {
+            U::Bool(value) => quoted(formatter, "boolean", if value { "true" } else { "false" }),
+            U::Unsigned(value) => quoted(formatter, "integer", itoa::Buffer::new().format(value)),
+            U::Signed(value) => quoted(formatter, "integer", itoa::Buffer::new().format(value)),
+            U::Float(value) => quoted(
+                formatter,
+                "floating point",
+                zmij::Buffer::new().format(value),
+            ),
+            U::Char(value) => quoted(formatter, "character", value.encode_utf8(&mut [0; 4])),
+            U::Str(value) => {
+                formatter.write_str("string ")?;
+                fmt::Debug::fmt(value, formatter)
+            }
+            other => formatter.write_str(unexpected_kind(&other)),
+        }
+    }
+}
+
+/// The name of an `Unexpected` kind that carries no value to print.
+fn unexpected_kind<'a>(unexpected: &serde::de::Unexpected<'a>) -> &'a str {
+    use serde::de::Unexpected as U;
+    match *unexpected {
+        U::Bool(_) => "boolean",
+        U::Unsigned(_) | U::Signed(_) => "integer",
+        U::Float(_) => "floating point",
+        U::Char(_) => "character",
+        U::Str(_) => "string",
+        U::Bytes(_) => "byte array",
+        U::Unit => "null",
+        U::Option => "Option value",
+        U::NewtypeStruct => "newtype struct",
+        U::Seq => "sequence",
+        U::Map => "map",
+        U::Enum => "enum",
+        U::UnitVariant => "unit variant",
+        U::NewtypeVariant => "newtype variant",
+        U::TupleVariant => "tuple variant",
+        U::StructVariant => "struct variant",
+        U::Other(other) => other,
+    }
+}
+
 /// `parts` joined, without `core::fmt`.
 pub(crate) fn concat(parts: &[&str]) -> String {
     let mut text = String::with_capacity(parts.iter().map(|part| part.len()).sum());
@@ -322,17 +385,58 @@ pub(crate) fn concat(parts: &[&str]) -> String {
     text
 }
 
+impl Error {
+    /// `invalid type`/`invalid value` messages: one out-of-line copy for both.
+    #[cold]
+    #[inline(never)]
+    fn unexpected(
+        prefix: &'static str,
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        use core::fmt::Write as _;
+        let mut message = String::with_capacity(64);
+        message.push_str(prefix);
+        let _ = write!(
+            message,
+            "{}, expected {}",
+            JsonUnexpected(unexpected),
+            expected
+        );
+        Self::message(message)
+    }
+}
+
 impl serde::de::Error for Error {
+    #[cold]
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        Self::message(message.to_string())
+    }
+
+    #[cold]
+    fn invalid_type(
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        Self::unexpected("invalid type: ", unexpected, expected)
+    }
+
+    #[cold]
+    fn invalid_value(
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        Self::unexpected("invalid value: ", unexpected, expected)
+    }
+}
+
+impl serde::ser::Error for Error {
+    #[cold]
     fn custom<T: fmt::Display>(message: T) -> Self {
         Self::message(message.to_string())
     }
 }
 
-impl serde::ser::Error for Error {
-    fn custom<T: fmt::Display>(message: T) -> Self {
-        Self::message(message.to_string())
-    }
-}
 impl From<io::Error> for Error {
     #[cold]
     fn from(error: io::Error) -> Self {

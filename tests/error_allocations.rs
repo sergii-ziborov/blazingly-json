@@ -17,6 +17,26 @@ struct Telemetry {
     name: String,
 }
 
+/// A type that accepts only a string through `deserialize_any`.
+#[derive(Debug)]
+struct OnlyStr;
+
+impl<'de> Deserialize<'de> for OnlyStr {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = OnlyStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<OnlyStr, E> {
+                Ok(OnlyStr)
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 fn allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
     let region = Region::new(GLOBAL);
     let result = run();
@@ -56,6 +76,14 @@ fn error_paths_allocate_little() {
     let error = error.unwrap_err();
     assert_eq!(error.to_string(), "missing field `name` at line 1 column 8");
     assert_eq!(count, 2, "missing field");
+
+    let (error, count) = allocations(|| blazingly_json::from_str::<OnlyStr>("true"));
+    let error = error.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid type: boolean `true`, expected a string at line 1 column 4"
+    );
+    assert_eq!(count, 2, "invalid type through a visitor");
 
     // Out of range: static text, located in place.
     let (error, count) = allocations(|| blazingly_json::from_str::<u8>("300"));
