@@ -25,6 +25,53 @@ decodes with, on every request that carries a JSON body.
 
 ## Performance summary
 
+### 0.2.0 against other Rust JSON crates
+
+Local Windows measurements on 8 December 2026, Intel Core Ultra 7 255U pinned
+to a performance core (logical processor 0) at high priority, Rust 1.97.1,
+`x86_64-pc-windows-gnu`, `opt-level = 3`, LTO, one codegen unit. Each cell is
+the median of three run medians; runs disturbed by other processes were
+discarded and repeated. Ratios are speed against `serde_json` 1.0.157 (default
+features) in the same build; above 1 is faster. sonic-rs 0.5.12 is shown from a
+`-C target-cpu=native` build, because it selects SIMD only at compile time.
+
+| Workload | blazingly-json 0.2.0 | serde_json | simd-json 0.19 | sonic-rs 0.5 |
+| --- | ---: | ---: | ---: | ---: |
+| small borrowed typed message, `from_str` | 1.32x | 1.00x | 0.76x | 1.02x |
+| 76.5 KB document into an owned `Value` | 0.98x | 1.00x | 1.07x | 7.00x |
+| 76.5 KB document into a read-only `Document` | 6.19x | - | - | - |
+| 15 MB `Vec<Record>`, `from_str` | 1.10x | 1.00x | 0.71x | 1.09x |
+| 15 MB `Vec<Record>`, `from_reader` (in memory) | 1.56x | 1.00x | - | 1.80x |
+| serialize 54,171 records, `to_string` | 1.07x | 1.00x | 0.86x | 0.86x |
+| 1,000,000 `u64` into `Vec<u64>` | 1.17x | 1.00x | 0.68x | 0.88x |
+| 1,000,000 `f64` into `Vec<f64>` | 1.12x | 1.00x | 0.75x | 0.97x |
+
+Read these with care:
+
+- The generic serde paths are at parity with `serde_json` or modestly ahead,
+  not multiples ahead. `from_slice` into `Vec<Record>` is 0.94x, because the
+  byte APIs validate UTF-8 inside the timed region.
+- `Document` is a read-only tape that borrows unescaped strings from the input.
+  Compare it with the input-borrowing trees (simd-json borrowed value 1.79x,
+  jiter 1.64x, serde_json_borrow 1.83x) rather than with an owned `Value`.
+  sonic-rs's `Value` is still faster (7.00x native, 6.48x default build).
+- `from_reader` reads the whole input into memory before parsing, while
+  `serde_json::from_reader` parses byte by byte. It is faster but holds the
+  whole document.
+- Every float in the three test documents (1,216,929 tokens) parses to the
+  correctly rounded `f64` in blazingly-json, simd-json, sonic-rs, and jiter.
+  `serde_json` without `float_roundtrip` differs by 1-2 ulp on 4.5-9.1% of them.
+- In a size probe (parse a small struct, print a field, serialize it back,
+  stripped release build) blazingly-json adds 48.6 KB over the baseline,
+  against 61.4 KB for `serde_json`, 92 KB for simd-json and 184 KB for sonic-rs.
+  Without features its normal dependency tree is `itoa`, `memchr`, `serde`,
+  `serde_core`, and `zmij`.
+- Synthetic data on one laptop. Your payload shape will move the ranking.
+
+### 0.1.9 workload snapshots
+
+The sections below are the 0.1.9 snapshot and were not re-run for 0.2.0.
+
 Local Windows measurements on 14 September 2026 (0.1.9), Intel Core Ultra 7 255U,
 Rust 1.97.1, `x86_64-pc-windows-gnu`. Each custom harness ran three times
 pinned to logical processor 0 at high priority and reports median ranges.
