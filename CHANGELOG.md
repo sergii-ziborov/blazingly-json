@@ -49,23 +49,38 @@ no trait bound is added.
   one-entry token map, as `serde_json` does with `arbitrary_precision` (and as
   this crate already did with its feature). It cannot use `visit_u128`:
   `serde`'s buffer for `untagged`, internally tagged and `flatten` data has no
-  128-bit variant, and the token map keeps `Value`, `Number` and typed `u128`
-  fields working there. `from_str::<serde_json::Value>` of such an integer now
-  gets that token object (it was an error). In-range integers and floats are
-  unchanged, and an `untagged` enum with a `u64` variant still matches them.
+  128-bit variant, and the token map keeps `Value` and `Number` working there
+  (from text and from `from_value`). A typed `u128`/`i128` field still does not
+  work in `untagged`, internally tagged and `flatten` data, as in 0.2.0: use a
+  `Number` field. `from_str::<serde_json::Value>` of such an integer now gets
+  that token object (it was an error), other self-describing value types see
+  the same map, and an `untagged` variant that takes a map of strings matches it
+  (0.2.0 reported an error; `serde_json` matches an `f64` variant by rounding).
+  In-range integers and floats are unchanged, and an `untagged` enum with a
+  `u64` variant still matches them.
+- A `Number` that holds an integer outside `i64`/`u64` is none of `is_u64`,
+  `is_i64` and `is_f64`, and `as_f64` is `None` above `f64::MAX`. Input that
+  0.2.0 rejected while parsing can now reach code that unwraps `as_f64`; set
+  `Limits::max_number` (the default is unlimited) when the input is untrusted.
 - This crate's serializers and `to_value` treat `serde_json`'s private number
   struct as a number in every build, not only with `arbitrary_precision`. Only
   hand-written `Serialize` impls can name it: a `serde_json::Number` from
   `serde_json`'s own feature is now written as a number instead of an object,
   and a struct with that name whose text is not one JSON number is an error.
 - Without `arbitrary_precision`, `Value` reads an object that holds that token
-  alone, with one valid JSON number as its text, as the number; any other object
-  with the same key stays the object it was. `Number` accepts only the token map.
+  alone, with the digits of an integer outside `i64`/`u64` as its text, as the
+  number; any other object with the same key (`{"...Number":"5"}`, `"1.5"`, a
+  text that is not a number) stays the object it was, as in 0.2.0, so what
+  `to_string` wrote reads back as it was. `Number` accepts only that token map.
+  `Document` keeps the object, and `Document::to_value` applies the same rule
+  as `Value`. `Limits::max_number` does not cover the text inside this object
+  form (`max_string` does).
 - `Number` is 24 bytes (was 16); `Value` is still 32.
 - JSONTestSuite `i_number_too_big_neg_int`, `i_number_too_big_pos_int` and
   `i_number_very_big_negative_int` are accepted.
 - The `arbitrary_precision` feature behaves as in 0.2.0. It now only adds floats
   and `-0` kept as text, and the strict private-token reading.
+
 ## 0.2.0 (2026-12-08)
 
 ### Breaking

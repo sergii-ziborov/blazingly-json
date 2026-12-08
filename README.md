@@ -443,7 +443,7 @@ bits take the same fast path as before and do not allocate.
 | `from_str`, `from_slice`, `from_reader`, streams `::<Value>`, `Number::from_str` | kept as its exact digits in the `Number` (one allocation, any length) |
 | `Document::parse` | a node that points into the input (no allocation) |
 | `as_u128`, `as_i128` (`Value`, `Number`, `DocValue`) | `Some` when it fits 128 bits, `None` otherwise |
-| `as_f64` | correctly rounded; `None` beyond `f64` (more than 309 digits) |
+| `as_f64` | correctly rounded; `None` above `f64::MAX` (about 1.8e308) |
 | `Number::as_str`, `DocValue::number_text` | the digits |
 | `to_string`, `to_vec`, `to_writer`, pretty, `Display` | the exact digits |
 | `to_value`, `json!`, `From<i128>`, `From<u128>` | exact, for any `i128`/`u128` |
@@ -475,6 +475,12 @@ Setting `Limits::max_number` bounds the length of an integer from untrusted
 input: it is one allocation the size of its digits in `Value` and `Number`.
 `as_u128`/`as_i128` and serialization do not scan a text too long for 128 bits.
 
+Such a `Number` is none of `is_u64`, `is_i64` and `is_f64`, and `as_f64` is
+`None` when it is above `f64::MAX`. Code that unwraps `as_f64` on a number from
+untrusted input, as it may with `serde_json`'s default `Number`, must set
+`Limits::max_number` (the default is unlimited) or handle `None`. The limit
+covers the integer as a JSON number, not the token-object form below.
+
 Working with `serde_json` (without its own `arbitrary_precision` feature):
 
 - A 65 to 128 bit integer is serialized as a `u128`/`i128`, so
@@ -491,14 +497,24 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
 - `deserialize_any` hands such an integer to a visitor as that one-entry map,
   as `serde_json` does with its feature, because `serde`'s buffer for
   `untagged`, internally tagged and `flatten` data has no 128-bit variant and
-  the map survives it. `Value`, `Number` and typed `u128`/`i128` fields keep
-  working there; an `untagged` variant of `u64` or `f64` does not match such an
-  integer (`serde_json` matches the `f64` one by rounding it).
+  the map survives it. `Value` and `Number` keep working there, from text and
+  from a `Value` (`from_value`) alike. A typed `u128`/`i128` field does not
+  (`serde`'s buffer cannot hold one: use a `Number` field in `untagged`,
+  internally tagged and `flatten` data). An `untagged` variant of `u64` or
+  `f64` does not match such an integer (`serde_json` matches the `f64` one by
+  rounding it), and an `untagged` map variant such as `HashMap<String, String>`
+  does match it, as the one-entry token map (0.2.0 reported an error).
   `from_str::<serde_json::Value>` of one gives the token object, where
-  `serde_json` itself would give a float.
+  `serde_json` itself would give a float, and other self-describing value
+  types (`toml`, YAML, `serde_value`) see the same map.
 - Without `arbitrary_precision`, `Value` reads an object that is the token
-  alone, with one valid number as its text, as that number. Any other object
-  with the same key stays an object (`Number` accepts only the token map).
+  alone, with the digits of an integer outside `i64`/`u64` as its text, as
+  that number. Any other object with the same key (`{"...Number":"5"}`,
+  `"1.5"`, a text that is not a number) stays the object it was, so what
+  `to_string` wrote reads back as it was. `Document` keeps the object too,
+  and `Document::to_value` applies the same rule as `Value`. `Number` accepts
+  only that token map. With `arbitrary_precision` the token is strict, as in
+  0.2.0.
 
 ## Features and `no_std`
 

@@ -29,7 +29,7 @@ exclude = [
 ]
 
 [package.metadata.docs.rs]
-# Feature-gated API (Number::as_str, DocValue::number_text, JsonObject) is
+# Feature-gated API (JsonObject, the arbitrary_precision text numbers) is
 # documented too.
 all-features = true
 
@@ -40,9 +40,10 @@ default = ["std"]
 std = ["alloc", "memchr/std", "serde/std"]
 alloc = ["serde/alloc"]
 derive = ["dep:blazingly-json-derive"]
-# Keep floats, -0 and integers outside i64/u64 as their JSON text, exactly as
-# written, interoperating with serde_json's "arbitrary_precision". It changes
-# how every deserialize_any visitor sees such numbers; see the README.
+# Keep floats and -0 as their JSON text, exactly as written, interoperating with
+# serde_json's "arbitrary_precision" (integers outside i64/u64 are exact in
+# every build). It changes how every deserialize_any visitor sees such numbers;
+# see the README.
 arbitrary_precision = []
 
 [dependencies]
