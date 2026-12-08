@@ -6,6 +6,7 @@
 //! The streams read in 64 KiB pieces and parse each value from their buffer,
 //! so none of these functions needs a `BufReader`; one only adds a copy.
 
+use core::fmt;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
 use std::io::{self, Read};
@@ -321,6 +322,16 @@ pub struct JsonLines<R, T> {
     output: PhantomData<fn() -> T>,
 }
 
+// Manual, so neither `R` nor `T` needs `Debug`; buffered input is not printed.
+impl<R, T> fmt::Debug for JsonLines<R, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("JsonLines")
+            .field("line", &self.line)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
 impl<R, T> JsonLines<R, T> {
     /// The number of lines read so far: the line of the value or error last
     /// returned (blank lines are counted).
@@ -480,6 +491,16 @@ pub struct ReaderStream<R, T> {
     output: PhantomData<fn() -> T>,
 }
 
+// Manual, so neither `R` nor `T` needs `Debug`; buffered input is not printed.
+impl<R, T> fmt::Debug for ReaderStream<R, T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReaderStream")
+            .field("byte_offset", &self.offset)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
 /// The outcome of parsing one value from the front of a buffer; positions
 /// are relative to the buffer.
 enum Parsed<T> {

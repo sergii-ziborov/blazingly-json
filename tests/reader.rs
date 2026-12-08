@@ -1017,3 +1017,24 @@ fn reader_stream_is_linear_in_the_number_of_values() {
         assert_eq!(count, 200_000);
     }
 }
+
+#[test]
+fn streams_and_document_iterators_are_debug_without_debug_items() {
+    struct Opaque;
+    impl<'de> serde::Deserialize<'de> for Opaque {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            serde::de::IgnoredAny::deserialize(deserializer).map(|_| Self)
+        }
+    }
+    let stream = Deserializer::from_slice(b"1 2").into_iter::<Opaque>();
+    assert!(format!("{stream:?}").starts_with("StreamDeserializer"));
+    let lines = json_lines::<_, Opaque>(&b"1\n2\n"[..]);
+    assert!(format!("{lines:?}").starts_with("JsonLines"));
+    let values = stream_from_reader::<_, Opaque>(&b"1 2"[..]);
+    assert!(format!("{values:?}").starts_with("ReaderStream"));
+    let document = blazingly_json::Document::parse(r#"[[1],{"a":2}]"#).unwrap();
+    let elements = document.root().elements();
+    assert!(format!("{elements:?}").starts_with("Elements"));
+    let members = document.root().at(1).unwrap().members();
+    assert!(format!("{members:?}").starts_with("Members"));
+}

@@ -46,6 +46,16 @@ pub struct StreamDeserializer<'de, T> {
     output: PhantomData<fn() -> T>,
 }
 
+// Manual, so `T` needs no `Debug`; the input is not printed.
+impl<T> core::fmt::Debug for StreamDeserializer<'_, T> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("StreamDeserializer")
+            .field("byte_offset", &self.offset)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
 impl<'de, T> StreamDeserializer<'de, T> {
     pub(crate) fn new(de: Deserializer<'de>) -> Self {
         let offset = de.index();

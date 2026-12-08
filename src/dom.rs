@@ -528,6 +528,14 @@ pub struct Elements<'d> {
     remaining: usize,
 }
 
+impl core::fmt::Debug for Elements<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Elements")
+            .field("remaining", &self.remaining)
+            .finish_non_exhaustive()
+    }
+}
 impl<'d> Iterator for Elements<'d> {
     type Item = DocValue<'d>;
 
@@ -561,6 +569,14 @@ pub struct Members<'d> {
     remaining: usize,
 }
 
+impl core::fmt::Debug for Members<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("Members")
+            .field("remaining", &self.remaining)
+            .finish_non_exhaustive()
+    }
+}
 impl<'d> Iterator for Members<'d> {
     type Item = (&'d str, DocValue<'d>);
 
