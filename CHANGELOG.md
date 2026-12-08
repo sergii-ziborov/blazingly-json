@@ -95,7 +95,7 @@ no trait bound is added.
 - The `arbitrary_precision` feature behaves as in 0.2.0. It now only adds floats
   and `-0` kept as text, and the strict private-token reading.
 - The `invalid type` and `invalid value` messages are `serde_json`'s: a float is
-  written with the shortest digits (`floating point `1e+300``, was a 300-digit
+  written with the shortest digits (``floating point `1e+300` ``, was a 300-digit
   `1000...0.0`; `5e-324`, was a 327-character `0.000...5`) and a null the type
   did not expect is `null` (was `unit value`). Everything else is the same text.
   This also removes about 11 KB of `core`'s float formatting from a firmware that

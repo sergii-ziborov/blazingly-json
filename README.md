@@ -595,9 +595,9 @@ fallback is `core`'s parser). The rest of what a build links is up to you:
   ```
 
   Messages then name the kind and keep field and variant names, and drop the
-  values and the "expected" lists (`invalid type: floating point`, `invalid
-  length 1`, `unknown field `c``); `serde::de::Error::custom` text becomes
-  `invalid data`. `Error::category`, `line`, `column` and `byte_offset` are
+  values and the "expected" lists (`invalid type: floating point`,
+  `invalid length 1`, ``unknown field `c` ``); `serde::de::Error::custom` text
+  becomes `invalid data`. `Error::category`, `line`, `column` and `byte_offset` are
   unchanged, and they are what code should handle an error by.
 - **RAM.** A `Document` reserves its node tape up front: `len / 8 + 4` nodes on
   a 64-bit host, `len / 12 + 8` on a 32-bit target (a node is 16 bytes), and
