@@ -16,6 +16,12 @@
   `Value::as_u128`, and `FromStr for Number`.
 - The `Value` and `Number` visitors accept `visit_i128`/`visit_u128` in the
   64-bit range.
+- The `arbitrary_precision` feature (also without `std`): floats, `-0` and
+  integers outside `i64`/`u64` are kept in `Value`, `Number` and `Document`
+  as their exact JSON text and interoperate with `serde_json`'s
+  `arbitrary_precision` through its private number token. Adds
+  `Number::as_str` and `DocValue::number_text` with the feature. Without the
+  feature, oversized integers are still a `Data` error.
 
 ### Changed
 

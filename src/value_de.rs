@@ -17,21 +17,7 @@ impl<'de> de::Deserializer<'de> for Value {
         match self {
             Self::Null => visitor.visit_unit(),
             Self::Bool(value) => visitor.visit_bool(value),
-            Self::Number(value) if value.is_u64() => visitor.visit_u64(
-                value
-                    .as_u64()
-                    .expect("a u64 JSON number must contain a u64"),
-            ),
-            Self::Number(value) if value.is_i64() => visitor.visit_i64(
-                value
-                    .as_i64()
-                    .expect("an i64 JSON number must contain an i64"),
-            ),
-            Self::Number(value) => visitor.visit_f64(
-                value
-                    .as_f64()
-                    .expect("a JSON number must be representable as f64"),
-            ),
+            Self::Number(value) => value.visit(visitor),
             Self::String(value) => visitor.visit_string(value),
             Self::Array(values) => visit_array(values, visitor),
             Self::Object(values) => visit_object(values, visitor),
@@ -279,7 +265,13 @@ fn unsigned_u128(value: &Value) -> Result<u128> {
 }
 
 fn float(value: &Value) -> Result<f64> {
-    value.as_f64().ok_or_else(|| type_error("number", value))
+    match value {
+        // Only a number kept as text (arbitrary_precision) can be too large.
+        Value::Number(number) => number
+            .as_f64()
+            .ok_or_else(|| Error::message("number is out of range")),
+        other => Err(type_error("number", other)),
+    }
 }
 
 fn type_error(expected: &str, value: &Value) -> Error {

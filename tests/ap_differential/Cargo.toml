@@ -1,0 +1,15 @@
+[package]
+name = "ap-differential"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Not a member of the repository workspace: serde_json's "arbitrary_precision"
+# changes every serde_json user in a build, so this differential runs as its
+# own build (CI: cargo test --locked --manifest-path tests/ap_differential/Cargo.toml).
+[workspace]
+
+[dev-dependencies]
+blazingly-json = { path = "../..", features = ["arbitrary_precision"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["arbitrary_precision"] }

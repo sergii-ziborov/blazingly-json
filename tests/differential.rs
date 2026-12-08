@@ -86,7 +86,17 @@ fn valid_value_corpus_matches_serde_json() {
 
         let reference_as_ours: Value =
             from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
-        assert_eq!(reference_as_ours, ours, "fixture: {fixture}");
+        if cfg!(feature = "arbitrary_precision") && ours.is_f64() {
+            // A float keeps its text and text numbers compare as text, so
+            // compare the values: serde_json writes `-0` as `-0.0`.
+            assert_eq!(
+                reference_as_ours.as_f64().map(f64::to_bits),
+                ours.as_f64().map(f64::to_bits),
+                "fixture: {fixture}"
+            );
+        } else {
+            assert_eq!(reference_as_ours, ours, "fixture: {fixture}");
+        }
     }
 }
 
@@ -280,7 +290,13 @@ fn numeric_representation_matches_the_supported_serde_json_domain() {
 
     let negative_zero: Value = from_str("-0").unwrap();
     assert!(negative_zero.is_f64());
-    assert_eq!(to_string(&negative_zero).unwrap(), "-0.0");
+    // With arbitrary_precision the number keeps its text.
+    let expected = if cfg!(feature = "arbitrary_precision") {
+        "-0"
+    } else {
+        "-0.0"
+    };
+    assert_eq!(to_string(&negative_zero).unwrap(), expected);
 }
 
 #[test]

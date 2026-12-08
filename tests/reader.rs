@@ -649,6 +649,25 @@ fn reader_stream_matches_the_slice_stream_in_any_chunking() {
     }
 }
 
+/// With `arbitrary_precision` a float keeps its text (`-0.5e3`), where
+/// `serde_json` without that feature writes `-500.0`: compare the values in
+/// `serde_json`'s spelling.
+fn in_serde_json_spelling(steps: Vec<Step>) -> Vec<Step> {
+    if !cfg!(feature = "arbitrary_precision") {
+        return steps;
+    }
+    steps
+        .into_iter()
+        .map(|step| match step {
+            Step::Value(text, offset) => {
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                Step::Value(blazingly_json::to_string(&value).unwrap(), offset)
+            }
+            other => other,
+        })
+        .collect()
+}
+
 /// `serde_json`'s reader stream, up to and including its first error.
 fn serde_json_steps(input: &[u8], chunk: usize) -> Vec<Step> {
     let mut stream = serde_json::Deserializer::from_reader(Chunked::new(input, chunk))
@@ -695,7 +714,7 @@ fn reader_stream_matches_serde_json_stream_from_reader() {
         .filter(|input| !input.contains("\ncharacter"))
     {
         for chunk in [1, 3, 4096] {
-            let ours = reader_steps(Chunked::new(input.as_bytes(), chunk));
+            let ours = in_serde_json_spelling(reader_steps(Chunked::new(input.as_bytes(), chunk)));
             let theirs = serde_json_steps(input.as_bytes(), chunk);
             assert_eq!(ours.len(), theirs.len(), "{input:?}");
             assert_eq!(

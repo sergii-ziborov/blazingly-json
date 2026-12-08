@@ -30,8 +30,13 @@ jobs:
       - run: cargo test --locked --all-features --lib --tests
       # The library without std, driven by the std test harness.
       - run: cargo test --locked --no-default-features --features alloc,derive --lib --tests
+      - run: cargo test --locked --no-default-features --features alloc,arbitrary_precision --lib --tests
+      # serde_json's arbitrary_precision is global to a build, so the
+      # differential against it is a crate of its own.
+      - run: cargo test --locked --manifest-path tests/ap_differential/Cargo.toml
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,derive --lib --tests -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features alloc,arbitrary_precision --lib --tests -- -D warnings
       - name: Test the packaged crate
         if: runner.os == 'Linux'
         shell: bash
@@ -51,6 +56,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --locked --all-features --lib
       - run: cargo check --locked --no-default-features --features alloc --lib
+      - run: cargo check --locked --no-default-features --features alloc,arbitrary_precision --lib
       - run: cargo check --locked -p blazingly-json-derive
 
   nostd:
@@ -64,7 +70,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive --target riscv32imac-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,arbitrary_precision --target thumbv7em-none-eabihf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,arbitrary_precision --target riscv32imac-unknown-none-elf
       - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf -- -D warnings
+      - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc,arbitrary_precision --target thumbv7em-none-eabihf -- -D warnings
       # derive and json! expanded in a #![no_std] user crate that imports no alloc items.
       - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml --target thumbv7em-none-eabihf
       - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml --target riscv32imac-unknown-none-elf

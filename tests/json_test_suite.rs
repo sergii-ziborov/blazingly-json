@@ -112,6 +112,20 @@ const I_REJECT: &[&str] = &[
     "i_structure_UTF-8_BOM_empty_object.json",
 ];
 
+/// The `I_REJECT` numbers that the `arbitrary_precision` feature accepts, as
+/// `serde_json` does with its feature of that name: oversized integers and
+/// overflowing exponents are kept as text instead of being rejected.
+const I_ACCEPT_WITH_ARBITRARY_PRECISION: &[&str] = &[
+    "i_number_huge_exp.json",
+    "i_number_too_big_neg_int.json",
+    "i_number_too_big_pos_int.json",
+    "i_number_very_big_negative_int.json",
+    "i_number_neg_int_huge_exp.json",
+    "i_number_pos_double_huge_exp.json",
+    "i_number_real_neg_overflow.json",
+    "i_number_real_pos_overflow.json",
+];
+
 #[test]
 fn i_fixtures_match_the_documented_policy() {
     let files = fixtures("i_");
@@ -125,9 +139,16 @@ fn i_fixtures_match_the_documented_policy() {
         "every i_ fixture must appear in exactly one policy list"
     );
 
+    assert!(I_ACCEPT_WITH_ARBITRARY_PRECISION
+        .iter()
+        .all(|name| I_REJECT.contains(name)));
+
     for (name, bytes) in files {
         let accepted = parse(&bytes);
-        if I_ACCEPT.contains(&name.as_str()) {
+        if I_ACCEPT.contains(&name.as_str())
+            || (cfg!(feature = "arbitrary_precision")
+                && I_ACCEPT_WITH_ARBITRARY_PRECISION.contains(&name.as_str()))
+        {
             assert!(accepted, "i_ fixture should be accepted: {name}");
         } else {
             assert!(!accepted, "i_ fixture should be rejected: {name}");

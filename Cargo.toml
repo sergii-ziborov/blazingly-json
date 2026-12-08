@@ -23,6 +23,8 @@ exclude = [
     # reads them is excluded with them: a packaged crate must pass `cargo test`.
     "tests/json_test_suite",
     "tests/json_test_suite.rs",
+    # Its own crate (serde_json with arbitrary_precision), run from the repository.
+    "tests/ap_differential",
     "WEAVATRIX.md",
 ]
 
@@ -33,6 +35,10 @@ default = ["std"]
 std = ["alloc", "memchr/std", "serde/std"]
 alloc = ["serde/alloc"]
 derive = ["dep:blazingly-json-derive"]
+# Keep floats, -0 and integers outside i64/u64 as their JSON text, exactly as
+# written, interoperating with serde_json's "arbitrary_precision". It changes
+# how every deserialize_any visitor sees such numbers; see the README.
+arbitrary_precision = []
 
 [dependencies]
 blazingly-json-derive = { version = "0.1.9", path = "derive", optional = true }

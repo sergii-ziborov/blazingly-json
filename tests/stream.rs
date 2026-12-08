@@ -20,13 +20,25 @@ fn category(error: &serde_json::Error) -> ErrorCategory {
     }
 }
 
+/// The value as JSON text. With `arbitrary_precision` a float keeps its text
+/// (`-0.5e3`), where `serde_json` without that feature writes `-500.0`, so it
+/// is respelled the way `serde_json` writes it.
+fn in_serde_json_spelling(value: &Value) -> String {
+    let text = blazingly_json::to_string(value).unwrap();
+    if !cfg!(feature = "arbitrary_precision") {
+        return text;
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    blazingly_json::to_string(&value).unwrap()
+}
+
 fn ours(input: &str) -> Vec<Step> {
     let mut stream = Deserializer::from_str(input).into_iter::<Value>();
     let mut steps = Vec::new();
     loop {
         match stream.next() {
             Some(Ok(value)) => steps.push(Step::Value(
-                blazingly_json::to_string(&value).unwrap(),
+                in_serde_json_spelling(&value),
                 stream.byte_offset(),
             )),
             Some(Err(error)) => {

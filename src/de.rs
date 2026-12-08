@@ -15,7 +15,7 @@ use serde::Deserialize;
 use crate::prelude::*;
 
 #[inline]
-fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
+pub(crate) fn compact_number_end(bytes: &[u8], mut index: usize) -> Option<usize> {
     if bytes.get(index) == Some(&b'-') {
         index += 1;
     }
@@ -1805,8 +1805,21 @@ struct ParsedNumber<'de> {
     magnitude: Option<u64>,
 }
 
-impl ParsedNumber<'_> {
-    fn visit_any<'de, V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+impl<'de> ParsedNumber<'de> {
+    fn visit_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        // Floats, `-0` and integers outside i64/u64 keep their text, handed
+        // over borrowed in serde_json's arbitrary-precision token map.
+        #[cfg(feature = "arbitrary_precision")]
+        if self.float
+            || self.raw == "-0"
+            || (if self.negative {
+                self.checked_i64().is_none()
+            } else {
+                self.magnitude.is_none()
+            })
+        {
+            return visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(self.raw)));
+        }
         if self.float || self.raw == "-0" {
             let value = crate::float::parse_f64(self.raw.as_bytes())
                 .filter(|&(_, consumed)| consumed == self.raw.len())

@@ -603,10 +603,13 @@ impl<'a, W: Output, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
     #[inline]
     fn serialize_struct(self, name: &'static str, length: usize) -> Result<Self::SerializeStruct> {
         if name == RAW_VALUE_TOKEN {
-            Ok(Compound::raw(self))
-        } else {
-            self.serialize_map(Some(length))
+            return Ok(Compound::raw(self, false));
         }
+        #[cfg(feature = "arbitrary_precision")]
+        if name == crate::number::NUMBER_TOKEN {
+            return Ok(Compound::raw(self, true));
+        }
+        self.serialize_map(Some(length))
     }
 
     fn serialize_struct_variant(
@@ -658,6 +661,9 @@ pub struct Compound<'a, W, F> {
     kind: Kind,
     state: CompoundState,
     wrapper: Wrapper,
+    /// A `Kind::RawValue` compound that carries a number's text
+    /// (`arbitrary_precision`) rather than a raw JSON value.
+    number: bool,
     _length: Option<usize>,
 }
 
@@ -677,17 +683,19 @@ impl<'a, W: Output, F: Formatter> Compound<'a, W, F> {
             } else {
                 Wrapper::None
             },
+            number: false,
             _length: length,
         }
     }
 
     #[inline]
-    fn raw(serializer: &'a mut Serializer<W, F>) -> Self {
+    fn raw(serializer: &'a mut Serializer<W, F>, number: bool) -> Self {
         Self {
             serializer,
             kind: Kind::RawValue,
             state: CompoundState::Empty,
             wrapper: Wrapper::None,
+            number,
             _length: Some(1),
         }
     }
@@ -856,11 +864,17 @@ impl<W: Output, F: Formatter> SerializeStruct for Compound<'_, W, F> {
         value: &T,
     ) -> Result<()> {
         if self.kind == Kind::RawValue {
-            if key != RAW_VALUE_TOKEN || self.state != CompoundState::Empty {
+            let token = if self.number {
+                marker_token()
+            } else {
+                RAW_VALUE_TOKEN
+            };
+            if key != token || self.state != CompoundState::Empty {
                 return Err(invalid_raw_value());
             }
             value.serialize(RawValueStrEmitter {
                 serializer: &mut *self.serializer,
+                number: self.number,
             })?;
             self.state = CompoundState::Complete;
             return Ok(());
@@ -897,8 +911,23 @@ fn invalid_raw_value() -> Error {
     Error::message("invalid RawValue serialization")
 }
 
+/// The private token a marker compound for a number expects.
+#[cfg(feature = "arbitrary_precision")]
+const fn marker_token() -> &'static str {
+    crate::number::NUMBER_TOKEN
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+const fn marker_token() -> &'static str {
+    RAW_VALUE_TOKEN
+}
+
+/// Writes a raw value's text, or a number's text (checked to be one JSON
+/// number token), verbatim.
 struct RawValueStrEmitter<'a, W, F> {
     serializer: &'a mut Serializer<W, F>,
+    #[cfg_attr(not(feature = "arbitrary_precision"), allow(dead_code))]
+    number: bool,
 }
 
 macro_rules! reject_raw_value_scalars {
@@ -941,6 +970,10 @@ impl<W: Output, F: Formatter> ser::Serializer for RawValueStrEmitter<'_, W, F> {
 
     #[inline]
     fn serialize_str(self, value: &str) -> Result<()> {
+        #[cfg(feature = "arbitrary_precision")]
+        if self.number && !crate::number::is_number_token(value.as_bytes()) {
+            return Err(crate::number::invalid_number());
+        }
         self.serializer.write(value)
     }
 
@@ -1525,10 +1558,13 @@ impl ser::Serializer for ValueSerializer {
 
     fn serialize_struct(self, name: &'static str, _length: usize) -> Result<ValueCompound> {
         if name == RAW_VALUE_TOKEN {
-            Ok(ValueCompound::raw())
-        } else {
-            Ok(ValueCompound::object(None))
+            return Ok(ValueCompound::raw(ValueCompoundKind::RawValue(None)));
         }
+        #[cfg(feature = "arbitrary_precision")]
+        if name == crate::number::NUMBER_TOKEN {
+            return Ok(ValueCompound::raw(ValueCompoundKind::Number(None)));
+        }
+        Ok(ValueCompound::object(None))
     }
 
     fn serialize_struct_variant(
@@ -1550,6 +1586,9 @@ enum ValueCompoundKind {
     Array(Vec<Value>),
     Object(Map<String, Value>),
     RawValue(Option<Value>),
+    /// A number kept as text (`arbitrary_precision`).
+    #[cfg(feature = "arbitrary_precision")]
+    Number(Option<Value>),
 }
 
 struct ValueCompound {
@@ -1575,9 +1614,9 @@ impl ValueCompound {
         }
     }
 
-    fn raw() -> Self {
+    fn raw(kind: ValueCompoundKind) -> Self {
         Self {
-            kind: ValueCompoundKind::RawValue(None),
+            kind,
             pending_key: None,
             variant: None,
         }
@@ -1591,6 +1630,8 @@ impl ValueCompound {
             }
             ValueCompoundKind::Object(_) => Err(Error::message("expected an array")),
             ValueCompoundKind::RawValue(_) => Err(invalid_raw_value()),
+            #[cfg(feature = "arbitrary_precision")]
+            ValueCompoundKind::Number(_) => Err(crate::number::invalid_number()),
         }
     }
 
@@ -1602,6 +1643,8 @@ impl ValueCompound {
             }
             ValueCompoundKind::Array(_) => Err(Error::message("expected an object")),
             ValueCompoundKind::RawValue(_) => Err(invalid_raw_value()),
+            #[cfg(feature = "arbitrary_precision")]
+            ValueCompoundKind::Number(_) => Err(crate::number::invalid_number()),
         }
     }
 
@@ -1614,6 +1657,10 @@ impl ValueCompound {
             ValueCompoundKind::Object(values) => Value::Object(values),
             ValueCompoundKind::RawValue(value) => {
                 return value.ok_or_else(invalid_raw_value);
+            }
+            #[cfg(feature = "arbitrary_precision")]
+            ValueCompoundKind::Number(value) => {
+                return value.ok_or_else(crate::number::invalid_number);
             }
         };
         if let Some(variant) = self.variant {
@@ -1720,6 +1767,19 @@ impl SerializeStruct for ValueCompound {
                     return Err(invalid_raw_value());
                 };
                 *output = Some(crate::from_str(&raw)?);
+                Ok(())
+            }
+            #[cfg(feature = "arbitrary_precision")]
+            ValueCompoundKind::Number(output) => {
+                if key != crate::number::NUMBER_TOKEN || output.is_some() {
+                    return Err(crate::number::invalid_number());
+                }
+                let Value::String(text) = value.serialize(ValueSerializer)? else {
+                    return Err(crate::number::invalid_number());
+                };
+                let number = Number::from_text(Cow::Owned(text))
+                    .ok_or_else(crate::number::invalid_number)?;
+                *output = Some(Value::Number(number));
                 Ok(())
             }
             _ => self.insert(key.to_owned(), value),

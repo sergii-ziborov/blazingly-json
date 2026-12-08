@@ -15,6 +15,16 @@
 //! [`crate::from_str`]`::<Value>`: a document parses exactly when `Value` does,
 //! and [`Document::to_value`] returns the equal `Value`.
 //!
+//! With the `arbitrary_precision` feature that still holds: a number that
+//! `Value` keeps as text (one with a fraction or exponent, `-0`, or an integer
+//! outside `i64`/`u64`) is stored as a node pointing at its text in the
+//! input, so it costs no allocation and is serialized back verbatim.
+//! Integers in range stay `u64`/`i64` nodes. `DocValue::number_text`
+//! (feature only) returns the text; [`DocValue::as_f64`] converts it on each call (`None`
+//! when it is too large for `f64`), [`DocValue::as_number`] copies it into a
+//! [`Number`], and [`DocValue::as_u64`]/[`DocValue::as_i64`] are `None` for
+//! it. Without the feature such integers are rejected, as by `Value`.
+//!
 //! ```
 //! use blazingly_json::Document;
 //!
@@ -51,6 +61,14 @@ enum Node {
     U64(u64),
     I64(i64),
     F64(f64),
+    /// A number kept as its text, `source[start..start + len]`
+    /// (`arbitrary_precision`): a float, `-0`, or an integer outside
+    /// `i64`/`u64`.
+    #[cfg(feature = "arbitrary_precision")]
+    Num {
+        start: u32,
+        len: u32,
+    },
     /// A string with no escapes: `source[start..start + len]`.
     Str {
         start: u32,
@@ -207,6 +225,15 @@ impl<'a> Document<'a> {
         }
     }
 
+    #[cfg(feature = "arbitrary_precision")]
+    #[inline]
+    fn num_text(&self, node: Node) -> &str {
+        match node {
+            Node::Num { start, len } => &self.source[start as usize..start as usize + len as usize],
+            _ => "",
+        }
+    }
+
     /// Index of the node after the subtree rooted at `index`.
     #[inline]
     fn next_sibling(&self, index: usize) -> usize {
@@ -247,7 +274,12 @@ impl<'d> DocValue<'d> {
 
     #[must_use]
     pub fn is_number(&self) -> bool {
-        matches!(self.node(), Node::U64(_) | Node::I64(_) | Node::F64(_))
+        match self.node() {
+            Node::U64(_) | Node::I64(_) | Node::F64(_) => true,
+            #[cfg(feature = "arbitrary_precision")]
+            Node::Num { .. } => true,
+            _ => false,
+        }
     }
 
     #[must_use]
@@ -275,12 +307,29 @@ impl<'d> DocValue<'d> {
     }
 
     /// The number, with the same integer/float classification as [`Value`].
+    /// With `arbitrary_precision`, a number kept as text is copied out.
     #[must_use]
     pub fn as_number(&self) -> Option<Number> {
         match self.node() {
             Node::U64(value) => Some(Number::from(value)),
             Node::I64(value) => Some(Number::from(value)),
             Node::F64(value) => Number::from_f64(value),
+            #[cfg(feature = "arbitrary_precision")]
+            node @ Node::Num { .. } => Some(Number::from_valid_text(Cow::Borrowed(
+                self.doc.num_text(node),
+            ))),
+            _ => None,
+        }
+    }
+
+    /// The text of a number kept as text (`arbitrary_precision`): a float,
+    /// `-0`, or an integer outside `i64`/`u64`, exactly as written. `None`
+    /// for every other value, including integers in range.
+    #[cfg(feature = "arbitrary_precision")]
+    #[must_use]
+    pub fn number_text(&self) -> Option<&'d str> {
+        match self.node() {
+            node @ Node::Num { .. } => Some(self.doc.num_text(node)),
             _ => None,
         }
     }
@@ -310,6 +359,8 @@ impl<'d> DocValue<'d> {
             Node::U64(value) => Some(value as f64),
             Node::I64(value) => Some(value as f64),
             Node::F64(value) => Some(value),
+            #[cfg(feature = "arbitrary_precision")]
+            node @ Node::Num { .. } => crate::number::text_f64(self.doc.num_text(node)),
             _ => None,
         }
     }
@@ -435,6 +486,11 @@ impl Document<'_> {
             Node::U64(value) => (Value::from(value), index + 1),
             Node::I64(value) => (Value::from(value), index + 1),
             Node::F64(value) => (Value::from(value), index + 1),
+            #[cfg(feature = "arbitrary_precision")]
+            node @ Node::Num { .. } => (
+                Value::Number(Number::from_valid_text(Cow::Borrowed(self.num_text(node)))),
+                index + 1,
+            ),
             node @ (Node::Str { .. } | Node::Esc { .. }) => (
                 Value::String(self.str_of(node).unwrap_or_default().to_owned()),
                 index + 1,
@@ -560,6 +616,10 @@ impl Serialize for DocValue<'_> {
             Node::U64(value) => serializer.serialize_u64(value),
             Node::I64(value) => serializer.serialize_i64(value),
             Node::F64(value) => serializer.serialize_f64(value),
+            #[cfg(feature = "arbitrary_precision")]
+            node @ Node::Num { .. } => {
+                crate::number::serialize_text(self.doc.num_text(node), serializer)
+            }
             node @ (Node::Str { .. } | Node::Esc { .. }) => {
                 serializer.serialize_str(self.doc.str_of(node).unwrap_or_default())
             }
@@ -672,6 +732,14 @@ const fn parse_eight(word: u64) -> u64 {
     let word = (word & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(2561) >> 8;
     let word = (word & 0x00FF_00FF_00FF_00FF).wrapping_mul(6_553_601) >> 16;
     (word & 0x0000_FFFF_0000_FFFF).wrapping_mul(42_949_672_960_001) >> 32
+}
+
+/// The value of a run of ASCII digits, or `None` when it overflows `u64`.
+#[inline]
+fn wide_magnitude(digits: &[u8]) -> Option<u64> {
+    digits.iter().try_fold(0_u64, |value, &digit| {
+        value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+    })
 }
 
 /// Consumes ASCII digits from `index`, folding them into `value` (wrapping;
@@ -1117,6 +1185,9 @@ impl Parser<'_> {
         }
         let int_end = index;
         if matches!(bytes.get(index), Some(b'.' | b'e' | b'E')) {
+            #[cfg(feature = "arbitrary_precision")]
+            return self.parse_float_text(start, int_end);
+            #[cfg(not(feature = "arbitrary_precision"))]
             return self.parse_float(start, digits_start, int_end, magnitude, negative);
         }
         if !self.open && index - start > self.limits.max_number {
@@ -1124,7 +1195,24 @@ impl Parser<'_> {
         }
         // Up to 19 digits cannot overflow a u64; longer runs are re-checked.
         if index - digits_start > 19 {
-            magnitude = self.checked_magnitude(digits_start, index)?;
+            #[cfg(feature = "arbitrary_precision")]
+            {
+                let Some(value) = wide_magnitude(&bytes[digits_start..index]) else {
+                    self.push_text_number(start, index);
+                    return Ok(());
+                };
+                magnitude = value;
+            }
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                magnitude = self.checked_magnitude(digits_start, index)?;
+            }
+        }
+        // `-0` and integers below i64::MIN keep their text, as in `Value`.
+        #[cfg(feature = "arbitrary_precision")]
+        if negative && (magnitude == 0 || magnitude > i64::MAX as u64 + 1) {
+            self.push_text_number(start, index);
+            return Ok(());
         }
         let node = if !negative {
             Node::U64(magnitude)
@@ -1141,16 +1229,58 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[cfg(not(feature = "arbitrary_precision"))]
     #[cold]
     fn checked_magnitude(&self, from: usize, to: usize) -> Result<u64> {
-        let mut value = 0_u64;
-        for &digit in &self.bytes[from..to] {
-            value = value
-                .checked_mul(10)
-                .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-                .ok_or_else(|| Error::data_after("integer is out of range", self.bytes, to))?;
+        wide_magnitude(&self.bytes[from..to])
+            .ok_or_else(|| Error::data_after("integer is out of range", self.bytes, to))
+    }
+
+    /// Validates the rest of a float token and keeps it as text
+    /// (`arbitrary_precision`), with the grammar, error positions and limit
+    /// check of [`Self::parse_float`].
+    #[cfg(feature = "arbitrary_precision")]
+    #[inline(never)]
+    fn parse_float_text(&mut self, start: usize, int_end: usize) -> Result<()> {
+        let bytes = self.bytes;
+        let mut index = int_end;
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            let fraction_start = index;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+            if index == fraction_start {
+                return Err(self.error_at("fraction has no digits", index));
+            }
         }
-        Ok(value)
+        if matches!(bytes.get(index), Some(b'e' | b'E')) {
+            index += 1;
+            if matches!(bytes.get(index), Some(b'+' | b'-')) {
+                index += 1;
+            }
+            let exponent_start = index;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+            if index == exponent_start {
+                return Err(self.error_at("exponent has no digits", index));
+            }
+        }
+        if !self.open && index - start > self.limits.max_number {
+            return Err(self.limit("number exceeds configured limit"));
+        }
+        self.push_text_number(start, index);
+        Ok(())
+    }
+
+    #[cfg(feature = "arbitrary_precision")]
+    fn push_text_number(&mut self, start: usize, end: usize) {
+        self.nodes.push(Node::Num {
+            start: start as u32,
+            len: (end - start) as u32,
+        });
+        self.pos = end;
     }
 
     /// Validates the rest of a float token, then converts it: exactly with
@@ -1158,6 +1288,7 @@ impl Parser<'_> {
     /// the power of ten is exact (Clinger's fast path), otherwise with the
     /// standard library's correctly rounded `f64` parser on the validated
     /// token.
+    #[cfg(not(feature = "arbitrary_precision"))]
     #[inline(never)]
     fn parse_float(
         &mut self,
@@ -1230,6 +1361,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[cfg(not(feature = "arbitrary_precision"))]
     #[inline(never)]
     fn slow_float(&self, start: usize, end: usize) -> Result<f64> {
         // The token was validated as a JSON number above; `float` rescans it

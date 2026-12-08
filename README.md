@@ -361,20 +361,22 @@ if let Some((method, limit)) = recognized {
   is `Data`, and text decoding
   locates schema errors (missing, unknown and duplicate fields, unknown
   variants) at the same line and column as `serde_json`. Unlike `serde_json`,
-  a number too large for `f64` is `Data` for every target, and a value of the
-  wrong type is still checked against `Limits`, so it can be `Limit`;
+  a number too large for `f64` is `Data` for every target (an integer outside
+  `i64`/`u64` too, for `Value` and `Number`, unless `arbitrary_precision` is
+  on), and a value of the wrong type is still checked against `Limits`, so it
+  can be `Limit`;
 - `Limits` applied to every parser path;
 - strict RFC 8259 parsing with recursion limits and source locations;
 - vendored JSONTestSuite `y_`/`n_` fixtures plus a locked `i_` policy;
 - coverage-guided fuzz targets in `fuzz/` (nightly / libFuzzer).
 
-Deliberate 0.1 exclusions:
+Deliberate exclusions:
 
-- arbitrary-precision numbers;
 - JSON5, comments, trailing commas, NaN, and infinities;
 - `preserve_order`;
 - private `serde_json` implementation details other than the established
-  `RawValue` Serde token used for serializer interoperability.
+  `RawValue` and `arbitrary_precision` number Serde tokens used for
+  interoperability.
 
 ## Features and `no_std`
 
@@ -388,6 +390,25 @@ Deliberate 0.1 exclusions:
   for its own type breaks if another crate in the graph enables `std`.
 - `derive`: `#[derive(JsonObject)]`. The generated code and `json!` also
   expand in a `#![no_std]` crate.
+- `arbitrary_precision` (also without `std`): a number with a fraction or
+  exponent, `-0`, and an integer outside `i64`/`u64` are kept in `Value`,
+  `Number` and `Document` as their JSON text, exactly as written, and are
+  written back verbatim, so `to_string(&from_str::<Value>(s)?)` reproduces
+  every number token. Integers in range stay `i64`/`u64` and do not allocate.
+  `Number::from_i128`/`from_u128` and `to_value` of any `i128`/`u128`
+  succeed, `Number::as_str` returns the text, and `as_f64` is `None` for a
+  number too large for `f64`. Text numbers compare as text (`1.0 != 1.00`).
+  Numbers travel as `serde_json`'s private `$serde_json::private::Number`
+  token, so values pass to and from `serde_json` with its
+  `arbitrary_precision` feature; `serde_json`'s parser respells `-0` as `0`
+  and exponents as `e+N`, this crate does not. Typed targets (`f64`, `u64`,
+  `u128`, structs) are parsed as without the feature. Like `serde_json`'s,
+  the feature changes `deserialize_any` for every visitor: floats and wide
+  integers arrive as the one-entry token map, so an untagged enum with an
+  `f64` variant no longer matches a float (an untagged `u64` variant still
+  matches in-range integers). Applications should opt in, not libraries.
+  Each text number is one allocation, so set `Limits::max_number` for
+  untrusted input.
 
 CI builds the library for `thumbv7em-none-eabihf` and
 `riscv32imac-unknown-none-elf` without `std`.
@@ -452,6 +473,7 @@ See:
 ```text
 cargo fmt --all -- --check
 cargo test --locked --all-features --lib --tests
+cargo test --locked --manifest-path tests/ap_differential/Cargo.toml
 cargo clippy --locked --all-features --lib --tests -- -D warnings
 cargo +1.78 check --locked --all-features --lib
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features

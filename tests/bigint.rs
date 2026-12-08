@@ -1,10 +1,12 @@
-//! 128-bit integer helpers and the out-of-range policy for `Value` and
-//! `Number` in the default build.
+//! 128-bit integer helpers, and the out-of-range policy for `Value` and
+//! `Number` in the default build. `tests/arbitrary_precision.rs` covers the
+//! same inputs with the `arbitrary_precision` feature.
 
 use blazingly_json::{from_str, from_value, to_string, to_value, ErrorCategory, Number, Value};
 use serde::de::IntoDeserializer;
 use serde::Deserialize;
 
+#[cfg(not(feature = "arbitrary_precision"))]
 const U64_MAX_PLUS_ONE: &str = "18446744073709551616";
 const I64_MIN_MINUS_ONE: &str = "-9223372036854775809";
 
@@ -50,7 +52,11 @@ fn from_i128_and_from_u128_at_the_64_bit_boundaries() {
         Number::from_u128(u128::from(u64::MAX)).unwrap().as_u64(),
         Some(u64::MAX)
     );
+}
 
+#[cfg(not(feature = "arbitrary_precision"))]
+#[test]
+fn from_i128_and_from_u128_reject_wider_values() {
     assert_eq!(Number::from_i128(i128::from(i64::MIN) - 1), None);
     assert_eq!(Number::from_i128(i128::from(u64::MAX) + 1), None);
     assert_eq!(Number::from_u128(u128::from(u64::MAX) + 1), None);
@@ -82,6 +88,7 @@ fn number_from_str_accepts_exactly_one_json_number() {
         ("+1", ErrorCategory::Syntax),
         ("\"1\"", ErrorCategory::Syntax),
         ("-", ErrorCategory::Eof),
+        #[cfg(not(feature = "arbitrary_precision"))]
         ("1e400", ErrorCategory::Data),
     ] {
         let error = text.parse::<Number>().unwrap_err();
@@ -89,6 +96,7 @@ fn number_from_str_accepts_exactly_one_json_number() {
     }
 }
 
+#[cfg(not(feature = "arbitrary_precision"))]
 #[test]
 fn oversized_integers_are_a_located_data_error() {
     for text in [U64_MAX_PLUS_ONE, I64_MIN_MINUS_ONE, "100000000000000000000"] {
@@ -141,7 +149,11 @@ fn value_visitors_take_128_bit_integers_in_the_64_bit_range() {
     let number = Number::deserialize(i128::from(i64::MIN).into_deserializer())
         .map_err(|e: serde::de::value::Error| e);
     assert_eq!(number.unwrap().as_i64(), Some(i64::MIN));
+}
 
+#[cfg(not(feature = "arbitrary_precision"))]
+#[test]
+fn value_visitors_reject_wider_128_bit_integers() {
     let big = i128::from(u64::MAX) + 1;
     let error: serde::de::value::Error = Value::deserialize(big.into_deserializer()).unwrap_err();
     assert!(
@@ -163,8 +175,11 @@ fn to_value_and_from_value_with_128_bit_integers() {
         to_value(u128::from(u64::MAX)).unwrap(),
         Value::from(u64::MAX)
     );
-    assert!(to_value(u128::MAX).is_err());
-    assert!(to_value(i128::MIN).is_err());
+    #[cfg(not(feature = "arbitrary_precision"))]
+    {
+        assert!(to_value(u128::MAX).is_err());
+        assert!(to_value(i128::MIN).is_err());
+    }
 
     assert_eq!(
         from_value::<u128>(Value::from(u64::MAX)).unwrap(),

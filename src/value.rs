@@ -415,6 +415,20 @@ impl<'de> Deserialize<'de> for Value {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut values = Map::new();
+                // A number kept as text arrives as serde_json's one-entry
+                // token map; any other first key starts an ordinary object.
+                #[cfg(feature = "arbitrary_precision")]
+                match map.next_key_seed(crate::number::KeyClassifier)? {
+                    None => return Ok(Value::Object(values)),
+                    Some(crate::number::KeyClass::Number) => {
+                        let number = map.next_value_seed(crate::number::NumberTextSeed)?;
+                        crate::number::finish_token_map(map)?;
+                        return Ok(Value::Number(number));
+                    }
+                    Some(crate::number::KeyClass::Map(key)) => {
+                        values.insert(key, map.next_value()?);
+                    }
+                }
                 while let Some((key, value)) = map.next_entry()? {
                     values.insert(key, value);
                 }

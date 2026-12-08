@@ -17,6 +17,10 @@ pub struct Limits {
     /// runs before a decoded `String` is allocated.
     pub max_string: usize,
     /// Maximum accepted number token length in bytes.
+    ///
+    /// With the `arbitrary_precision` feature a number may be kept as its
+    /// text, so a 10 MB digit string becomes a 10 MB allocation: set this
+    /// for untrusted input.
     pub max_number: usize,
     /// Maximum accepted array length or object member count.
     pub max_collection: usize,
