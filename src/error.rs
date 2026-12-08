@@ -211,6 +211,25 @@ impl Error {
         self
     }
 
+    /// Moves the position of an error found in a frame (one value or line cut
+    /// out of a longer stream) to the stream: `offset`, `line` and `column`
+    /// give the stream position of the frame's first byte. Unlocated errors
+    /// are kept as they are.
+    #[cfg(feature = "std")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn rebase(mut self, offset: usize, line: usize, column: usize) -> Self {
+        let inner = &mut *self.inner;
+        if let Some(position) = &mut inner.offset {
+            *position += offset;
+            if inner.line == 1 {
+                inner.column += column - 1;
+            }
+            inner.line += line - 1;
+        }
+        self
+    }
+
     /// Returns true when the error originated from an output writer.
     #[must_use]
     pub const fn is_io(&self) -> bool {
