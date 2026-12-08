@@ -63,10 +63,12 @@ fuzz_target!(|data: &[u8]| {
     }
     // Not UTF-8 input: the reader stream behaves as on the valid prefix,
     // except that where it needs bytes past that prefix it ends with a UTF-8
-    // syntax error located at the first invalid byte.
-    let valid = match std::str::from_utf8(input) {
-        Ok(_) => input.len(),
-        Err(error) => error.valid_up_to(),
+    // syntax error located at the first invalid byte. Input that ends inside
+    // a character instead ends with the slice stream's Eof error moved past
+    // the bytes of that cut-off character.
+    let (valid, cut) = match std::str::from_utf8(input) {
+        Ok(_) => (input.len(), false),
+        Err(error) => (error.valid_up_to(), error.error_len().is_none()),
     };
     let expected = collect(
         Deserializer::from_slice(&input[..valid]).into_iter::<Value>(),
@@ -88,8 +90,17 @@ fuzz_target!(|data: &[u8]| {
             last.0,
             Err((blazingly_json::ErrorCategory::Syntax, _, _, Some(at))) if at == valid
         );
+        let extra = input.len() - valid;
+        let past_cut = cut
+            && match (expected.get(before.len()), last) {
+                (
+                    Some((Err((blazingly_json::ErrorCategory::Eof, line, column, Some(at))), end)),
+                    (Err((blazingly_json::ErrorCategory::Eof, l, c, Some(a))), e),
+                ) => line == l && column + extra == *c && at + extra == *a && end == e,
+                _ => false,
+            };
         assert!(
-            at_invalid || expected.get(before.len()) == Some(last),
+            at_invalid || past_cut || expected.get(before.len()) == Some(last),
             "{actual:?} {expected:?}"
         );
     }

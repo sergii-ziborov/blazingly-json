@@ -938,6 +938,27 @@ fn reader_stream_stops_at_invalid_utf8() {
         assert_eq!((error.line(), error.column()), (1, input.len() + 1));
         assert!(stream.next().is_none());
     }
+    // The input the stream fuzz target first failed on: the slice stream over
+    // the valid prefix ends at offset 1, the reader stream past the cut byte.
+    let input = b"\"\xc3";
+    let slice = Deserializer::from_slice(&input[..1])
+        .into_iter::<Value>()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (slice.category(), slice.byte_offset()),
+        (ErrorCategory::Eof, Some(1))
+    );
+    for chunk in [1, 4096] {
+        let mut stream = stream_from_reader::<_, Value>(Chunked::new(input, chunk));
+        let error = stream.next().unwrap().unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Eof);
+        assert_eq!(error.byte_offset(), Some(2));
+        assert_eq!((error.line(), error.column()), (1, 3));
+        assert_eq!(stream.byte_offset(), 0);
+        assert!(stream.next().is_none());
+    }
 }
 
 #[test]
