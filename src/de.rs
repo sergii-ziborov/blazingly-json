@@ -226,8 +226,9 @@ pub struct Deserializer<'de> {
     limits: Limits,
     value_pending: bool,
     open_limits: bool,
-    /// Reused buffer for decoding escaped strings; see `parse_escaped_string`.
-    scratch: String,
+    /// Reused buffer for decoding escaped strings, from the second one on;
+    /// `None` until the first is decoded. See `parse_escaped_string`.
+    scratch: Option<String>,
 }
 
 #[inline]
@@ -554,7 +555,7 @@ impl<'de> Deserializer<'de> {
             limits,
             value_pending: false,
             open_limits: limits_are_open(limits),
-            scratch: String::new(),
+            scratch: None,
         }
     }
 
@@ -574,7 +575,7 @@ impl<'de> Deserializer<'de> {
             limits,
             value_pending: false,
             open_limits: limits_are_open(limits),
-            scratch: String::new(),
+            scratch: None,
         }
     }
 
@@ -1198,16 +1199,26 @@ impl<'de> Deserializer<'de> {
         if !self.open_limits {
             self.check_escaped_string_len(start)?;
         }
+        let Some(mut output) = self.scratch.take() else {
+            // The first escaped string of this deserializer (the only one in
+            // many one-shot parses): decode straight into the result. A
+            // scratch buffer here would cost an allocation, a copy and a free
+            // for nothing; it is used from the second escaped string on.
+            self.scratch = Some(String::new());
+            let mut output = String::with_capacity(self.index - start + 24);
+            output.push_str(&source[start..self.index]);
+            self.decode_escapes(source, &mut output)?;
+            return Ok(Cow::Owned(output));
+        };
         // Decode into the reused scratch buffer and copy the result out once,
         // as `serde_json` does. Sizing a fresh `String` up front instead needs
         // a second scan to the closing quote, which cost more than the copy
         // (about 10% on escape-heavy strings).
-        let mut output = core::mem::take(&mut self.scratch);
         output.clear();
         output.push_str(&source[start..self.index]);
         let result = self.decode_escapes(source, &mut output);
         let value = result.map(|()| Cow::Owned(String::from(output.as_str())));
-        self.scratch = output;
+        self.scratch = Some(output);
         value
     }
 
