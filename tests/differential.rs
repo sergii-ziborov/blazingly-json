@@ -475,21 +475,20 @@ mod big_integers {
                 "{text}"
             );
         }
-        for name in [
-            "i_number_too_big_neg_int.json",
-            "i_number_too_big_pos_int.json",
-            "i_number_very_big_negative_int.json",
+        // The JSONTestSuite `i_number_too_big_*` fixtures (the files are not
+        // in the published package, so they are inlined here).
+        for text in [
+            "[-123123123123123123123123123123]",
+            "[100000000000000000000]",
+            "[-237462374673276894279832749832423479823246327846]",
         ] {
-            let path = format!("tests/json_test_suite/test_parsing/{name}");
-            let bytes = std::fs::read(&path).unwrap();
-            assert!(from_slice::<Value>(&bytes).is_ok(), "{name}");
+            assert!(from_slice::<Value>(text.as_bytes()).is_ok(), "{text}");
             assert!(
-                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok(),
-                "{name}"
+                serde_json::from_slice::<serde_json::Value>(text.as_bytes()).is_ok(),
+                "{text}"
             );
         }
     }
-
     #[test]
     fn typed_128_bit_targets_match_serde_json() {
         for text in IN_128.iter().copied().chain([TWO_POW_200]) {
