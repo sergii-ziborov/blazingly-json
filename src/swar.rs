@@ -63,6 +63,7 @@ fn scalar_scan(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::find_string_special;
+    use crate::prelude::*;
 
     /// The scalar definition the word-at-a-time version has to agree with.
     fn scalar(bytes: &[u8]) -> Option<usize> {

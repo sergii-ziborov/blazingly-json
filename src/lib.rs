@@ -1,16 +1,54 @@
 //! Focused JSON parsing and encoding for Blazingly protocol workloads.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+// Keep the library buildable without std: name core or alloc, never std, for
+// items that live there. Only the library is held to this, not the tests.
+#![warn(
+    clippy::alloc_instead_of_core,
+    clippy::std_instead_of_alloc,
+    clippy::std_instead_of_core
+)]
+
+extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
+#[cfg(not(any(feature = "std", feature = "alloc")))]
+compile_error!("blazingly-json requires the `std` or the `alloc` feature");
+
+#[allow(unused_imports)]
+mod prelude {
+    pub(crate) use alloc::borrow::{Cow, ToOwned};
+    pub(crate) use alloc::boxed::Box;
+    pub(crate) use alloc::string::{String, ToString};
+    pub(crate) use alloc::vec::Vec;
+    pub(crate) use alloc::{format, vec};
+}
+
+pub mod io;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use alloc::borrow::{Cow, ToOwned};
+    pub use alloc::string::String;
+    pub use alloc::vec::Vec;
+}
+
 mod canonical;
 mod codec;
 mod de;
+pub mod dom;
 mod error;
+mod float;
 mod limits;
 mod map;
 mod map_key;
 mod number;
 mod raw;
 mod raw_value;
+#[cfg(feature = "std")]
+mod read;
 mod ser;
+mod stream;
 mod swar;
 pub mod value;
 mod value_de;
@@ -22,16 +60,23 @@ pub use codec::{
 pub use de::{
     from_slice, from_slice_with, from_str, from_str_with, Deserializer, Field, JsonCursor, Object,
 };
+pub use dom::{DocValue, Document};
 pub use error::{Error, ErrorCategory, Result};
 pub use limits::Limits;
 pub use map::Map;
 pub use number::Number;
 pub use raw::RawJson;
 pub use raw_value::{to_raw_value, RawValue};
+#[cfg(feature = "std")]
+pub use read::{
+    from_reader, from_reader_with, json_lines, json_lines_with, stream_from_reader,
+    stream_from_reader_with, JsonLines, ReaderStream,
+};
 pub use ser::{
     append_to_vec, limit_capacity, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
     to_vec_reuse, to_writer, Serializer,
 };
+pub use stream::StreamDeserializer;
 pub use value::{from_value, Value, ValueIndex};
 
 /// Hidden hook so benches and fuzz targets can compare SWAR against scalar.
@@ -117,7 +162,7 @@ macro_rules! json {
         $crate::Value::Null
     };
     ([$($tokens:tt)*]) => {{
-        let mut values = ::std::vec::Vec::new();
+        let mut values = $crate::__private::Vec::new();
         $crate::__json_array!(values; $($tokens)*);
         $crate::Value::Array(values)
     }};

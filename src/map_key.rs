@@ -1,6 +1,6 @@
+use crate::prelude::*;
 use crate::{Error, Result};
 use serde::de::{self, IntoDeserializer, Visitor};
-use std::borrow::Cow;
 
 /// Shared object-key deserializer for text input and [`crate::Value`] maps.
 pub(crate) struct KeyDeserializer<'de> {

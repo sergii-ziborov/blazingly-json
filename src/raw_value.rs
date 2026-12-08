@@ -8,12 +8,14 @@
 //! conversions preserve the original allocation and allocator.
 
 use crate::{from_str, to_string, Error, Result};
+use core::fmt;
+use core::mem;
 use serde::de::{self, DeserializeSeed, MapAccess, Unexpected, Visitor};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::io::{self, Write};
-use std::mem;
+
+use crate::io::{self, Write};
+use crate::prelude::*;
 
 /// Serde's established private representation for a verbatim JSON value.
 ///
@@ -200,7 +202,7 @@ where
 }
 
 impl Serialize for RawValue {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    fn serialize<S>(&self, serializer: S) -> core::result::Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
@@ -213,7 +215,7 @@ impl Serialize for RawValue {
 struct RawKey;
 
 impl<'de> Deserialize<'de> for RawKey {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: de::Deserializer<'de>,
     {
@@ -226,7 +228,7 @@ impl<'de> Deserialize<'de> for RawKey {
                 formatter.write_str("the RawValue marker")
             }
 
-            fn visit_str<E>(self, value: &str) -> std::result::Result<(), E>
+            fn visit_str<E>(self, value: &str) -> core::result::Result<(), E>
             where
                 E: de::Error,
             {
@@ -248,7 +250,7 @@ struct BorrowedRawSeed;
 impl<'de> DeserializeSeed<'de> for BorrowedRawSeed {
     type Value = &'de RawValue;
 
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    fn deserialize<D>(self, deserializer: D) -> core::result::Result<Self::Value, D::Error>
     where
         D: de::Deserializer<'de>,
     {
@@ -264,7 +266,7 @@ impl<'de> Visitor<'de> for BorrowedRawSeed {
     }
 
     #[inline]
-    fn visit_borrowed_str<E>(self, value: &'de str) -> std::result::Result<Self::Value, E>
+    fn visit_borrowed_str<E>(self, value: &'de str) -> core::result::Result<Self::Value, E>
     where
         E: de::Error,
     {
@@ -277,7 +279,7 @@ struct BoxedRawSeed;
 impl<'de> DeserializeSeed<'de> for BoxedRawSeed {
     type Value = Box<RawValue>;
 
-    fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+    fn deserialize<D>(self, deserializer: D) -> core::result::Result<Self::Value, D::Error>
     where
         D: de::Deserializer<'de>,
     {
@@ -293,7 +295,7 @@ impl Visitor<'_> for BoxedRawSeed {
     }
 
     #[inline]
-    fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E>
+    fn visit_str<E>(self, value: &str) -> core::result::Result<Self::Value, E>
     where
         E: de::Error,
     {
@@ -301,7 +303,7 @@ impl Visitor<'_> for BoxedRawSeed {
     }
 
     #[inline]
-    fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E>
+    fn visit_string<E>(self, value: String) -> core::result::Result<Self::Value, E>
     where
         E: de::Error,
     {
@@ -318,7 +320,7 @@ impl<'de> Visitor<'de> for BorrowedRawVisitor {
         formatter.write_str("any valid JSON value")
     }
 
-    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    fn visit_map<A>(self, mut map: A) -> core::result::Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
@@ -338,7 +340,7 @@ impl<'de> Visitor<'de> for BoxedRawVisitor {
         formatter.write_str("any valid JSON value")
     }
 
-    fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+    fn visit_map<A>(self, mut map: A) -> core::result::Result<Self::Value, A::Error>
     where
         A: MapAccess<'de>,
     {
@@ -350,7 +352,7 @@ impl<'de> Visitor<'de> for BoxedRawVisitor {
 }
 
 impl<'de: 'a, 'a> Deserialize<'de> for &'a RawValue {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: de::Deserializer<'de>,
     {
@@ -359,7 +361,7 @@ impl<'de: 'a, 'a> Deserialize<'de> for &'a RawValue {
 }
 
 impl<'de> Deserialize<'de> for Box<RawValue> {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
     where
         D: de::Deserializer<'de>,
     {

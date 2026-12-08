@@ -1,0 +1,14 @@
+﻿[package]
+name = "nostd-smoke"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.78"
+publish = false
+
+# Not a member of the repository workspace: CI builds it on its own for a
+# bare-metal target to prove `#[derive(JsonObject)]` and `json!` expand in a
+# `#![no_std]` crate that imports nothing from `alloc` itself.
+[workspace]
+
+[dependencies]
+blazingly-json = { path = "../..", default-features = false, features = ["alloc", "derive"] }

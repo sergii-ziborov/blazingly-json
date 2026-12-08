@@ -25,6 +25,53 @@ decodes with, on every request that carries a JSON body.
 
 ## Performance summary
 
+### 0.2.0 against other Rust JSON crates
+
+Local Windows measurements on 8 December 2026, Intel Core Ultra 7 255U pinned
+to a performance core (logical processor 0) at high priority, Rust 1.97.1,
+`x86_64-pc-windows-gnu`, `opt-level = 3`, LTO, one codegen unit. Each cell is
+the median of three run medians; runs disturbed by other processes were
+discarded and repeated. Ratios are speed against `serde_json` 1.0.157 (default
+features) in the same build; above 1 is faster. sonic-rs 0.5.12 is shown from a
+`-C target-cpu=native` build, because it selects SIMD only at compile time.
+
+| Workload | blazingly-json 0.2.0 | serde_json | simd-json 0.19 | sonic-rs 0.5 |
+| --- | ---: | ---: | ---: | ---: |
+| small borrowed typed message, `from_str` | 1.32x | 1.00x | 0.76x | 1.02x |
+| 76.5 KB document into an owned `Value` | 0.98x | 1.00x | 1.07x | 7.00x |
+| 76.5 KB document into a read-only `Document` | 6.19x | - | - | - |
+| 15 MB `Vec<Record>`, `from_str` | 1.10x | 1.00x | 0.71x | 1.09x |
+| 15 MB `Vec<Record>`, `from_reader` (in memory) | 1.56x | 1.00x | - | 1.80x |
+| serialize 54,171 records, `to_string` | 1.07x | 1.00x | 0.86x | 0.86x |
+| 1,000,000 `u64` into `Vec<u64>` | 1.17x | 1.00x | 0.68x | 0.88x |
+| 1,000,000 `f64` into `Vec<f64>` | 1.12x | 1.00x | 0.75x | 0.97x |
+
+Read these with care:
+
+- The generic serde paths are at parity with `serde_json` or modestly ahead,
+  not multiples ahead. `from_slice` into `Vec<Record>` is 0.94x, because the
+  byte APIs validate UTF-8 inside the timed region.
+- `Document` is a read-only tape that borrows unescaped strings from the input.
+  Compare it with the input-borrowing trees (simd-json borrowed value 1.79x,
+  jiter 1.64x, serde_json_borrow 1.83x) rather than with an owned `Value`.
+  sonic-rs's `Value` is still faster (7.00x native, 6.48x default build).
+- `from_reader` reads the whole input into memory before parsing, while
+  `serde_json::from_reader` parses byte by byte. It is faster but holds the
+  whole document.
+- Every float in the three test documents (1,216,929 tokens) parses to the
+  correctly rounded `f64` in blazingly-json, simd-json, sonic-rs, and jiter.
+  `serde_json` without `float_roundtrip` differs by 1-2 ulp on 4.5-9.1% of them.
+- In a size probe (parse a small struct, print a field, serialize it back,
+  stripped release build) blazingly-json adds 48.6 KB over the baseline,
+  against 61.4 KB for `serde_json`, 92 KB for simd-json and 184 KB for sonic-rs.
+  Without features its normal dependency tree is `itoa`, `memchr`, `serde`,
+  `serde_core`, and `zmij`.
+- Synthetic data on one laptop. Your payload shape will move the ranking.
+
+### 0.1.9 workload snapshots
+
+The sections below are the 0.1.9 snapshot and were not re-run for 0.2.0.
+
 Local Windows measurements on 14 September 2026 (0.1.9), Intel Core Ultra 7 255U,
 Rust 1.97.1, `x86_64-pc-windows-gnu`. Each custom harness ran three times
 pinned to logical processor 0 at high priority and reports median ranges.
@@ -180,7 +227,7 @@ canonical and generated `JsonObject` APIs exist to remove that ownership work.
 
 ```toml
 [dependencies]
-blazingly-json = { version = "0.1", features = ["derive"] }
+blazingly-json = { version = "0.2", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 ```
 
@@ -340,8 +387,14 @@ if let Some((method, limit)) = recognized {
 
 ## Supported surface
 
-- `Value`, `Map<String, Value>`, `Number`, and `json!`;
-- `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`;
+- `Value`, `Map<String, Value>`, `Number`, and `json!`; `Number` is `Clone`
+  but not `Copy` since 0.2.0, and has `as_u128`, `from_i128`, `from_u128` and
+  `FromStr` (one JSON number, no surrounding whitespace);
+- `Document` and `DocValue` (`dom`): a read-only tape DOM with borrowed
+  views, accepting what `Value` accepts and reporting the same errors;
+- `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`,
+  `from_reader`, `json_lines`, `stream_from_reader`, and
+  `Deserializer::into_iter` (see Readers and value streams);
 - `JsonObject::from_json_str_with` / `from_json_slice_with` sharing the same `Limits`;
 - `to_string`, pretty/string/vector/writer variants, `to_vec_reuse`,
   `append_to_vec`, `limit_capacity`, and `to_value`;
@@ -353,25 +406,95 @@ if let Some((method, limit)) = recognized {
 - routing-oriented `JsonCursor`;
 - schema-derived `JsonObject` codecs (`derive` feature);
 - expected-layout `CanonicalScanner` and `CanonicalBytesScanner`;
-- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io;
+- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io; input
+  that ends early is `Eof` wherever it is cut (every proper prefix of a valid
+  document, as in `serde_json`), a well-formed value of the wrong type or range
+  is `Data`, and text decoding
+  locates schema errors (missing, unknown and duplicate fields, unknown
+  variants) at the same line and column as `serde_json`. Unlike `serde_json`,
+  a number too large for `f64` is `Data` for every target (an integer outside
+  `i64`/`u64` too, for `Value` and `Number`, unless `arbitrary_precision` is
+  on), and a value of the wrong type is still checked against `Limits`, so it
+  can be `Limit`;
 - `Limits` applied to every parser path;
 - strict RFC 8259 parsing with recursion limits and source locations;
 - vendored JSONTestSuite `y_`/`n_` fixtures plus a locked `i_` policy;
 - coverage-guided fuzz targets in `fuzz/` (nightly / libFuzzer).
 
-Deliberate 0.1 exclusions:
+Deliberate exclusions:
 
-- arbitrary-precision numbers;
 - JSON5, comments, trailing commas, NaN, and infinities;
 - `preserve_order`;
-- synchronous `Read`-based incremental parsing;
 - private `serde_json` implementation details other than the established
-  `RawValue` Serde token used for serializer interoperability.
+  `RawValue` and `arbitrary_precision` number Serde tokens used for
+  interoperability.
+
+## Features and `no_std`
+
+- `std` (default): enables `std::io` (the reader functions below) and the
+  `std::error::Error` impl.
+- `alloc`: the library is `#![no_std]` and needs only a global allocator. Use
+  `default-features = false, features = ["alloc"]`. `to_writer`, `Serializer`
+  and `RawValue::write_to` stay available through the
+  `blazingly_json::io::Write` shim; with `std` that path is `std::io::Write`.
+  As with `serde_json`, a `#![no_std]` crate that implements the shim trait
+  for its own type breaks if another crate in the graph enables `std`.
+- `derive`: `#[derive(JsonObject)]`. The generated code and `json!` also
+  expand in a `#![no_std]` crate.
+- `arbitrary_precision` (also without `std`): a number with a fraction or
+  exponent, `-0`, and an integer outside `i64`/`u64` are kept in `Value`,
+  `Number` and `Document` as their JSON text, exactly as written, and are
+  written back verbatim, so `to_string(&from_str::<Value>(s)?)` reproduces
+  every number token. Integers in range stay `i64`/`u64` and do not allocate.
+  `Number::from_i128`/`from_u128` and `to_value` of any `i128`/`u128`
+  succeed, `Number::as_str` returns the text, and `as_f64` is `None` for a
+  number too large for `f64`. Text numbers compare as text (`1.0 != 1.00`).
+  Numbers travel as `serde_json`'s private `$serde_json::private::Number`
+  token, so values pass to and from `serde_json` with its
+  `arbitrary_precision` feature; `serde_json`'s parser respells `-0` as `0`
+  and exponents as `e+N`, this crate does not. Typed targets (`f64`, `u64`,
+  `u128`, structs) are parsed as without the feature. Like `serde_json`'s,
+  the feature changes `deserialize_any` for every visitor: from text, floats
+  and wide integers arrive as the one-entry token map, so an untagged enum
+  with an `f64` variant no longer matches a float (an untagged `u64` variant
+  still matches in-range integers). From a `Value` (`from_value`), as from
+  `serde_json`'s `Value`, a wide integer is visited as `u128`/`i128` and a
+  float whose text is its `f64`'s shortest spelling (`1.5`, not `1.50` or
+  `1e2`) as `f64`; other text numbers are the token map. Because `-0` stays
+  a float spelled `-0` (where `serde_json`'s parser reads the integer `0`),
+  it always reaches `deserialize_any` as the token map: an internally
+  tagged or untagged enum with an `f64` or `i64` field rejects `-0` with
+  the feature on. Applications should opt in, not libraries.
+  Each text number is one allocation, so set `Limits::max_number` for
+  untrusted input.
+
+CI builds the library for `thumbv7em-none-eabihf` and
+`riscv32imac-unknown-none-elf` without `std`.
+
+## Readers and value streams
+
+- `Deserializer::into_iter` (also without `std`): whitespace-separated values
+  in one slice, with `serde_json`'s `StreamDeserializer` semantics up to the
+  first error, after which it stops.
+- `from_reader` / `from_reader_with` (`std`): read to the end, then parse
+  like `from_slice`. `Limits::max_input` bounds the bytes read.
+- `stream_from_reader` / `stream_from_reader_with` (`std`): values from a
+  reader that may never end. They give the same values, first error and
+  positions as `Deserializer::into_iter` over the same bytes, however the
+  reader splits them; `max_input` bounds each value.
+- `json_lines` / `json_lines_with` (`std`): one value per line; a bad line is
+  reported and the stream goes on.
+
+The reader functions read in 64 KiB pieces, so they do not need a
+`BufReader`. Values must own their data (`DeserializeOwned`; `Box<RawValue>`
+works).
 
 ## Dependencies and safety
 
-The runtime dependencies are `serde`, `memchr`, `itoa`, `lexical-core`, and
-`zmij`. `serde_json` is a development-only oracle for differential tests and
+The runtime dependencies are `serde` (traits only, without its `derive`
+feature), `memchr`, `itoa`, and `zmij`. Float parsing is in-crate (a
+safe Clinger and Eisel-Lemire fast path over `core`'s correctly rounded
+`FromStr`). `serde_json` is a development-only oracle for differential tests and
 benchmarks. Tokio, Hyper, and Axum are absent.
 
 `unsafe_code` is denied crate-wide. The sole exception is `raw_value.rs`,
@@ -408,6 +531,7 @@ See:
 ```text
 cargo fmt --all -- --check
 cargo test --locked --all-features --lib --tests
+cargo test --locked --manifest-path tests/ap_differential/Cargo.toml
 cargo clippy --locked --all-features --lib --tests -- -D warnings
 cargo +1.78 check --locked --all-features --lib
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features

@@ -1,9 +1,11 @@
 use crate::{Error, Map, Number};
+use core::fmt;
+use core::mem;
+use core::ops::{Index, IndexMut};
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::mem;
-use std::ops::{Index, IndexMut};
+
+use crate::prelude::*;
 
 pub use crate::raw_value::{to_raw_value, RawValue};
 
@@ -93,6 +95,14 @@ impl Value {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(value) => value.as_u64(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_u128(&self) -> Option<u128> {
+        match self {
+            Self::Number(value) => value.as_u128(),
             _ => None,
         }
     }
@@ -210,11 +220,11 @@ impl Value {
     }
 }
 
-fn decode_pointer_token(token: &str) -> std::borrow::Cow<'_, str> {
+fn decode_pointer_token(token: &str) -> Cow<'_, str> {
     if !token.as_bytes().contains(&b'~') {
-        return std::borrow::Cow::Borrowed(token);
+        return Cow::Borrowed(token);
     }
-    std::borrow::Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
+    Cow::Owned(token.replace("~1", "/").replace("~0", "~"))
 }
 
 fn parse_index(token: &str) -> Option<usize> {
@@ -231,6 +241,8 @@ pub trait ValueIndex: private::Sealed {
 }
 
 mod private {
+    use crate::prelude::*;
+
     pub trait Sealed {}
     impl Sealed for usize {}
     impl Sealed for &str {}
@@ -360,6 +372,18 @@ impl<'de> Deserialize<'de> for Value {
                 Ok(Value::from(value))
             }
 
+            fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
+                Number::from_i128(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("integer is out of range"))
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                Number::from_u128(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("integer is out of range"))
+            }
+
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
                 Number::from_f64(value)
                     .map(Value::Number)
@@ -391,6 +415,20 @@ impl<'de> Deserialize<'de> for Value {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut values = Map::new();
+                // A number kept as text arrives as serde_json's one-entry
+                // token map; any other first key starts an ordinary object.
+                #[cfg(feature = "arbitrary_precision")]
+                match map.next_key_seed(crate::number::KeyClassifier)? {
+                    None => return Ok(Value::Object(values)),
+                    Some(crate::number::KeyClass::Number) => {
+                        let number = map.next_value_seed(crate::number::NumberTextSeed)?;
+                        crate::number::finish_token_map(map)?;
+                        return Ok(Value::Number(number));
+                    }
+                    Some(crate::number::KeyClass::Map(key)) => {
+                        values.insert(key, map.next_value()?);
+                    }
+                }
                 while let Some((key, value)) = map.next_entry()? {
                     values.insert(key, value);
                 }

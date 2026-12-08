@@ -574,13 +574,15 @@ fn read_required(field: &ParsedField) -> TokenStream2 {
         FieldKind::I64 => quote!(field.signed()),
         FieldKind::Str => quote! {
             match field.string()? {
-                ::std::borrow::Cow::Borrowed(value) => ::core::result::Result::Ok(value),
-                ::std::borrow::Cow::Owned(_) => {
+                blazingly_json::__private::Cow::Borrowed(value) => ::core::result::Result::Ok(value),
+                blazingly_json::__private::Cow::Owned(_) => {
                     ::core::result::Result::Err(blazingly_json::expected_borrowed_string())
                 }
             }
         },
-        FieldKind::String => quote!(field.string().map(::std::borrow::Cow::into_owned)),
+        FieldKind::String => quote!(field
+            .string()
+            .map(blazingly_json::__private::Cow::into_owned)),
         FieldKind::CowStr => quote!(field.string()),
         FieldKind::RawJson => quote!(field.raw()),
         FieldKind::Object => {
@@ -614,8 +616,12 @@ fn recognize_extract(field: &ParsedField, string_scanner: bool) -> TokenStream2 
         FieldKind::U64 => quote!(scanner.unsigned()?),
         FieldKind::I64 => quote!(scanner.signed()?),
         FieldKind::Str => quote!(scanner.plain_string()?),
-        FieldKind::String => quote!(scanner.plain_string()?.to_owned()),
-        FieldKind::CowStr => quote!(::std::borrow::Cow::Borrowed(scanner.plain_string()?)),
+        FieldKind::String => quote!(blazingly_json::__private::ToOwned::to_owned(
+            scanner.plain_string()?
+        )),
+        FieldKind::CowStr => quote!(blazingly_json::__private::Cow::Borrowed(
+            scanner.plain_string()?
+        )),
         FieldKind::Object => {
             let ty = inner_type(field);
             if string_scanner {
@@ -915,7 +921,7 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
     }
 
     quote! {
-        fn encode_to(&self, writer: &mut Vec<u8>) -> blazingly_json::Result<()> {
+        fn encode_to(&self, writer: &mut blazingly_json::__private::Vec<u8>) -> blazingly_json::Result<()> {
             writer.push(b'{');
             let mut first = true;
             #(#stmts)*

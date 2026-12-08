@@ -5,3 +5,5 @@
 /bench-logs/
 WEAVATRIX.md
 
+/ci/nostd-smoke/target/
+/tests/ap_differential/target/

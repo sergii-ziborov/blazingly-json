@@ -1,12 +1,14 @@
 use crate::map_key::KeyDeserializer;
 use crate::{Error, Result, Value};
+use alloc::borrow::Cow;
+use alloc::collections::btree_map;
+use alloc::vec;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
     Visitor,
 };
-use std::borrow::Cow;
-use std::collections::btree_map;
-use std::vec;
+
+use crate::prelude::*;
 
 impl<'de> de::Deserializer<'de> for Value {
     type Error = Error;
@@ -15,21 +17,7 @@ impl<'de> de::Deserializer<'de> for Value {
         match self {
             Self::Null => visitor.visit_unit(),
             Self::Bool(value) => visitor.visit_bool(value),
-            Self::Number(value) if value.is_u64() => visitor.visit_u64(
-                value
-                    .as_u64()
-                    .expect("a u64 JSON number must contain a u64"),
-            ),
-            Self::Number(value) if value.is_i64() => visitor.visit_i64(
-                value
-                    .as_i64()
-                    .expect("an i64 JSON number must contain an i64"),
-            ),
-            Self::Number(value) => visitor.visit_f64(
-                value
-                    .as_f64()
-                    .expect("a JSON number must be representable as f64"),
-            ),
+            Self::Number(value) => value.visit(visitor),
             Self::String(value) => visitor.visit_string(value),
             Self::Array(values) => visit_array(values, visitor),
             Self::Object(values) => visit_object(values, visitor),
@@ -80,13 +68,11 @@ impl<'de> de::Deserializer<'de> for Value {
     }
 
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u128(unsigned(&self)?)
+        visitor.visit_u128(unsigned_u128(&self)?)
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        #[allow(clippy::cast_possible_truncation)]
-        let value = float(&self)? as f32;
-        visitor.visit_f32(value)
+        visitor.visit_f32(float32(&self)?)
     }
 
     fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -270,10 +256,42 @@ fn unsigned<T: TryFrom<u64>>(value: &Value) -> Result<T> {
     T::try_from(value).map_err(|_| Error::message("integer is out of range"))
 }
 
-fn float(value: &Value) -> Result<f64> {
-    value.as_f64().ok_or_else(|| type_error("number", value))
+fn unsigned_u128(value: &Value) -> Result<u128> {
+    value
+        .as_u128()
+        .ok_or_else(|| type_error("unsigned integer", value))
 }
 
+fn float(value: &Value) -> Result<f64> {
+    match value {
+        // Only a number kept as text (arbitrary_precision) can be too large.
+        Value::Number(number) => number
+            .as_f64()
+            .ok_or_else(|| Error::message("number is out of range")),
+        other => Err(type_error("number", other)),
+    }
+}
+
+/// Like the text parser: a number kept as text is rounded once, straight to
+/// `f32`, and a value outside the `f32` range is rejected, not infinity.
+fn float32(value: &Value) -> Result<f32> {
+    #[cfg(feature = "arbitrary_precision")]
+    if let Value::Number(number) = value {
+        if let Some(text) = number.text() {
+            return crate::float::parse_f32(text.as_bytes())
+                .filter(|&(value, consumed)| consumed == text.len() && value.is_finite())
+                .map(|(value, _)| value)
+                .ok_or_else(|| Error::message("number is out of range"));
+        }
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let narrowed = float(value)? as f32;
+    if narrowed.is_finite() {
+        Ok(narrowed)
+    } else {
+        Err(Error::message("number is out of range"))
+    }
+}
 fn type_error(expected: &str, value: &Value) -> Error {
     let actual = match value {
         Value::Null => "null",

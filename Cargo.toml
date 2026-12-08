@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "blazingly-json"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.78"
 license = "MIT"
@@ -17,26 +17,49 @@ categories = ["encoding", "parser-implementations", "web-programming"]
 
 exclude = [
     "fuzz",
+    "ci",
     "bench-simd",
-    "tests/json_test_suite/test_parsing",
+    # The JSONTestSuite fixtures stay in the repository only, so the test that
+    # reads them is excluded with them: a packaged crate must pass `cargo test`.
+    "tests/json_test_suite",
+    "tests/json_test_suite.rs",
+    # Its own crate (serde_json with arbitrary_precision), run from the repository.
+    "tests/ap_differential",
     "WEAVATRIX.md",
 ]
 
+[package.metadata.docs.rs]
+# Feature-gated API (Number::as_str, DocValue::number_text, JsonObject) is
+# documented too.
+all-features = true
+
 [features]
-default = []
+default = ["std"]
+# "std" adds std::io (readers, the std::error::Error impl) on top of "alloc".
+# Without both, the crate is #![no_std] and needs a global allocator.
+std = ["alloc", "memchr/std", "serde/std"]
+alloc = ["serde/alloc"]
 derive = ["dep:blazingly-json-derive"]
+# Keep floats, -0 and integers outside i64/u64 as their JSON text, exactly as
+# written, interoperating with serde_json's "arbitrary_precision". It changes
+# how every deserialize_any visitor sees such numbers; see the README.
+arbitrary_precision = []
 
 [dependencies]
-blazingly-json-derive = { version = "0.1.9", path = "derive", optional = true }
+# Lockstep with the derive crate: its generated code uses this crate's
+# hidden `__private` module, so each derive release matches one lib release.
+blazingly-json-derive = { version = "=0.2.0", path = "derive", optional = true }
 itoa = "1.0.18"
-lexical-core = { version = "1.0.6", default-features = false, features = ["format", "parse-floats"] }
-memchr = "2.8.3"
-serde = { version = "1.0.229", features = ["derive"] }
+memchr = { version = "2.8.3", default-features = false }
+# No "derive" feature: the library only uses the Serialize/Deserialize traits.
+# Derive macros are a dev-dependency (tests, benches, examples).
+serde = { version = "1.0.229", default-features = false }
 zmij = "1.0.23"
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
 proptest = "1.11.0"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }
 stats_alloc = "0.1.10"
 
@@ -94,6 +117,10 @@ required-features = ["derive"]
 
 [[bench]]
 name = "string_scan"
+harness = false
+
+[[bench]]
+name = "stream"
 harness = false
 
 [[bench]]

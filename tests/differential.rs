@@ -86,7 +86,17 @@ fn valid_value_corpus_matches_serde_json() {
 
         let reference_as_ours: Value =
             from_str(&serde_json::to_string(&reference).unwrap()).unwrap();
-        assert_eq!(reference_as_ours, ours, "fixture: {fixture}");
+        if cfg!(feature = "arbitrary_precision") && ours.is_f64() {
+            // A float keeps its text and text numbers compare as text, so
+            // compare the values: serde_json writes `-0` as `-0.0`.
+            assert_eq!(
+                reference_as_ours.as_f64().map(f64::to_bits),
+                ours.as_f64().map(f64::to_bits),
+                "fixture: {fixture}"
+            );
+        } else {
+            assert_eq!(reference_as_ours, ours, "fixture: {fixture}");
+        }
     }
 }
 
@@ -280,7 +290,13 @@ fn numeric_representation_matches_the_supported_serde_json_domain() {
 
     let negative_zero: Value = from_str("-0").unwrap();
     assert!(negative_zero.is_f64());
-    assert_eq!(to_string(&negative_zero).unwrap(), "-0.0");
+    // With arbitrary_precision the number keeps its text.
+    let expected = if cfg!(feature = "arbitrary_precision") {
+        "-0"
+    } else {
+        "-0.0"
+    };
+    assert_eq!(to_string(&negative_zero).unwrap(), expected);
 }
 
 #[test]
@@ -365,5 +381,61 @@ fn pretty_vec_and_string_are_identical() {
     assert_eq!(
         to_vec_pretty(&value).unwrap(),
         to_string_pretty(&value).unwrap().into_bytes()
+    );
+}
+
+#[test]
+fn every_output_sink_writes_serde_json_bytes_for_every_escape() {
+    // `to_string` writes `str` pieces into a `String`, `to_vec` into a
+    // `Vec<u8>`, `to_writer` through `io::Write`: all must agree with each
+    // other and with serde_json, including every byte below 0x80.
+    let mut strings: Vec<String> = (0_u8..0x80)
+        .map(|byte| char::from(byte).to_string())
+        .collect();
+    strings.push((0_u8..0x80).map(char::from).collect());
+    strings.push("caf\u{e9} \u{65e5}\u{672c} \u{1f600} \"q\" \\ \n\t\r\u{8}\u{c}\u{1f}".to_owned());
+    strings.push("x".repeat(40) + "\"" + &"y".repeat(9));
+    let mut map = BTreeMap::new();
+    for (index, text) in strings.iter().enumerate() {
+        map.insert(format!("k{index}\u{1}\""), text.clone());
+    }
+    let reference = serde_json::to_string(&(&strings, &map)).unwrap();
+    let as_string = to_string(&(&strings, &map)).unwrap();
+    assert_eq!(as_string, reference);
+    assert_eq!(to_vec(&(&strings, &map)).unwrap(), reference.as_bytes());
+    let mut written = Vec::new();
+    blazingly_json::to_writer(&mut written, &(&strings, &map)).unwrap();
+    assert_eq!(written, reference.as_bytes());
+    let pretty_reference = serde_json::to_string_pretty(&(&strings, &map)).unwrap();
+    assert_eq!(
+        to_string_pretty(&(&strings, &map)).unwrap(),
+        pretty_reference
+    );
+    assert_eq!(
+        to_vec_pretty(&(&strings, &map)).unwrap(),
+        pretty_reference.as_bytes()
+    );
+}
+
+#[test]
+fn struct_field_names_that_need_escaping_are_escaped() {
+    #[derive(Serialize)]
+    struct Renamed {
+        plain: u8,
+        #[serde(rename = "quote\"and\\slash\n")]
+        odd: u8,
+        last: u8,
+    }
+    let value = Renamed {
+        plain: 1,
+        odd: 2,
+        last: 3,
+    };
+    let reference = serde_json::to_string(&value).unwrap();
+    assert_eq!(to_string(&value).unwrap(), reference);
+    assert_eq!(to_vec(&value).unwrap(), reference.as_bytes());
+    assert_eq!(
+        to_string_pretty(&value).unwrap(),
+        serde_json::to_string_pretty(&value).unwrap()
     );
 }
