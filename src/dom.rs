@@ -50,6 +50,8 @@
 #![allow(clippy::cast_possible_wrap)]
 
 use crate::swar::find_string_special;
+#[cfg(target_pointer_width = "64")]
+use crate::swar::native;
 use crate::{Error, Limits, Map, Number, Result, Value};
 use core::fmt;
 use core::str;
@@ -742,22 +744,6 @@ struct Parser<'a> {
     open: bool,
 }
 
-const ONES: u64 = u64::MAX / 255;
-const HIGHS: u64 = ONES << 7;
-
-/// High bit set in each lane that may hold `"`, `\` or a control byte. Only
-/// the lowest set lane is exact (see `swar::find_string_special`).
-#[inline(always)]
-#[allow(clippy::inline_always)]
-const fn special_lanes(word: u64) -> u64 {
-    let control = word.wrapping_sub(ONES * 0x20) & !word;
-    let quote = word ^ (ONES * b'"' as u64);
-    let quote = quote.wrapping_sub(ONES) & !quote;
-    let backslash = word ^ (ONES * b'\\' as u64);
-    let backslash = backslash.wrapping_sub(ONES) & !backslash;
-    (control | quote | backslash) & HIGHS
-}
-
 /// Absolute position of the first `"`, `\` or control byte at or after `pos`.
 ///
 /// Reads whole blocks past the end of the string being scanned (the rest of
@@ -765,16 +751,17 @@ const fn special_lanes(word: u64) -> u64 {
 /// are ever scanned one at a time. The block test is a branch-free "any byte
 /// matches" fold that LLVM lowers to SSE2 compares and `pmovmskb` without
 /// any `unsafe` or `std::arch`; the exact lane is then found with SWAR.
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn scan_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
     // Most strings are short keys: one SWAR word finds their end exactly.
-    if let Some(word) = bytes.get(pos..pos + 8) {
-        let lanes = special_lanes(u64::from_le_bytes(word.try_into().unwrap_or([0; 8])));
+    if let Some(word) = bytes.get(pos..pos + native::BYTES) {
+        let lanes = native::special_lanes(native::load(word));
         if lanes != 0 {
             return Some(pos + (lanes.trailing_zeros() / 8) as usize);
         }
-        pos += 8;
+        pos += native::BYTES;
     }
     while let Some(block) = bytes.get(pos..pos + 16) {
         let block: &[u8; 16] = block.try_into().unwrap_or(&[0; 16]);
@@ -786,7 +773,16 @@ fn scan_string(bytes: &[u8], mut pos: usize) -> Option<usize> {
     find_string_special(bytes.get(pos..)?).map(|relative| pos + relative)
 }
 
+/// The same question on a 32-bit target: no SIMD to fold a block with and a
+/// four-byte word, so one SWAR loop (see [`crate::swar`]).
+#[cfg(not(target_pointer_width = "64"))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn scan_string(bytes: &[u8], pos: usize) -> Option<usize> {
+    find_string_special(bytes.get(pos..)?).map(|relative| pos + relative)
+}
 // Bitwise, not lazy, operators: the fold must stay branch-free to vectorize.
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 #[allow(clippy::inline_always, clippy::needless_bitwise_bool)]
 fn any_special(block: &[u8; 16]) -> bool {
@@ -797,6 +793,7 @@ fn any_special(block: &[u8; 16]) -> bool {
     found != 0
 }
 /// All eight bytes are ASCII digits.
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 #[allow(clippy::inline_always)]
 const fn eight_digits(word: u64) -> bool {
@@ -806,12 +803,31 @@ const fn eight_digits(word: u64) -> bool {
 }
 
 /// Value of eight ASCII digits, first byte most significant.
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 #[allow(clippy::inline_always)]
 const fn parse_eight(word: u64) -> u64 {
     let word = (word & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(2561) >> 8;
     let word = (word & 0x00FF_00FF_00FF_00FF).wrapping_mul(6_553_601) >> 16;
     (word & 0x0000_FFFF_0000_FFFF).wrapping_mul(42_949_672_960_001) >> 32
+}
+
+/// All four bytes are ASCII digits: the 32-bit targets' step, as `eight_digits`
+/// is the 64-bit ones'. Always compiled so the host tests check it.
+#[cfg_attr(target_pointer_width = "64", allow(dead_code))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+const fn four_digits(word: u32) -> bool {
+    ((word & 0xF0F0_F0F0) | (((word.wrapping_add(0x0606_0606)) & 0xF0F0_F0F0) >> 4)) == 0x3333_3333
+}
+
+/// Value of four ASCII digits, first byte most significant.
+#[cfg_attr(target_pointer_width = "64", allow(dead_code))]
+#[inline(always)]
+#[allow(clippy::inline_always)]
+const fn parse_four(word: u32) -> u32 {
+    let word = (word & 0x0F0F_0F0F).wrapping_mul(2561) >> 8;
+    (word & 0x00FF_00FF).wrapping_mul(6_553_601) >> 16
 }
 
 /// The value of a run of ASCII digits, or `None` when it overflows `u64`.
@@ -827,6 +843,7 @@ fn wide_magnitude(digits: &[u8]) -> Option<u64> {
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn accumulate_digits(bytes: &[u8], mut index: usize, value: &mut u64) -> usize {
+    #[cfg(target_pointer_width = "64")]
     while let Some(chunk) = bytes.get(index..index + 8) {
         let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
         if !eight_digits(word) {
@@ -836,6 +853,17 @@ fn accumulate_digits(bytes: &[u8], mut index: usize, value: &mut u64) -> usize {
             .wrapping_mul(100_000_000)
             .wrapping_add(parse_eight(word));
         index += 8;
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    while let Some(chunk) = bytes.get(index..index + 4) {
+        let word = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
+        if !four_digits(word) {
+            break;
+        }
+        *value = value
+            .wrapping_mul(10_000)
+            .wrapping_add(u64::from(parse_four(word)));
+        index += 4;
     }
     while let Some(&digit @ b'0'..=b'9') = bytes.get(index) {
         *value = value.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'));
@@ -862,14 +890,15 @@ const HEX: [u8; 256] = {
 };
 
 /// Exact offset of the first special byte in a block known to hold one.
+#[cfg(target_pointer_width = "64")]
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn locate_special(block: &[u8; 16]) -> usize {
-    let low = special_lanes(u64::from_le_bytes(block[..8].try_into().unwrap_or([0; 8])));
+    let low = native::special_lanes(native::load(&block[..8]));
     if low != 0 {
         return (low.trailing_zeros() / 8) as usize;
     }
-    let high = special_lanes(u64::from_le_bytes(block[8..].try_into().unwrap_or([0; 8])));
+    let high = native::special_lanes(native::load(&block[8..]));
     8 + (high.trailing_zeros() / 8) as usize
 }
 
@@ -1497,9 +1526,63 @@ impl Parser<'_> {
             .ok_or_else(|| self.error_at("invalid number", start))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_digit_step_matches_the_scalar_definition() {
+        // The 32-bit targets' digit step runs on no 64-bit host, so it is
+        // checked against the plain definition here: every four-digit group,
+        // and every four-byte word the classifier could be handed (one byte
+        // varied over all values, the rest digits, and the other way round).
+        for value in 0..10_000_u32 {
+            let text = [
+                b'0' + (value / 1000) as u8,
+                b'0' + (value / 100 % 10) as u8,
+                b'0' + (value / 10 % 10) as u8,
+                b'0' + (value % 10) as u8,
+            ];
+            let word = u32::from_le_bytes(text);
+            assert!(four_digits(word), "{value}");
+            assert_eq!(parse_four(word), value, "{value}");
+        }
+        for lane in 0..4 {
+            for byte in 0..=u8::MAX {
+                for fill in [b'0', b'5', b'9', b'/', b':', 0, 0xff] {
+                    let mut text = [fill; 4];
+                    text[lane] = byte;
+                    let digits = text.iter().all(u8::is_ascii_digit);
+                    assert_eq!(four_digits(u32::from_le_bytes(text)), digits, "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_digit_runs_agree_with_the_scalar_fold() {
+        // `accumulate_digits` takes the word-wide steps of the target (eight
+        // digits, or four) and then single digits; any length must give the
+        // plain fold.
+        for length in 0..=24_usize {
+            for start in 0..3_usize {
+                let text: Vec<u8> = (0..start + length)
+                    .map(|index| b'0' + (index * 7 % 10) as u8)
+                    .collect();
+                let mut expected = 0_u64;
+                for &digit in &text[start..] {
+                    expected = expected
+                        .wrapping_mul(10)
+                        .wrapping_add(u64::from(digit - b'0'));
+                }
+                let mut value = 0;
+                let end = accumulate_digits(&text, start, &mut value);
+                assert_eq!(end, text.len());
+                assert_eq!(value, expected, "{length} digits at {start}");
+            }
+        }
+    }
 
     fn same_as_value(text: &str) {
         let expected = crate::from_str::<Value>(text);
