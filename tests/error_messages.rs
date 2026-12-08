@@ -10,6 +10,7 @@
 //! in `errors.rs`; here every type goes through `deserialize_any`, so the
 //! visitor's own default error is what is compared.
 
+#![cfg(not(blazingly_json_compact_errors))]
 #![allow(clippy::zero_sized_map_values)]
 // Some of the helpers are only used by tests that `arbitrary_precision` turns off.
 #![cfg_attr(feature = "arbitrary_precision", allow(dead_code, unused_imports))]

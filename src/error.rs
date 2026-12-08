@@ -322,8 +322,10 @@ impl std::error::Error for Error {
 ///
 /// It is `serde_json`'s wording: floats are written with zmij, like this crate
 /// writes them, and the unit value is `null`, as the data is always JSON.
+#[cfg(not(blazingly_json_compact_errors))]
 struct JsonUnexpected<'a>(serde::de::Unexpected<'a>);
 
+#[cfg(not(blazingly_json_compact_errors))]
 impl fmt::Display for JsonUnexpected<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         use serde::de::Unexpected as U;
@@ -385,6 +387,7 @@ pub(crate) fn concat(parts: &[&str]) -> String {
     text
 }
 
+#[cfg(not(blazingly_json_compact_errors))]
 impl Error {
     /// `invalid type`/`invalid value` messages: one out-of-line copy for both.
     #[cold]
@@ -407,6 +410,7 @@ impl Error {
     }
 }
 
+#[cfg(not(blazingly_json_compact_errors))]
 impl serde::de::Error for Error {
     #[cold]
     fn custom<T: fmt::Display>(message: T) -> Self {
@@ -430,6 +434,7 @@ impl serde::de::Error for Error {
     }
 }
 
+#[cfg(not(blazingly_json_compact_errors))]
 impl serde::ser::Error for Error {
     #[cold]
     fn custom<T: fmt::Display>(message: T) -> Self {
@@ -437,6 +442,77 @@ impl serde::ser::Error for Error {
     }
 }
 
+// Compact messages (`--cfg blazingly_json_compact_errors`, set by the
+// application): nothing is formatted through `core::fmt`, so none of its
+// float, `Debug` and Unicode-table code is linked on behalf of errors. The
+// category, line, column and offset are unchanged; field and variant names are
+// kept, the values and the "expected" lists are dropped.
+#[cfg(blazingly_json_compact_errors)]
+impl serde::de::Error for Error {
+    #[cold]
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        let _ = message;
+        Self::message("invalid data")
+    }
+
+    #[cold]
+    fn invalid_type(
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        let _ = expected;
+        Self::message(concat(&["invalid type: ", unexpected_kind(&unexpected)]))
+    }
+
+    #[cold]
+    fn invalid_value(
+        unexpected: serde::de::Unexpected<'_>,
+        expected: &dyn serde::de::Expected,
+    ) -> Self {
+        let _ = expected;
+        Self::message(concat(&["invalid value: ", unexpected_kind(&unexpected)]))
+    }
+
+    #[cold]
+    fn invalid_length(length: usize, expected: &dyn serde::de::Expected) -> Self {
+        let _ = expected;
+        Self::message(concat(&[
+            "invalid length ",
+            itoa::Buffer::new().format(length),
+        ]))
+    }
+
+    #[cold]
+    fn unknown_variant(variant: &str, expected: &'static [&'static str]) -> Self {
+        let _ = expected;
+        Self::message(concat(&["unknown variant `", variant, "`"]))
+    }
+
+    #[cold]
+    fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
+        let _ = expected;
+        Self::message(concat(&["unknown field `", field, "`"]))
+    }
+
+    #[cold]
+    fn missing_field(field: &'static str) -> Self {
+        Self::message(concat(&["missing field `", field, "`"]))
+    }
+
+    #[cold]
+    fn duplicate_field(field: &'static str) -> Self {
+        Self::message(concat(&["duplicate field `", field, "`"]))
+    }
+}
+
+#[cfg(blazingly_json_compact_errors)]
+impl serde::ser::Error for Error {
+    #[cold]
+    fn custom<T: fmt::Display>(message: T) -> Self {
+        let _ = message;
+        Self::message("invalid data")
+    }
+}
 impl From<io::Error> for Error {
     #[cold]
     fn from(error: io::Error) -> Self {

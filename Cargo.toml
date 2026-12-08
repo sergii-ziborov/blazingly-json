@@ -102,6 +102,8 @@ harness = false
 
 [lints.rust]
 unsafe_code = "deny"
+# Set by an application, never by a library: see "Embedded" in the README.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(blazingly_json_compact_errors)'] }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
