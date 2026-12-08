@@ -15,15 +15,16 @@
 //! [`crate::from_str`]`::<Value>`: a document parses exactly when `Value` does,
 //! and [`Document::to_value`] returns the equal `Value`.
 //!
-//! With the `arbitrary_precision` feature that still holds: a number that
-//! `Value` keeps as text (one with a fraction or exponent, `-0`, or an integer
-//! outside `i64`/`u64`) is stored as a node pointing at its text in the
-//! input, so it costs no allocation and is serialized back verbatim.
-//! Integers in range stay `u64`/`i64` nodes. `DocValue::number_text`
-//! (feature only) returns the text; [`DocValue::as_f64`] converts it on each call (`None`
-//! when it is too large for `f64`), [`DocValue::as_number`] copies it into a
-//! [`Number`], and [`DocValue::as_u64`]/[`DocValue::as_i64`] are `None` for
-//! it. Without the feature such integers are rejected, as by `Value`.
+//! An integer outside `i64`/`u64` is not rounded: it is stored as a node
+//! pointing at its digits in the input, so it costs no allocation and is
+//! serialized back exactly, as `Value` keeps it. With the `arbitrary_precision`
+//! feature a number with a fraction or exponent, and `-0`, are stored that way
+//! too and serialized back verbatim. Integers in range stay `u64`/`i64` nodes.
+//! [`DocValue::number_text`] returns the text; [`DocValue::as_i128`] and
+//! [`DocValue::as_u128`] read an integer that fits 128 bits,
+//! [`DocValue::as_f64`] converts it on each call (`None` when it is too large
+//! for `f64`), [`DocValue::as_number`] copies it into a [`Number`], and
+//! [`DocValue::as_u64`]/[`DocValue::as_i64`] are `None` for it.
 //!
 //! ```
 //! use blazingly_json::Document;
@@ -61,10 +62,9 @@ enum Node {
     U64(u64),
     I64(i64),
     F64(f64),
-    /// A number kept as its text, `source[start..start + len]`
-    /// (`arbitrary_precision`): a float, `-0`, or an integer outside
-    /// `i64`/`u64`.
-    #[cfg(feature = "arbitrary_precision")]
+    /// A number kept as its text, `source[start..start + len]`: an integer
+    /// outside `i64`/`u64` and, with `arbitrary_precision`, also a float or
+    /// `-0`.
     Num {
         start: u32,
         len: u32,
@@ -225,7 +225,6 @@ impl<'a> Document<'a> {
         }
     }
 
-    #[cfg(feature = "arbitrary_precision")]
     #[inline]
     fn num_text(&self, node: Node) -> &str {
         match node {
@@ -274,12 +273,10 @@ impl<'d> DocValue<'d> {
 
     #[must_use]
     pub fn is_number(&self) -> bool {
-        match self.node() {
-            Node::U64(_) | Node::I64(_) | Node::F64(_) => true,
-            #[cfg(feature = "arbitrary_precision")]
-            Node::Num { .. } => true,
-            _ => false,
-        }
+        matches!(
+            self.node(),
+            Node::U64(_) | Node::I64(_) | Node::F64(_) | Node::Num { .. }
+        )
     }
 
     #[must_use]
@@ -307,14 +304,13 @@ impl<'d> DocValue<'d> {
     }
 
     /// The number, with the same integer/float classification as [`Value`].
-    /// With `arbitrary_precision`, a number kept as text is copied out.
+    /// A number kept as text is copied out.
     #[must_use]
     pub fn as_number(&self) -> Option<Number> {
         match self.node() {
             Node::U64(value) => Some(Number::from(value)),
             Node::I64(value) => Some(Number::from(value)),
             Node::F64(value) => Number::from_f64(value),
-            #[cfg(feature = "arbitrary_precision")]
             node @ Node::Num { .. } => Some(Number::from_valid_text(Cow::Borrowed(
                 self.doc.num_text(node),
             ))),
@@ -322,10 +318,10 @@ impl<'d> DocValue<'d> {
         }
     }
 
-    /// The text of a number kept as text (`arbitrary_precision`): a float,
-    /// `-0`, or an integer outside `i64`/`u64`, exactly as written. `None`
-    /// for every other value, including integers in range.
-    #[cfg(feature = "arbitrary_precision")]
+    /// The text of a number the document keeps as text, exactly as written:
+    /// in every build an integer outside `i64`/`u64`, and with
+    /// `arbitrary_precision` also a float or `-0`. `None` for every other
+    /// value, including integers in range.
     #[must_use]
     pub fn number_text(&self) -> Option<&'d str> {
         match self.node() {
@@ -352,6 +348,32 @@ impl<'d> DocValue<'d> {
         }
     }
 
+    /// The number as an `i128`, when it is an integer that fits; an integer
+    /// outside the 64-bit range included.
+    #[must_use]
+    pub fn as_i128(&self) -> Option<i128> {
+        match self.node() {
+            Node::U64(value) => Some(i128::from(value)),
+            Node::I64(value) => Some(i128::from(value)),
+            node @ Node::Num { .. } => crate::number::text_i128(self.doc.num_text(node)),
+            _ => None,
+        }
+    }
+
+    /// The number as a `u128`, when it is a nonnegative integer that fits; an
+    /// integer outside the 64-bit range included.
+    #[must_use]
+    pub fn as_u128(&self) -> Option<u128> {
+        match self.node() {
+            Node::U64(value) => Some(u128::from(value)),
+            Node::I64(value) => u128::try_from(value).ok(),
+            node @ Node::Num { .. } => crate::number::text_u128(self.doc.num_text(node)),
+            _ => None,
+        }
+    }
+
+    /// The number as an `f64`. A number kept as text is converted with correct
+    /// rounding on each call, and `None` when it is too large for `f64`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn as_f64(&self) -> Option<f64> {
@@ -359,7 +381,6 @@ impl<'d> DocValue<'d> {
             Node::U64(value) => Some(value as f64),
             Node::I64(value) => Some(value as f64),
             Node::F64(value) => Some(value),
-            #[cfg(feature = "arbitrary_precision")]
             node @ Node::Num { .. } => crate::number::text_f64(self.doc.num_text(node)),
             _ => None,
         }
@@ -486,7 +507,6 @@ impl Document<'_> {
             Node::U64(value) => (Value::from(value), index + 1),
             Node::I64(value) => (Value::from(value), index + 1),
             Node::F64(value) => (Value::from(value), index + 1),
-            #[cfg(feature = "arbitrary_precision")]
             node @ Node::Num { .. } => (
                 Value::Number(Number::from_valid_text(Cow::Borrowed(self.num_text(node)))),
                 index + 1,
@@ -632,7 +652,6 @@ impl Serialize for DocValue<'_> {
             Node::U64(value) => serializer.serialize_u64(value),
             Node::I64(value) => serializer.serialize_i64(value),
             Node::F64(value) => serializer.serialize_f64(value),
-            #[cfg(feature = "arbitrary_precision")]
             node @ Node::Num { .. } => {
                 crate::number::serialize_text(self.doc.num_text(node), serializer)
             }
@@ -1239,20 +1258,15 @@ impl Parser<'_> {
         }
         // Up to 19 digits cannot overflow a u64; longer runs are re-checked.
         if index - digits_start > 19 {
-            #[cfg(feature = "arbitrary_precision")]
-            {
-                let Some(value) = wide_magnitude(&bytes[digits_start..index]) else {
-                    self.push_text_number(start, index);
-                    return Ok(());
-                };
-                magnitude = value;
-            }
-            #[cfg(not(feature = "arbitrary_precision"))]
-            {
-                magnitude = self.checked_magnitude(digits_start, index)?;
-            }
+            // An integer above u64::MAX keeps its digits, as `Value` does.
+            let Some(value) = wide_magnitude(&bytes[digits_start..index]) else {
+                self.push_text_number(start, index);
+                return Ok(());
+            };
+            magnitude = value;
         }
-        // `-0` and integers below i64::MIN keep their text, as in `Value`.
+        // With the feature, `-0` and integers below i64::MIN keep their text,
+        // as in `Value`; without it `-0` is a float (below).
         #[cfg(feature = "arbitrary_precision")]
         if negative && (magnitude == 0 || magnitude > i64::MAX as u64 + 1) {
             self.push_text_number(start, index);
@@ -1266,18 +1280,13 @@ impl Parser<'_> {
         } else if magnitude <= i64::MAX as u64 + 1 {
             Node::I64((magnitude as i64).wrapping_neg())
         } else {
-            return Err(Error::data_after("integer is out of range", bytes, index));
+            // Below i64::MIN: the digits, as in `Value`.
+            self.push_text_number(start, index);
+            return Ok(());
         };
         self.nodes.push(node);
         self.pos = index;
         Ok(())
-    }
-
-    #[cfg(not(feature = "arbitrary_precision"))]
-    #[cold]
-    fn checked_magnitude(&self, from: usize, to: usize) -> Result<u64> {
-        wide_magnitude(&self.bytes[from..to])
-            .ok_or_else(|| Error::data_after("integer is out of range", self.bytes, to))
     }
 
     /// Validates the rest of a float token and keeps it as text
@@ -1318,7 +1327,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    #[cfg(feature = "arbitrary_precision")]
+    #[cold]
     fn push_text_number(&mut self, start: usize, end: usize) {
         self.nodes.push(Node::Num {
             start: start as u32,
@@ -1449,6 +1458,9 @@ mod tests {
             "-9223372036854775808",
             "-9223372036854775809",
             "123456789012345678901",
+            "340282366920938463463374607431768211456",
+            "-170141183460469231731687303715884105729",
+            "-123456789012345678901234567890123456789012345678901234567890",
             "1.5",
             "1e3",
             "1E-3",

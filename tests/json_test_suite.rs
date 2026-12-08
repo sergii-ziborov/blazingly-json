@@ -65,11 +65,16 @@ fn n_fixtures_are_rejected() {
 
 /// Implementation-defined fixtures this crate accepts as a finite JSON value.
 ///
-/// These are huge negative exponents that underflow to zero. Oversized integers
-/// and overflowing magnitudes are rejected instead of becoming infinity.
+/// These are huge negative exponents that underflow to zero, and integers
+/// outside `i64`/`u64`, which are kept exactly as their digits (since 0.2.1)
+/// instead of being rounded to a float. Overflowing magnitudes are rejected
+/// instead of becoming infinity.
 const I_ACCEPT: &[&str] = &[
     "i_number_double_huge_neg_exp.json",
     "i_number_real_underflow.json",
+    "i_number_too_big_neg_int.json",
+    "i_number_too_big_pos_int.json",
+    "i_number_very_big_negative_int.json",
 ];
 
 /// Implementation-defined fixtures this crate rejects.
@@ -78,9 +83,6 @@ const I_ACCEPT: &[&str] = &[
 /// (above the default depth of 128), and numbers that are not finite.
 const I_REJECT: &[&str] = &[
     "i_number_huge_exp.json",
-    "i_number_too_big_neg_int.json",
-    "i_number_too_big_pos_int.json",
-    "i_number_very_big_negative_int.json",
     "i_number_neg_int_huge_exp.json",
     "i_number_pos_double_huge_exp.json",
     "i_number_real_neg_overflow.json",
@@ -113,13 +115,10 @@ const I_REJECT: &[&str] = &[
 ];
 
 /// The `I_REJECT` numbers that the `arbitrary_precision` feature accepts, as
-/// `serde_json` does with its feature of that name: oversized integers and
-/// overflowing exponents are kept as text instead of being rejected.
+/// `serde_json` does with its feature of that name: overflowing exponents are
+/// kept as text instead of being rejected.
 const I_ACCEPT_WITH_ARBITRARY_PRECISION: &[&str] = &[
     "i_number_huge_exp.json",
-    "i_number_too_big_neg_int.json",
-    "i_number_too_big_pos_int.json",
-    "i_number_very_big_negative_int.json",
     "i_number_neg_int_huge_exp.json",
     "i_number_pos_double_huge_exp.json",
     "i_number_real_neg_overflow.json",

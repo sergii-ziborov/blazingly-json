@@ -263,7 +263,7 @@ fn is_integer_text(text: &str) -> bool {
 
 /// An integer token as a `u128`, when it fits. A text too long to fit is
 /// rejected by its length, without being scanned.
-fn text_u128(text: &str) -> Option<u128> {
+pub(crate) fn text_u128(text: &str) -> Option<u128> {
     if text.len() >= MAX_128_LEN {
         return None;
     }
@@ -272,7 +272,7 @@ fn text_u128(text: &str) -> Option<u128> {
 
 /// An integer token as an `i128`, when it fits. A text too long to fit is
 /// rejected by its length, without being scanned.
-fn text_i128(text: &str) -> Option<i128> {
+pub(crate) fn text_i128(text: &str) -> Option<i128> {
     if text.len() > MAX_128_LEN {
         return None;
     }

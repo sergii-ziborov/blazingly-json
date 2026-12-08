@@ -439,3 +439,150 @@ fn struct_field_names_that_need_escaping_are_escaped() {
         serde_json::to_string_pretty(&value).unwrap()
     );
 }
+
+/// Integers outside `i64`/`u64`, against `serde_json` without its
+/// `arbitrary_precision` feature (this crate's feature changes the foreign
+/// representation, see `tests/ap_differential`). Both accept them; this
+/// crate keeps the digits where `serde_json` rounds to a float.
+#[cfg(not(feature = "arbitrary_precision"))]
+mod big_integers {
+    use super::*;
+
+    const TWO_POW_64: &str = "18446744073709551616";
+    const TWO_POW_200: &str = "1606938044258990275541962092341162602522202993782792835301376";
+    const TOKEN: &str = "$serde_json::private::Number";
+
+    const IN_128: &[&str] = &[
+        "5",
+        "-9223372036854775808",
+        "18446744073709551615",
+        TWO_POW_64,
+        "-9223372036854775809",
+        "170141183460469231731687303715884105727",
+        "-170141183460469231731687303715884105728",
+        "340282366920938463463374607431768211455",
+    ];
+
+    #[test]
+    fn both_engines_accept_every_integer_token_into_value() {
+        for text in IN_128.iter().copied().chain([
+            TWO_POW_200,
+            "-1606938044258990275541962092341162602522202993782792835301376",
+        ]) {
+            assert!(from_str::<Value>(text).is_ok(), "{text}");
+            assert!(
+                serde_json::from_str::<serde_json::Value>(text).is_ok(),
+                "{text}"
+            );
+        }
+        for name in [
+            "i_number_too_big_neg_int.json",
+            "i_number_too_big_pos_int.json",
+            "i_number_very_big_negative_int.json",
+        ] {
+            let path = format!("tests/json_test_suite/test_parsing/{name}");
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(from_slice::<Value>(&bytes).is_ok(), "{name}");
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_128_bit_targets_match_serde_json() {
+        for text in IN_128.iter().copied().chain([TWO_POW_200]) {
+            assert_eq!(
+                from_str::<u128>(text).ok(),
+                serde_json::from_str::<u128>(text).ok(),
+                "{text}"
+            );
+            assert_eq!(
+                from_str::<i128>(text).ok(),
+                serde_json::from_str::<i128>(text).ok(),
+                "{text}"
+            );
+            assert_eq!(
+                from_str::<u64>(text).ok(),
+                serde_json::from_str::<u64>(text).ok(),
+                "{text}"
+            );
+            assert_eq!(
+                from_str::<i64>(text).ok(),
+                serde_json::from_str::<i64>(text).ok(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_that_fit_128_bits_serialize_identically_through_serde_json() {
+        for text in IN_128 {
+            let value: Value = from_str(text).unwrap();
+            assert_eq!(to_string(&value).unwrap(), *text);
+            assert_eq!(serde_json::to_string(&value).unwrap(), *text, "{text}");
+        }
+    }
+
+    #[test]
+    fn this_crate_keeps_the_digits_where_serde_json_rounds() {
+        let ours: Value = from_str(TWO_POW_64).unwrap();
+        let theirs: serde_json::Value = serde_json::from_str(TWO_POW_64).unwrap();
+        assert!(!ours.is_f64());
+        assert_eq!(ours.as_u128(), Some(1 << 64));
+        assert!(theirs.is_f64());
+        assert_eq!(theirs.as_f64(), Some(18_446_744_073_709_551_616.0));
+        assert_eq!(to_string(&ours).unwrap(), TWO_POW_64);
+    }
+
+    #[test]
+    fn this_crate_gives_a_foreign_value_the_token_object() {
+        // `serde_json::Value` without its feature has no way to hold the
+        // integer, so it gets the one-entry token map, which reads back.
+        let ours: serde_json::Value = from_str(TWO_POW_64).unwrap();
+        assert_eq!(ours, serde_json::json!({ TOKEN: TWO_POW_64 }));
+        let back: Value = from_str(&ours.to_string()).unwrap();
+        assert_eq!(to_string(&back).unwrap(), TWO_POW_64);
+    }
+
+    #[test]
+    fn an_untagged_i64_or_f64_enum_does_not_match_a_wide_integer() {
+        #[derive(Debug, Deserialize)]
+        #[serde(untagged)]
+        #[allow(dead_code)]
+        enum Either {
+            I(i64),
+            F(f64),
+        }
+        // serde_json rounds to the float; this crate fails, as it did in
+        // 0.2.0, instead of rounding without being asked.
+        assert!(matches!(
+            serde_json::from_str::<Either>(TWO_POW_64),
+            Ok(Either::F(_))
+        ));
+        assert!(from_str::<Either>(TWO_POW_64).is_err());
+        // In range, both agree.
+        assert!(matches!(from_str::<Either>("-5"), Ok(Either::I(-5))));
+    }
+
+    #[test]
+    fn foreign_to_value_is_limited_but_the_token_round_trips() {
+        let fits: Value = from_str(TWO_POW_64).unwrap();
+        // serde_json's own Number cannot hold 65 bits without its feature.
+        assert!(serde_json::to_value(&fits).is_err());
+        let huge: Value = from_str(TWO_POW_200).unwrap();
+        let foreign = serde_json::to_value(&huge).unwrap();
+        assert_eq!(foreign, serde_json::json!({ TOKEN: TWO_POW_200 }));
+        assert_eq!(from_str::<Value>(&foreign.to_string()).unwrap(), huge);
+    }
+
+    #[test]
+    fn as_f64_is_the_correctly_rounded_parse() {
+        // Checked against core's parser, not serde_json's default float path.
+        for text in [TWO_POW_64, "-9223372036854775809", TWO_POW_200] {
+            let value: Value = from_str(text).unwrap();
+            assert_eq!(value.as_f64(), Some(text.parse::<f64>().unwrap()), "{text}");
+        }
+    }
+}

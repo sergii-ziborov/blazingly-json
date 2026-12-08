@@ -1,4 +1,4 @@
-﻿//! `#![no_std]` user crate. It deliberately imports no `alloc` items: the
+//! `#![no_std]` user crate. It deliberately imports no `alloc` items: the
 //! derive and `json!` expansions must name every allocating type through
 //! `blazingly_json::__private`.
 #![no_std]
@@ -25,5 +25,8 @@ pub fn roundtrip(input: &str) -> Option<alloc::vec::Vec<u8>> {
     blazingly_json::append_to_vec(&mut out, &value).ok()?;
     let parsed: blazingly_json::Value = blazingly_json::from_str("[1,2,3]").ok()?;
     blazingly_json::append_to_vec(&mut out, &parsed).ok()?;
+    // An integer outside i64/u64 is kept exactly, without std.
+    let wide: blazingly_json::Value = blazingly_json::from_str("[18446744073709551616]").ok()?;
+    blazingly_json::append_to_vec(&mut out, &wide).ok()?;
     Some(out)
 }

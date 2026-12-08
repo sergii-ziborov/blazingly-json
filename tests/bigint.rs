@@ -9,7 +9,6 @@ use blazingly_json::{from_str, from_value, to_string, to_value, ErrorCategory, N
 use serde::de::IntoDeserializer;
 use serde::Deserialize;
 
-#[cfg(not(feature = "arbitrary_precision"))]
 const U64_MAX_PLUS_ONE: &str = "18446744073709551616";
 const I64_MIN_MINUS_ONE: &str = "-9223372036854775809";
 
@@ -137,28 +136,23 @@ fn number_from_str_accepts_exactly_one_json_number() {
     }
 }
 
-#[cfg(not(feature = "arbitrary_precision"))]
+/// Since 0.2.1 an integer outside `i64`/`u64` is not an error: it is kept
+/// exactly, wherever it appears.
 #[test]
-fn oversized_integers_are_a_located_data_error() {
+fn oversized_integers_are_kept_exactly() {
     for text in [U64_MAX_PLUS_ONE, I64_MIN_MINUS_ONE, "100000000000000000000"] {
-        for error in [
-            from_str::<Value>(text).unwrap_err(),
-            from_str::<Number>(text).unwrap_err(),
-            text.parse::<Number>().unwrap_err(),
+        for value in [
+            from_str::<Value>(text).unwrap(),
+            Value::Number(text.parse::<Number>().unwrap()),
+            Value::Number(from_str::<Number>(text).unwrap()),
         ] {
-            assert_eq!(error.category(), ErrorCategory::Data, "{text}");
-            assert_eq!(
-                error.to_string(),
-                format!("integer is out of range at line 1 column {}", text.len())
-            );
-            assert_eq!(error.byte_offset(), Some(text.len()));
+            assert_eq!(value.as_number().unwrap().as_str(), text);
+            assert_eq!(to_string(&value).unwrap(), text);
         }
     }
-    let nested = from_str::<Value>(&format!("[1,{U64_MAX_PLUS_ONE}]")).unwrap_err();
-    assert_eq!(nested.category(), ErrorCategory::Data);
-    assert_eq!(nested.byte_offset(), Some(3 + U64_MAX_PLUS_ONE.len()));
+    let nested: Value = from_str(&format!("[1,{U64_MAX_PLUS_ONE}]")).unwrap();
+    assert_eq!(nested[1].as_u128(), Some(1 << 64));
 }
-
 #[test]
 fn typed_128_bit_integers_are_unchanged() {
     let max = u128::MAX.to_string();

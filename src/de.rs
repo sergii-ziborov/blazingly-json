@@ -1836,38 +1836,46 @@ struct ParsedNumber<'de> {
 
 impl<'de> ParsedNumber<'de> {
     fn visit_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        // Floats, `-0` and integers outside i64/u64 keep their text, handed
-        // over borrowed in serde_json's arbitrary-precision token map.
-        #[cfg(feature = "arbitrary_precision")]
-        if self.float
-            || self.raw == "-0"
-            || (if self.negative {
-                self.checked_i64().is_none()
-            } else {
-                self.magnitude.is_none()
-            })
-        {
-            return visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(self.raw)));
-        }
         if self.float || self.raw == "-0" {
-            let value = crate::float::parse_f64(self.raw.as_bytes())
-                .filter(|&(_, consumed)| consumed == self.raw.len())
-                .map(|(value, _)| value)
-                .ok_or_else(|| Error::message("number is out of range"))?;
-            if !value.is_finite() {
-                return Err(Error::message("number is out of range"));
+            // With `arbitrary_precision`, a float and `-0` keep their text,
+            // handed over borrowed in `serde_json`'s arbitrary-precision token
+            // map.
+            #[cfg(feature = "arbitrary_precision")]
+            return visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(self.raw)));
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                let value = crate::float::parse_f64(self.raw.as_bytes())
+                    .filter(|&(_, consumed)| consumed == self.raw.len())
+                    .map(|(value, _)| value)
+                    .ok_or_else(|| Error::message("number is out of range"))?;
+                if !value.is_finite() {
+                    return Err(Error::message("number is out of range"));
+                }
+                return visitor.visit_f64(value);
             }
-            return visitor.visit_f64(value);
         }
         if self.negative {
-            self.checked_i64()
-                .ok_or_else(|| Error::message("integer is out of range"))
-                .and_then(|value| visitor.visit_i64(value))
+            match self.checked_i64() {
+                Some(value) => visitor.visit_i64(value),
+                None => self.visit_wide(visitor),
+            }
         } else {
-            self.magnitude
-                .ok_or_else(|| Error::message("integer is out of range"))
-                .and_then(|value| visitor.visit_u64(value))
+            match self.magnitude {
+                Some(value) => visitor.visit_u64(value),
+                None => self.visit_wide(visitor),
+            }
         }
+    }
+
+    /// An integer outside i64/u64 keeps its digits, in every build, handed
+    /// over borrowed in `serde_json`'s arbitrary-precision token map. (It cannot
+    /// go through `visit_u128`: serde's buffer for untagged, internally tagged
+    /// and flattened data has no 128-bit variant, and the token map survives
+    /// it.)
+    #[cold]
+    #[inline(never)]
+    fn visit_wide<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(self.raw)))
     }
 
     #[inline]
@@ -1886,7 +1894,8 @@ impl<'de> ParsedNumber<'de> {
 }
 
 /// Parses exactly one JSON number token, with no surrounding whitespace, into
-/// a [`crate::Number`] (`Number::from_str`).
+/// a [`crate::Number`] (`Number::from_str`). An integer outside i64/u64 keeps
+/// its digits.
 pub(crate) fn number_from_str(input: &str) -> Result<crate::Number> {
     let mut deserializer = Deserializer::from_str(input);
     if !matches!(input.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {

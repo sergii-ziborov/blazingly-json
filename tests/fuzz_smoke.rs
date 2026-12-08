@@ -47,6 +47,11 @@ fn public_paths_agree_on_a_small_malformed_and_valid_corpus() {
         // Inputs the fuzz targets first failed on.
         b"-0",
         b"18446744073709551616",
+        b"-9223372036854775809",
+        // 2^200 and its negation: wider than 128 bits.
+        b"1606938044258990275541962092341162602522202993782792835301376",
+        b"-1606938044258990275541962092341162602522202993782792835301376",
+        b"[1606938044258990275541962092341162602522202993782792835301376,2]",
         b"1e400",
         &[0xff, 0xfe, b'{', b'}'],
         br#"{"method":"tools/call","params":{"query":"entry points","limit":20,"include_source":true}}"#,
