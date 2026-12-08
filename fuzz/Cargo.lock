@@ -10,7 +10,7 @@ checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
 
 [[package]]
 name = "blazingly-json"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blazingly-json-derive",
  "itoa",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "blazingly-json-derive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",

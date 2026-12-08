@@ -4,7 +4,7 @@ version = 3
 
 [[package]]
 name = "blazingly-json"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blazingly-json-derive",
  "itoa",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "blazingly-json-derive"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",

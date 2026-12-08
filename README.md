@@ -388,8 +388,9 @@ if let Some((method, limit)) = recognized {
 ## Supported surface
 
 - `Value`, `Map<String, Value>`, `Number`, and `json!`; `Number` is `Clone`
-  but not `Copy` since 0.2.0, and has `as_u128`, `from_i128`, `from_u128` and
-  `FromStr` (one JSON number, no surrounding whitespace);
+  but not `Copy` since 0.2.0, and has `as_u128`/`as_i128`, `from_i128`,
+  `from_u128`, `as_str` and `FromStr` (one JSON number, no surrounding
+  whitespace); an integer of any size is kept exactly (see Big integers);
 - `Document` and `DocValue` (`dom`): a read-only tape DOM with borrowed
   views, accepting what `Value` accepts and reporting the same errors;
 - `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`,
@@ -412,10 +413,11 @@ if let Some((method, limit)) = recognized {
   is `Data`, and text decoding
   locates schema errors (missing, unknown and duplicate fields, unknown
   variants) at the same line and column as `serde_json`. Unlike `serde_json`,
-  a number too large for `f64` is `Data` for every target (an integer outside
-  `i64`/`u64` too, for `Value` and `Number`, unless `arbitrary_precision` is
-  on), and a value of the wrong type is still checked against `Limits`, so it
-  can be `Limit`;
+  a float too large for `f64` is `Data` for every target (unless
+  `arbitrary_precision` is on), an integer outside `i64`/`u64` is `Data` for a
+  typed `u64`/`i64` target but kept exactly by `Value`, `Number` and
+  `Document` (see Big integers), and a value of the wrong type is still
+  checked against `Limits`, so it can be `Limit`;
 - `Limits` applied to every parser path;
 - strict RFC 8259 parsing with recursion limits and source locations;
 - vendored JSONTestSuite `y_`/`n_` fixtures plus a locked `i_` policy;
@@ -429,6 +431,75 @@ Deliberate exclusions:
   `RawValue` and `arbitrary_precision` number Serde tokens used for
   interoperability.
 
+## Big integers
+
+An integer outside `i64`/`u64` is never rounded and never an error, in every
+build (0.2.0 rejected it unless `arbitrary_precision` was on; `serde_json`
+rounds it to an `f64`, `jiter` returns a big integer). Integers that fit 64
+bits take the same fast path as before and do not allocate.
+
+| | An integer outside `i64`/`u64` |
+|---|---|
+| `from_str`, `from_slice`, `from_reader`, streams `::<Value>`, `Number::from_str` | kept as its exact digits in the `Number` (one allocation, any length) |
+| `Document::parse` | a node that points into the input (no allocation) |
+| `as_u128`, `as_i128` (`Value`, `Number`, `DocValue`) | `Some` when it fits 128 bits, `None` otherwise |
+| `as_f64` | correctly rounded; `None` beyond `f64` (more than 309 digits) |
+| `Number::as_str`, `DocValue::number_text` | the digits |
+| `to_string`, `to_vec`, `to_writer`, pretty, `Display` | the exact digits |
+| `to_value`, `json!`, `From<i128>`, `From<u128>` | exact, for any `i128`/`u128` |
+| typed `u128`/`i128` | exact up to the type's range, `Data` beyond |
+| typed `u64`/`i64` | `Data` ("integer is out of range"), as before |
+| typed `f64`/`f32` | rounded, `Data` when it overflows |
+
+A `Number` field of a typed struct holds any JSON integer, such as a snowflake
+or a 256-bit id, and writes it back exactly:
+
+```rust
+use blazingly_json::{from_str, to_string, Number};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, Serialize)]
+struct Event {
+    id: Number,
+}
+
+let input = r#"{"id":1606938044258990275541962092341162602522202993782792835301376}"#;
+let event: Event = from_str(input)?;
+assert_eq!(event.id.as_u128(), None); // wider than 128 bits
+assert_eq!(event.id.as_str(), "1606938044258990275541962092341162602522202993782792835301376");
+assert_eq!(to_string(&event)?, input);
+# Ok::<(), blazingly_json::Error>(())
+```
+
+Setting `Limits::max_number` bounds the length of an integer from untrusted
+input: it is one allocation the size of its digits in `Value` and `Number`.
+`as_u128`/`as_i128` and serialization do not scan a text too long for 128 bits.
+
+Working with `serde_json` (without its own `arbitrary_precision` feature):
+
+- A 65 to 128 bit integer is serialized as a `u128`/`i128`, so
+  `serde_json::to_string` writes the exact digits. `serde_json::to_value`
+  cannot hold it and fails, as it does for a `u128`.
+- A wider integer is serialized as `serde_json`'s private number struct. It is
+  lossless and round-trips through any self-describing format, which a float
+  (rounds), a string (loses the number type) or an error (the value cannot be
+  logged) would not. `serde_json` writes
+  `{"$serde_json::private::Number":"..."}`, which `Value` and `Number` read
+  back as the same number, and with its `arbitrary_precision` feature it
+  writes the plain JSON number. This crate's serializers write the plain
+  digits either way.
+- `deserialize_any` hands such an integer to a visitor as that one-entry map,
+  as `serde_json` does with its feature, because `serde`'s buffer for
+  `untagged`, internally tagged and `flatten` data has no 128-bit variant and
+  the map survives it. `Value`, `Number` and typed `u128`/`i128` fields keep
+  working there; an `untagged` variant of `u64` or `f64` does not match such an
+  integer (`serde_json` matches the `f64` one by rounding it).
+  `from_str::<serde_json::Value>` of one gives the token object, where
+  `serde_json` itself would give a float.
+- Without `arbitrary_precision`, `Value` reads an object that is the token
+  alone, with one valid number as its text, as that number. Any other object
+  with the same key stays an object (`Number` accepts only the token map).
+
 ## Features and `no_std`
 
 - `std` (default): enables `std::io` (the reader functions below) and the
@@ -441,14 +512,16 @@ Deliberate exclusions:
   for its own type breaks if another crate in the graph enables `std`.
 - `derive`: `#[derive(JsonObject)]`. The generated code and `json!` also
   expand in a `#![no_std]` crate.
-- `arbitrary_precision` (also without `std`): a number with a fraction or
-  exponent, `-0`, and an integer outside `i64`/`u64` are kept in `Value`,
-  `Number` and `Document` as their JSON text, exactly as written, and are
-  written back verbatim, so `to_string(&from_str::<Value>(s)?)` reproduces
-  every number token. Integers in range stay `i64`/`u64` and do not allocate.
-  `Number::from_i128`/`from_u128` and `to_value` of any `i128`/`u128`
-  succeed, `Number::as_str` returns the text, and `as_f64` is `None` for a
-  number too large for `f64`. Text numbers compare as text (`1.0 != 1.00`).
+- `arbitrary_precision` (also without `std`): integers outside `i64`/`u64` are
+  exact in every build (see Big integers); this feature also keeps a number
+  with a fraction or exponent, and `-0`, in `Value`, `Number` and `Document` as
+  its JSON text, exactly as written, and writes it back verbatim, so
+  `to_string(&from_str::<Value>(s)?)` reproduces every number token. Integers in
+  range stay `i64`/`u64` and do not allocate. `as_f64` is `None` for a
+  number too large for `f64`, and a float too large for `f64` (`1e400`) is
+  accepted instead of being a `Data` error. Text numbers compare as text
+  (`1.0 != 1.00`). With the feature, a wide integer is always written as the
+  token, even when it fits 128 bits.
   Numbers travel as `serde_json`'s private `$serde_json::private::Number`
   token, so values pass to and from `serde_json` with its
   `arbitrary_precision` feature; `serde_json`'s parser respells `-0` as `0`
@@ -466,7 +539,8 @@ Deliberate exclusions:
   tagged or untagged enum with an `f64` or `i64` field rejects `-0` with
   the feature on. Applications should opt in, not libraries.
   Each text number is one allocation, so set `Limits::max_number` for
-  untrusted input.
+  untrusted input (without the feature this applies to integers outside
+  `i64`/`u64` only).
 
 CI builds the library for `thumbv7em-none-eabihf` and
 `riscv32imac-unknown-none-elf` without `std`.

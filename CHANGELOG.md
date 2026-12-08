@@ -1,6 +1,72 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.1 (unreleased)
+
+Big integers are a real feature: an integer outside `i64`/`u64` is read and
+written exactly in every build, not only with `arbitrary_precision`. The
+release is source-compatible with 0.2.0: nothing is removed or renamed, and
+no trait bound is added.
+
+### Added
+
+- Big integers without a feature. `from_str`, `from_slice`, `from_reader`,
+  the streams, `Number::from_str` and `Document::parse` keep an integer outside
+  `i64`/`u64` as its exact decimal digits (any length; `Limits::max_number`
+  bounds untrusted input) instead of failing with "integer is out of range".
+  `Number` holds the digits (one allocation), `Document` points into the input
+  (none). Integers that fit 64 bits take the same path as before.
+- `Number::as_u128`/`as_i128`, `Value::as_u128`/`as_i128` and the new
+  `DocValue::as_u128`/`as_i128` read an integer of up to 128 bits however it
+  is stored; `as_f64` rounds a wider one correctly (`None` beyond `f64`);
+  `Number::as_str` and `DocValue::number_text` return the digits. The last two
+  no longer need `arbitrary_precision`.
+- `From<i128>` and `From<u128>` for `Number` and `Value`, and
+  `PartialEq<i128>`/`PartialEq<u128>` for `Value`.
+- A typed `Number` field (`struct Event { id: Number }`) holds any JSON
+  integer and writes it back exactly, in every format this crate writes.
+
+### Changed
+
+- Inputs that used to fail with `integer is out of range` now succeed for
+  `Value`, `Number` and `Document`: `from_str::<Value>("18446744073709551616")`,
+  `-9223372036854775809`, `2^127 - 1`, and any wider integer. Typed `u64`/`i64`
+  targets still report the overflow, typed `u128`/`i128` are as before, and a
+  typed `f64`/`f32` rounds. `serde_json`'s `Value` rounds such an integer to an
+  `f64`; this crate does not.
+- `Number::from_i128` and `Number::from_u128` return `Some` for every value
+  (the `Option` is kept for compatibility). `to_value` and `json!` accept every
+  `i128`/`u128`, and the `Value` and `Number` visitors accept any
+  `visit_i128`/`visit_u128`.
+- A `Number` or `Value` holding a 65 to 128 bit integer serializes through
+  `serialize_u128`/`serialize_i128`, so `serde_json::to_string` writes the
+  exact digits. One wider than 128 bits is written as `serde_json`'s private
+  number struct (`{"$serde_json::private::Number":"..."}` from `serde_json`
+  without its `arbitrary_precision`, a plain number with it), which this crate
+  reads back as the same number. This crate's own serializers write the digits
+  either way. `serde_json::to_value` fails on a 65 to 128 bit integer without
+  its feature, as it does for a `u128`.
+- `deserialize_any` hands an integer outside `i64`/`u64` to a visitor as the
+  one-entry token map, as `serde_json` does with `arbitrary_precision` (and as
+  this crate already did with its feature). It cannot use `visit_u128`:
+  `serde`'s buffer for `untagged`, internally tagged and `flatten` data has no
+  128-bit variant, and the token map keeps `Value`, `Number` and typed `u128`
+  fields working there. `from_str::<serde_json::Value>` of such an integer now
+  gets that token object (it was an error). In-range integers and floats are
+  unchanged, and an `untagged` enum with a `u64` variant still matches them.
+- This crate's serializers and `to_value` treat `serde_json`'s private number
+  struct as a number in every build, not only with `arbitrary_precision`. Only
+  hand-written `Serialize` impls can name it: a `serde_json::Number` from
+  `serde_json`'s own feature is now written as a number instead of an object,
+  and a struct with that name whose text is not one JSON number is an error.
+- Without `arbitrary_precision`, `Value` reads an object that holds that token
+  alone, with one valid JSON number as its text, as the number; any other object
+  with the same key stays the object it was. `Number` accepts only the token map.
+- `Number` is 24 bytes (was 16); `Value` is still 32.
+- JSONTestSuite `i_number_too_big_neg_int`, `i_number_too_big_pos_int` and
+  `i_number_very_big_negative_int` are accepted.
+- The `arbitrary_precision` feature behaves as in 0.2.0. It now only adds floats
+  and `-0` kept as text, and the strict private-token reading.
+## 0.2.0 (2026-12-08)
 
 ### Breaking
 

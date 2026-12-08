@@ -14,8 +14,8 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(again, value);
         }
         (Err(_), Err(_)) => {}
-        // Valid JSON that a `Value` cannot hold (an integer outside
-        // i64/u64 without arbitrary_precision, a float overflowing f64).
+        // Valid JSON that a `Value` cannot hold (a float overflowing f64
+        // without arbitrary_precision).
         (Ok(_), Err(error)) if error.category() == ErrorCategory::Data => {}
         (left, right) => panic!("raw/value disagree: {left:?} vs {right:?}"),
     }

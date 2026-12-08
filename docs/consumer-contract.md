@@ -44,6 +44,10 @@ Excluded for 0.1 and added in 0.2.0: arbitrary-precision numbers (the
 `arbitrary_precision` feature) and synchronous `Read`-based parsing
 (`from_reader`, `json_lines`, `stream_from_reader`).
 
+Big integers were added in 0.2.1: an integer outside `i64`/`u64` is kept exactly
+by `Value`, `Number` and `Document` in every build, where 0.2.0 rejected it
+unless `arbitrary_precision` was on.
+
 An excluded feature is added only after a real consumer call site or a measured
 hot path justifies it.
 
