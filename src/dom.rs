@@ -98,6 +98,25 @@ enum Node {
 
 const _: () = assert!(core::mem::size_of::<Node>() == 16);
 
+/// The tape is reserved as `input.len() / NODE_ESTIMATE_DIVISOR + NODE_ESTIMATE_SLACK` nodes up
+/// front. The benchmark documents have one node per ~12 input bytes, so on a
+/// 64-bit host len/8 rarely regrows while keeping a document of a few hundred
+/// KB within one ordinary heap block, and pages that are reserved but never
+/// written cost nothing there. A 32-bit target is a microcontroller more often
+/// than not, where the reservation is real memory: len/12 is the typical
+/// density itself, and a denser document regrows (the unused part of the
+/// reservation is released after parsing either way).
+#[cfg(target_pointer_width = "64")]
+const NODE_ESTIMATE_DIVISOR: usize = 8;
+#[cfg(target_pointer_width = "64")]
+const NODE_ESTIMATE_SLACK: usize = 4;
+#[cfg(not(target_pointer_width = "64"))]
+const NODE_ESTIMATE_DIVISOR: usize = 12;
+// A small message is denser than a large document, and a regrow costs more
+// than a few spare nodes.
+#[cfg(not(target_pointer_width = "64"))]
+const NODE_ESTIMATE_SLACK: usize = 8;
+
 /// A parsed JSON document that borrows its input.
 ///
 /// See the [module documentation](self) for the layout.
@@ -169,11 +188,7 @@ impl<'a> Document<'a> {
             bytes,
             source: input,
             pos: 0,
-            // The benchmark documents have one node per ~12 input bytes, so
-            // len/8 rarely regrows while keeping a document of a few hundred
-            // KB within one ordinary heap block (no fresh pages per parse).
-            // Pages that are reserved but never written cost nothing.
-            nodes: Vec::with_capacity(bytes.len() / 8 + 4),
+            nodes: Vec::with_capacity(bytes.len() / NODE_ESTIMATE_DIVISOR + NODE_ESTIMATE_SLACK),
             strings: String::new(),
             limits,
             open: limits.max_string == usize::MAX
@@ -182,9 +197,17 @@ impl<'a> Document<'a> {
         };
         parser.parse()?;
         let strings = parser.strings;
+        let mut nodes = parser.nodes;
+        // Give back what the estimate reserved and the document did not use,
+        // when that is a real share: a `Document` is kept, and on a device
+        // without virtual memory reserved is spent. Shrinking in place is
+        // cheap; a document that fills its estimate pays nothing.
+        if nodes.capacity() - nodes.len() > nodes.len() / 8 + 16 {
+            nodes.shrink_to_fit();
+        }
         Ok(Self {
             source: input,
-            nodes: parser.nodes,
+            nodes,
             strings,
         })
     }
@@ -690,6 +713,16 @@ impl Serialize for DocValue<'_> {
 
 // ------------------------------------------------------------------ parser
 
+/// Pushes an enclosing container. The stack starts empty (a flat document
+/// never allocates it); the first nested container reserves sixteen frames.
+#[inline]
+fn push_frame(stack: &mut Vec<Frame>, frame: Frame) {
+    if stack.capacity() == 0 {
+        stack.reserve_exact(16);
+    }
+    stack.push(frame);
+}
+
 #[derive(Clone, Copy)]
 struct Frame {
     node: u32,
@@ -940,7 +973,7 @@ impl Parser<'_> {
     fn parse(&mut self) -> Result<()> {
         // The innermost open container lives in locals (registers); only the
         // enclosing ones are on `stack`. `depth == 0` means no container.
-        let mut stack: Vec<Frame> = Vec::with_capacity(32);
+        let mut stack: Vec<Frame> = Vec::new();
         let mut depth = 0_usize;
         let mut current = Frame {
             node: 0,
@@ -978,7 +1011,7 @@ impl Parser<'_> {
                     } else {
                         self.check_element(1, close)?;
                         if depth > 0 {
-                            stack.push(current);
+                            push_frame(&mut stack, current);
                         }
                         depth += 1;
                         current = Frame {
