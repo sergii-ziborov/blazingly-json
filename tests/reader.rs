@@ -173,14 +173,7 @@ fn from_reader_matches_serde_json_categories() {
                     serde_json::error::Category::Data => ErrorCategory::Data,
                     serde_json::error::Category::Io => ErrorCategory::Io,
                 };
-                // Truncated scalars and strings are Syntax here, Eof in
-                // serde_json (design finding 0.1).
-                let known_gap =
-                    ours.category() == ErrorCategory::Syntax && theirs == ErrorCategory::Eof;
-                assert!(
-                    ours.category() == theirs || known_gap,
-                    "{input:?}: {ours} vs {theirs:?}"
-                );
+                assert_eq!(ours.category(), theirs, "{input:?}: {ours} vs {theirs:?}");
             }
             (ours, theirs) => panic!("{input:?}: ours {ours:?}, serde_json {theirs:?}"),
         }
@@ -469,11 +462,21 @@ fn json_lines_stop_at_invalid_utf8() {
         assert_eq!(error.byte_offset(), Some(14));
         assert!(lines.next().is_none());
     }
-    // A sequence cut off by the end of input.
+    // A sequence cut off by the end of input ends the last line inside a
+    // string: a truncated value, located at the end of the input.
     let mut lines = json_lines::<_, Value>(Chunked::new(b"1\n\"\xe2\x82", 1));
     assert!(lines.next().unwrap().is_ok());
     let error = lines.next().unwrap().unwrap_err();
-    assert_eq!((error.line(), error.column()), (2, 2));
+    assert_eq!(error.category(), ErrorCategory::Eof);
+    assert_eq!((error.line(), error.column()), (2, 4));
+    assert_eq!(error.byte_offset(), Some(5));
+    assert!(lines.next().is_none());
+    // After a complete value it is still invalid UTF-8.
+    let mut lines = json_lines::<_, Value>(Chunked::new(b"1\n\"x\" \xe2\x82", 1));
+    assert!(lines.next().unwrap().is_ok());
+    let error = lines.next().unwrap().unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Syntax);
+    assert_eq!((error.line(), error.column()), (2, 5));
 }
 
 #[test]
@@ -709,12 +712,8 @@ fn reader_stream_matches_serde_json_stream_from_reader() {
                     assert_eq!(line, their_line, "{input:?}");
                     assert_eq!(offset, their_offset, "{input:?}");
                     if *their_category == ErrorCategory::Eof {
-                        // Design finding 0.1: truncation is partly Syntax here,
-                        // and an end-of-input column is one past serde_json's.
-                        assert!(
-                            matches!(category, ErrorCategory::Syntax | ErrorCategory::Eof),
-                            "{input:?}"
-                        );
+                        // An end-of-input column is one past serde_json's.
+                        assert_eq!(*category, ErrorCategory::Eof, "{input:?}");
                     } else {
                         assert_eq!(
                             (category, column),
@@ -792,11 +791,7 @@ fn reader_stream_prefixes_match_the_slice_stream() {
         let actual = reader_steps(Chunked::new(prefix, 1));
         assert_eq!(actual, expected, "{:?}", &document[..end]);
         if let Some(Step::Error(category, ..)) = actual.last() {
-            assert!(
-                matches!(category, ErrorCategory::Syntax | ErrorCategory::Eof),
-                "{:?}",
-                &document[..end]
-            );
+            assert_eq!(*category, ErrorCategory::Eof, "{:?}", &document[..end]);
         }
     }
 }
@@ -900,7 +895,6 @@ fn reader_stream_stops_at_invalid_utf8() {
         (b"[1]\xff", 1, 3),
         (b"[1]\n \xff", 1, 5),
         (b"[1] [2, \xff]", 1, 8),
-        (b"[1] \"\xe2\x82", 1, 5),
     ] {
         for chunk in [1, 4096] {
             let mut stream = stream_from_reader::<_, Value>(Chunked::new(input, chunk));
@@ -912,6 +906,18 @@ fn reader_stream_stops_at_invalid_utf8() {
             assert_eq!(error.byte_offset(), Some(offset), "{input:?}");
             assert!(stream.next().is_none());
         }
+    }
+    // A string cut off inside a character is a truncated value (`Eof`), located
+    // at the end of the input like the slice entry points do.
+    let input = b"[1] \"\xe2\x82";
+    for chunk in [1, 4096] {
+        let mut stream = stream_from_reader::<_, Value>(Chunked::new(input, chunk));
+        assert!(stream.next().unwrap().is_ok());
+        let error = stream.next().unwrap().unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Eof);
+        assert_eq!(error.byte_offset(), Some(input.len()));
+        assert_eq!((error.line(), error.column()), (1, input.len() + 1));
+        assert!(stream.next().is_none());
     }
 }
 

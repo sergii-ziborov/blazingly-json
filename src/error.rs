@@ -17,6 +17,12 @@ pub enum ErrorCategory {
     /// [`Self::Syntax`] and input that ends early is [`Self::Eof`].
     Data,
     /// The input ended before a complete value.
+    ///
+    /// Every proper prefix of a valid document that is not a complete value
+    /// itself is `Eof`, wherever it is cut (inside a string, an escape, a
+    /// number or a literal too), and the error is located at the end of the
+    /// input. Input that no continuation can make valid is
+    /// [`Self::Syntax`], even when it is also short.
     Eof,
     /// A configured resource limit was exceeded.
     Limit,
@@ -145,6 +151,31 @@ impl Error {
             if let ErrorKind::Message(message) = &mut self.inner.kind {
                 let message = core::mem::take(message);
                 return Self::located_after(self.inner.category, message, input, index);
+            }
+        }
+        self
+    }
+
+    /// Moves an `Eof` error to the end of `input`. Other errors are kept.
+    pub(crate) fn moved_to_end(mut self, input: &[u8]) -> Self {
+        if self.inner.category == ErrorCategory::Eof {
+            if let ErrorKind::Message(message) = &mut self.inner.kind {
+                let message = core::mem::take(message);
+                return Self::eof(message, input, input.len());
+            }
+        }
+        self
+    }
+
+    /// Moves an `Eof` error located at the end of some text past `extra`
+    /// more bytes that end the same line (the cut-off character a reader
+    /// stopped in). Other errors are kept.
+    #[cfg(feature = "std")]
+    pub(crate) fn eof_past(mut self, extra: usize) -> Self {
+        if self.inner.category == ErrorCategory::Eof {
+            if let Some(offset) = &mut self.inner.offset {
+                *offset += extra;
+                self.inner.column += extra;
             }
         }
         self
@@ -299,6 +330,38 @@ impl From<Error> for io::Error {
             ErrorKind::Message(message) => Self::new(io::ErrorKind::InvalidData, message),
         }
     }
+}
+
+/// Whether `rest` is a proper prefix of `token`, that is, the input ended
+/// inside the token.
+pub(crate) fn cut_short(rest: &[u8], token: &[u8]) -> bool {
+    rest.len() < token.len() && token.starts_with(rest)
+}
+
+/// The error for `input`, which is not valid UTF-8 (`err` says where).
+///
+/// Input that ends inside a multi-byte character is a truncated document
+/// like any other, so the text before the character is parsed with `parse`:
+/// when that ends early the error is `Eof` at the end of the input, and when
+/// it fails for another reason that error is reported. Only a complete value
+/// followed by a cut-off character, or an invalid sequence, is the syntax
+/// error "input is not valid UTF-8" at the first bad byte.
+#[cold]
+#[inline(never)]
+pub(crate) fn invalid_utf8<'a, T>(
+    input: &'a [u8],
+    err: core::str::Utf8Error,
+    parse: impl FnOnce(&'a str) -> Result<T>,
+) -> Error {
+    let valid = err.valid_up_to();
+    if err.error_len().is_none() {
+        if let Ok(prefix) = core::str::from_utf8(&input[..valid]) {
+            if let Err(error) = parse(prefix) {
+                return error.moved_to_end(input);
+            }
+        }
+    }
+    Error::syntax("input is not valid UTF-8", input, valid)
 }
 
 /// Result alias used by this crate.

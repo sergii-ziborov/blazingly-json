@@ -284,12 +284,14 @@ fn wrong_type_is_located_at_the_start_of_the_value() {
 
 #[test]
 fn malformed_input_stays_syntax_and_early_end_stays_eof() {
-    for input in ["x", "tru", "{1:2}", "[1,]", "-", "\"a", "[1 2]", "01"] {
+    for input in ["x", "{1:2}", "[1,]", "[1 2]", "01"] {
         let ours = from_str::<Value>(input).unwrap_err().category();
-        assert!(
-            matches!(ours, ErrorCategory::Syntax | ErrorCategory::Eof),
-            "{input}: {ours:?}"
-        );
+        assert_eq!(ours, ErrorCategory::Syntax, "{input}");
+    }
+    // Input that ends early is Eof, wherever it ends (see tests/truncation.rs).
+    for input in ["tru", "-", "\"a", "[1 ", "{\"a\"", "1.", "1e+", "\"\\u12"] {
+        let ours = from_str::<Value>(input).unwrap_err().category();
+        assert_eq!(ours, ErrorCategory::Eof, "{input}");
     }
     // A scalar that is malformed is never reported as a type mismatch.
     for input in [
@@ -314,6 +316,19 @@ fn malformed_input_stays_syntax_and_early_end_stays_eof() {
     same_category::<Vec<u8>>("[1,]");
     same_category::<Vec<u8>>("[");
     same_category::<Vec<u8>>("[1,");
+    same_category::<Vec<u8>>("[1");
+    same_category::<Vec<u8>>("[1 ");
+    same_category::<Vec<u8>>("[1.");
+    same_category::<String>("\"a");
+    same_category::<String>("\"a\\");
+    same_category::<String>("\"\\u12");
+    same_category::<bool>("tru");
+    same_category::<()>("nul");
+    same_category::<f64>("1e");
+    same_category::<f64>("-");
+    same_category::<One>("{");
+    same_category::<One>("{\"a\"");
+    same_category::<One>("{\"a\":1");
     same_category::<One>("{\"a\":");
     same_category::<String>("");
     same_category::<u64>("");

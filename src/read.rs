@@ -237,6 +237,26 @@ fn read_error(error: io::Error, failed: &mut bool) -> Error {
     Error::from(error)
 }
 
+/// The error for a line that runs into invalid UTF-8: `line` is the valid text
+/// read so far, `tail` starts at the bad sequence. A line cut off inside a
+/// character at the end of the input is a truncated value like any other.
+#[cold]
+fn invalid_line<T: DeserializeOwned>(line: &[u8], tail: &[u8], limits: Limits) -> Error {
+    let cut_off = core::str::from_utf8(tail)
+        .err()
+        .is_some_and(|err| err.valid_up_to() == 0 && err.error_len().is_none());
+    if cut_off {
+        let mut bytes = line.to_vec();
+        bytes.extend_from_slice(tail);
+        if let Err(err) = core::str::from_utf8(&bytes) {
+            return crate::error::invalid_utf8(&bytes, err, |text| {
+                from_str_with::<T>(text, limits)
+            });
+        }
+    }
+    Error::syntax(INVALID_UTF8, line, line.len())
+}
+
 /// Reads [JSON Lines](https://jsonlines.org/): one JSON value per line.
 ///
 /// See [`JsonLines`].
@@ -349,7 +369,7 @@ impl<R: Read, T: DeserializeOwned> Iterator for JsonLines<R, T> {
                     return Some(Err(self.line_error(error, start)));
                 }
                 if self.input.invalid {
-                    let error = Error::syntax(INVALID_UTF8, rest, rest.len());
+                    let error = invalid_line::<T>(rest, &self.input.rest, self.limits);
                     return Some(Err(self.line_error(error, start)));
                 }
                 if !self.input.eof {
@@ -511,6 +531,13 @@ impl<R, T> ReaderStream<R, T> {
     /// Ends the stream with an error located relative to `text[start..]`.
     fn fail_at(&mut self, error: Error, start: usize) -> Error {
         self.failed = true;
+        // Input that ends inside a character: the value was cut short, and
+        // the end of the input is past the bytes of that character.
+        let error = if self.input.invalid && self.input.eof {
+            error.eof_past(self.input.rest.len())
+        } else {
+            error
+        };
         self.input.rebase(error, start)
     }
 

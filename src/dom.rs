@@ -121,9 +121,12 @@ impl<'a> Document<'a> {
     ///
     /// As [`Self::parse_slice`], plus limit violations.
     pub fn parse_slice_with(input: &'a [u8], limits: Limits) -> Result<Self> {
-        let input = str::from_utf8(input)
-            .map_err(|err| Error::syntax("input is not valid UTF-8", input, err.valid_up_to()))?;
-        Self::parse_with(input, limits)
+        match str::from_utf8(input) {
+            Ok(text) => Self::parse_with(text, limits),
+            Err(err) => Err(crate::error::invalid_utf8(input, err, |text| {
+                Self::parse_with(text, limits)
+            })),
+        }
     }
 
     /// [`Self::parse`] with explicit limits.
@@ -728,21 +731,48 @@ impl Parser<'_> {
     #[cold]
     #[inline(never)]
     fn error(&self, message: &'static str) -> Error {
-        Error::syntax(message, self.bytes, self.pos)
+        self.error_at(message, self.pos)
     }
 
-    /// Only a missing value is an end-of-input error; a missing `,`, `:`,
-    /// key or closing quote is a syntax error, as in the Serde deserializer.
+    /// A missing value.
     #[cold]
     #[inline(never)]
     fn eof(&self) -> Error {
         Error::eof("unexpected end of input", self.bytes, self.pos)
     }
 
+    /// A syntax error at `pos`, or an `Eof` error when `pos` is the end of
+    /// the input: input that ends early is `Eof`, whatever was expected.
     #[cold]
     #[inline(never)]
     fn error_at(&self, message: &'static str, pos: usize) -> Error {
+        if pos >= self.bytes.len() {
+            Error::eof(message, self.bytes, pos)
+        } else {
+            Error::syntax(message, self.bytes, pos)
+        }
+    }
+
+    /// A syntax error at `pos` even when that is the end of the input: the
+    /// offending byte was consumed already (a bad escape, a lone surrogate)
+    /// and no continuation can make the document valid.
+    #[cold]
+    #[inline(never)]
+    fn malformed_at(&self, message: &'static str, pos: usize) -> Error {
         Error::syntax(message, self.bytes, pos)
+    }
+    /// `Eof` at the end of the input when the input from `pos` on is a
+    /// proper prefix of `token` (it ends inside the token), otherwise a syntax
+    /// error at `pos`.
+    #[cold]
+    #[inline(never)]
+    fn token_error(&self, token: &[u8], message: &'static str, pos: usize) -> Error {
+        let rest = self.bytes.get(pos..).unwrap_or_default();
+        if crate::error::cut_short(rest, token) {
+            Error::eof(message, self.bytes, self.bytes.len())
+        } else {
+            self.error_at(message, pos)
+        }
     }
 
     #[cold]
@@ -890,7 +920,7 @@ impl Parser<'_> {
             self.nodes.push(node);
             Ok(())
         } else {
-            Err(self.error("expected JSON literal"))
+            Err(self.token_error(literal, "expected JSON literal", self.pos))
         }
     }
 
@@ -997,7 +1027,7 @@ impl Parser<'_> {
             b'r' => b'\r',
             b't' => b'\t',
             b'u' => return self.decode_unicode(pos + 2),
-            _ => return Err(self.error_at("invalid string escape", pos + 1)),
+            _ => return Err(self.malformed_at("invalid string escape", pos + 1)),
         };
         self.strings.push(char::from(simple));
         Ok(pos + 2)
@@ -1009,23 +1039,27 @@ impl Parser<'_> {
         let code = self.hex_quad(pos)?;
         let (scalar, end) = if code & 0xFC00 == 0xD800 {
             if self.bytes.get(pos + 4..pos + 6) != Some(b"\\u") {
-                return Err(self.error_at("high surrogate without low surrogate", pos + 4));
+                return Err(self.token_error(
+                    b"\\u",
+                    "high surrogate without low surrogate",
+                    pos + 4,
+                ));
             }
             let low = self.hex_quad(pos + 6)?;
             if low & 0xFC00 != 0xDC00 {
-                return Err(self.error_at("invalid low surrogate", pos + 10));
+                return Err(self.malformed_at("invalid low surrogate", pos + 10));
             }
             (
                 0x1_0000 + ((u32::from(code) - 0xD800) << 10) + (u32::from(low) - 0xDC00),
                 pos + 10,
             )
         } else if code & 0xFC00 == 0xDC00 {
-            return Err(self.error_at("unexpected low surrogate", pos + 4));
+            return Err(self.malformed_at("unexpected low surrogate", pos + 4));
         } else {
             (u32::from(code), pos + 4)
         };
         let Some(decoded) = char::from_u32(scalar) else {
-            return Err(self.error_at("invalid Unicode scalar", end));
+            return Err(self.malformed_at("invalid Unicode scalar", end));
         };
         self.strings.push(decoded);
         Ok(end)
@@ -1035,7 +1069,13 @@ impl Parser<'_> {
     #[allow(clippy::inline_always)]
     fn hex_quad(&self, pos: usize) -> Result<u16> {
         let Some(digits) = self.bytes.get(pos..pos + 4) else {
-            return Err(self.error_at("incomplete Unicode escape", pos));
+            // Cut short, if what is there are hex digits; else malformed.
+            let rest = self.bytes.get(pos..).unwrap_or_default();
+            return Err(if rest.iter().all(u8::is_ascii_hexdigit) {
+                Error::eof("incomplete Unicode escape", self.bytes, self.bytes.len())
+            } else {
+                self.error_at("incomplete Unicode escape", pos)
+            });
         };
         let nibbles = [
             HEX[digits[0] as usize],
@@ -1044,7 +1084,7 @@ impl Parser<'_> {
             HEX[digits[3] as usize],
         ];
         if (nibbles[0] | nibbles[1] | nibbles[2] | nibbles[3]) & 0xF0 != 0 {
-            return Err(self.error_at("invalid Unicode escape", pos));
+            return Err(self.malformed_at("invalid Unicode escape", pos));
         }
         Ok(u16::from(nibbles[0]) << 12
             | u16::from(nibbles[1]) << 8

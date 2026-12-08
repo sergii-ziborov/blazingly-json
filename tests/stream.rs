@@ -104,12 +104,11 @@ fn probe_table_matches_serde_json() {
     }
 }
 
-/// Truncated input that `serde_json` reports as `Eof` is partly `Syntax` here
-/// (a pre-existing classification gap, design finding 0.1), and an end-of-input
-/// error's column is one past `serde_json`'s. The values before the error, the
-/// error's line and the stream offset still match.
+/// Truncated input is `Eof` like in `serde_json`; an end-of-input error's
+/// column is one past `serde_json`'s. The values before the error, the error's
+/// line and the stream offset match.
 #[test]
-fn truncated_values_differ_only_in_known_ways() {
+fn truncated_values_differ_only_in_the_column() {
     for input in [
         "nul",
         "1 tru",
@@ -130,10 +129,7 @@ fn truncated_values_differ_only_in_known_ways() {
                 Step::Error(category, line, _, offset),
                 Step::Error(their_category, their_line, _, their_offset),
             ) => {
-                assert!(
-                    matches!(category, ErrorCategory::Syntax | ErrorCategory::Eof),
-                    "{input:?}"
-                );
+                assert_eq!(*category, ErrorCategory::Eof, "{input:?}");
                 assert_eq!(*their_category, ErrorCategory::Eof, "{input:?}");
                 assert_eq!(line, their_line, "{input:?}");
                 assert_eq!(offset, their_offset, "{input:?}");

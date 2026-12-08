@@ -664,12 +664,53 @@ impl<'de> Deserializer<'de> {
         self.ensure_input_limit()
     }
 
+    /// A syntax error at the current position, or an `Eof` error when the
+    /// parser has run out of input there: input that ends early is `Eof`,
+    /// whatever the parser was expecting.
     fn error(&self, message: impl Into<String>) -> Error {
-        Error::syntax(message, self.input, self.index)
+        if self.index >= self.input.len() {
+            self.eof(message)
+        } else {
+            Error::syntax(message, self.input, self.index)
+        }
     }
 
+    /// A syntax error at the current position even when that is the end of the
+    /// input: the offending byte was consumed already (a bad escape, a lone
+    /// surrogate) and no continuation can make the document valid.
+    fn malformed(&self, message: impl Into<String>) -> Error {
+        Error::syntax(message, self.input, self.index)
+    }
     fn eof(&self, message: impl Into<String>) -> Error {
         Error::eof(message, self.input, self.index)
+    }
+
+    /// An `Eof` error located at the end of the input, for a token that was
+    /// cut short and whose error would otherwise point into its middle.
+    #[cold]
+    #[inline(never)]
+    fn eof_at_end(&self, message: &'static str) -> Error {
+        Error::eof(message, self.input, self.input.len())
+    }
+
+    /// `Eof` when the input ends inside `token` (the rest of the input is a
+    /// proper prefix of it), otherwise a syntax error at the current position.
+    #[cold]
+    #[inline(never)]
+    fn token_error(&self, token: &[u8], message: &'static str) -> Error {
+        let rest = self.input.get(self.index..).unwrap_or_default();
+        if crate::error::cut_short(rest, token) {
+            self.eof_at_end(message)
+        } else {
+            self.error(message)
+        }
+    }
+
+    /// A high surrogate escape that no `\u` follows.
+    #[cold]
+    #[inline(never)]
+    fn lone_high_surrogate(&self) -> Error {
+        self.token_error(b"\\u", "high surrogate without low surrogate")
     }
 
     fn limit_err(&self, message: impl Into<String>) -> Error {
@@ -807,8 +848,18 @@ impl<'de> Deserializer<'de> {
         if let Some(source) = self.source {
             return Ok(source);
         }
-        let source =
-            str::from_utf8(self.input).map_err(|_| self.error("input is not valid UTF-8"))?;
+        let source = match str::from_utf8(self.input) {
+            Ok(source) => source,
+            // The input ends inside a multi-byte character. Nothing the
+            // parser can finish (a string needs its closing quote, a number
+            // or literal is ASCII) reaches that tail, so the text before it
+            // is enough, and a value that does reach it ends early (`Eof`).
+            Err(err) if err.error_len().is_none() => {
+                str::from_utf8(&self.input[..err.valid_up_to()])
+                    .map_err(|_| self.malformed("input is not valid UTF-8"))?
+            }
+            Err(_) => return Err(self.malformed("input is not valid UTF-8")),
+        };
         self.source = Some(source);
         Ok(source)
     }
@@ -959,14 +1010,8 @@ impl<'de> Deserializer<'de> {
             self.index = end;
             Ok(())
         } else {
-            Err(self.literal_error())
+            Err(self.token_error(literal, "expected JSON literal"))
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn literal_error(&self) -> Error {
-        self.error("expected JSON literal")
     }
 
     #[inline]
@@ -1024,7 +1069,7 @@ impl<'de> Deserializer<'de> {
     #[cold]
     #[inline(never)]
     fn invalid_utf8(&self) -> Error {
-        self.error("input is not valid UTF-8")
+        self.malformed("input is not valid UTF-8")
     }
 
     /// Parses an object key, which must be a string.
@@ -1090,7 +1135,7 @@ impl<'de> Deserializer<'de> {
     #[cold]
     #[inline(never)]
     fn unterminated_string(&self) -> Error {
-        self.error("unterminated string")
+        self.eof_at_end("unterminated string")
     }
 
     #[cold]
@@ -1190,7 +1235,7 @@ impl<'de> Deserializer<'de> {
     fn decode_escapes(&mut self, source: &'de str, output: &mut String) -> Result<()> {
         loop {
             let Some(relative) = find_string_special(&self.input[self.index..]) else {
-                return Err(self.error("unterminated string"));
+                return Err(self.unterminated_string());
             };
             if relative > 0 {
                 let segment_end = self.index + relative;
@@ -1223,30 +1268,30 @@ impl<'de> Deserializer<'de> {
                             let code = self.parse_hex_quad()?;
                             if (0xD800..=0xDBFF).contains(&code) {
                                 if self.input.get(self.index..self.index + 2) != Some(b"\\u") {
-                                    return Err(self.error("high surrogate without low surrogate"));
+                                    return Err(self.lone_high_surrogate());
                                 }
                                 self.index += 2;
                                 let low = self.parse_hex_quad()?;
                                 if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(self.error("invalid low surrogate"));
+                                    return Err(self.malformed("invalid low surrogate"));
                                 }
                                 let scalar = 0x1_0000
                                     + ((u32::from(code) - 0xD800) << 10)
                                     + (u32::from(low) - 0xDC00);
                                 output.push(
                                     char::from_u32(scalar)
-                                        .ok_or_else(|| self.error("invalid Unicode scalar"))?,
+                                        .ok_or_else(|| self.malformed("invalid Unicode scalar"))?,
                                 );
                             } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(self.error("unexpected low surrogate"));
+                                return Err(self.malformed("unexpected low surrogate"));
                             } else {
                                 output.push(
                                     char::from_u32(u32::from(code))
-                                        .ok_or_else(|| self.error("invalid Unicode scalar"))?,
+                                        .ok_or_else(|| self.malformed("invalid Unicode scalar"))?,
                                 );
                             }
                         }
-                        _ => return Err(self.error("invalid string escape")),
+                        _ => return Err(self.malformed("invalid string escape")),
                     }
                 }
                 _ => return Err(self.error("control character in string")),
@@ -1291,18 +1336,18 @@ impl<'de> Deserializer<'de> {
                             let code = self.parse_hex_quad()?;
                             if (0xD800..=0xDBFF).contains(&code) {
                                 if self.input.get(self.index..self.index + 2) != Some(b"\\u") {
-                                    return Err(self.error("high surrogate without low surrogate"));
+                                    return Err(self.lone_high_surrogate());
                                 }
                                 self.index += 2;
                                 let low = self.parse_hex_quad()?;
                                 if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(self.error("invalid low surrogate"));
+                                    return Err(self.malformed("invalid low surrogate"));
                                 }
                             } else if (0xDC00..=0xDFFF).contains(&code) {
-                                return Err(self.error("unexpected low surrogate"));
+                                return Err(self.malformed("unexpected low surrogate"));
                             }
                         }
-                        _ => return Err(self.error("invalid string escape")),
+                        _ => return Err(self.malformed("invalid string escape")),
                     }
                 }
                 _ => {
@@ -1342,7 +1387,7 @@ impl<'de> Deserializer<'de> {
             self.index = end;
             Ok(())
         } else {
-            Err(self.error("expected JSON literal"))
+            Err(self.token_error(literal, "expected JSON literal"))
         }
     }
 
@@ -1505,12 +1550,25 @@ impl<'de> Deserializer<'de> {
         Ok(())
     }
 
+    /// Fewer than four bytes follow `\u`: `Eof` if they are all hex digits (the
+    /// escape may simply be cut short), otherwise a syntax error.
+    #[cold]
+    #[inline(never)]
+    fn incomplete_unicode_escape(&self) -> Error {
+        let rest = self.input.get(self.index..).unwrap_or_default();
+        if rest.iter().all(u8::is_ascii_hexdigit) {
+            self.eof_at_end("incomplete Unicode escape")
+        } else {
+            self.error("incomplete Unicode escape")
+        }
+    }
+
     fn parse_hex_quad(&mut self) -> Result<u16> {
         let end = self.index.saturating_add(4);
         let digits = self
             .input
             .get(self.index..end)
-            .ok_or_else(|| self.error("incomplete Unicode escape"))?;
+            .ok_or_else(|| self.incomplete_unicode_escape())?;
         let mut value = 0_u16;
         for &digit in digits {
             value = value
@@ -1803,9 +1861,12 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 /// Serde type mismatch.
 #[inline]
 pub fn from_slice_with<'de, T: Deserialize<'de>>(input: &'de [u8], limits: Limits) -> Result<T> {
-    let input = str::from_utf8(input)
-        .map_err(|err| Error::syntax("input is not valid UTF-8", input, err.valid_up_to()))?;
-    from_str_with(input, limits)
+    match str::from_utf8(input) {
+        Ok(text) => from_str_with(text, limits),
+        Err(err) => Err(crate::error::invalid_utf8(input, err, |text| {
+            from_str_with::<T>(text, limits)
+        })),
+    }
 }
 
 /// Deserializes one complete JSON value from a string.

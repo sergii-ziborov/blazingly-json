@@ -353,8 +353,10 @@ if let Some((method, limit)) = recognized {
 - routing-oriented `JsonCursor`;
 - schema-derived `JsonObject` codecs (`derive` feature);
 - expected-layout `CanonicalScanner` and `CanonicalBytesScanner`;
-- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io; a
-  well-formed value of the wrong type or range is `Data`, and text decoding
+- `ErrorCategory` plus `byte_offset` for Syntax / Data / Eof / Limit / Io; input
+  that ends early is `Eof` wherever it is cut (every proper prefix of a valid
+  document, as in `serde_json`), a well-formed value of the wrong type or range
+  is `Data`, and text decoding
   locates schema errors (missing, unknown and duplicate fields, unknown
   variants) at the same line and column as `serde_json`. Unlike `serde_json`,
   a number too large for `f64` is `Data` for every target, and a value of the
