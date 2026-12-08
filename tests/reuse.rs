@@ -16,7 +16,7 @@ fn to_vec_reuse_replaces_the_buffer_and_clears_on_error() {
     assert_eq!(buf, b"[1,2]");
 
     assert!(to_vec_reuse(&mut buf, &Boom).is_err());
-    assert!(buf.is_empty());
+    assert_eq!(buf.len(), 0);
 }
 
 #[test]

@@ -351,7 +351,7 @@ fn json_lines_handle_crlf_blank_lines_and_a_last_line_without_newline() {
     let none: Vec<Value> = json_lines(&b"\n\r\n  \n"[..])
         .collect::<Result<_, _>>()
         .unwrap();
-    assert!(none.is_empty());
+    assert_eq!(none.len(), 0);
     let mut lines = json_lines::<_, Value>(&b"1 2\n3\n"[..]);
     let error = lines.next().unwrap().unwrap_err();
     assert_eq!(error.category(), ErrorCategory::Syntax);
@@ -486,7 +486,7 @@ fn json_lines_into_inner_returns_the_unread_rest() {
     assert!(lines.next().unwrap().is_ok());
     let (reader, rest) = lines.into_inner();
     assert_eq!(rest, b"2\n3\n");
-    assert!(reader.is_empty());
+    assert_eq!(reader.len(), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,9 +966,9 @@ fn reader_stream_into_inner_returns_the_unconsumed_bytes() {
     let mut stream = stream_from_reader::<_, Value>(&b"1 [2] {\"three\":3}"[..]);
     assert!(stream.next().unwrap().is_ok());
     assert!(stream.next().unwrap().is_ok());
-    assert!(stream.get_ref().is_empty());
+    assert_eq!(stream.get_ref().len(), 0);
     let (reader, rest) = stream.into_inner();
-    assert!(reader.is_empty());
+    assert_eq!(reader.len(), 0);
     assert_eq!(rest, b" {\"three\":3}");
 
     // Bytes after invalid UTF-8 are kept as they were read.
