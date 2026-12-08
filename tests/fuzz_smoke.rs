@@ -1,4 +1,4 @@
-use blazingly_json::{from_slice, from_str, from_value, RawJson, Value};
+use blazingly_json::{from_slice, from_str, from_value, ErrorCategory, RawJson, Value};
 
 fn exercise(data: &[u8]) {
     let slice = from_slice::<Value>(data);
@@ -21,6 +21,8 @@ fn exercise(data: &[u8]) {
             assert_eq!(raw.deserialize::<Value>().unwrap(), value);
         }
         (Err(_), Err(_)) => {}
+        // Valid JSON that a `Value` cannot hold (as in fuzz/raw_paths).
+        (Ok(_), Err(error)) if error.category() == ErrorCategory::Data => {}
         (left, right) => panic!("raw/value disagree: {left:?} vs {right:?}"),
     }
 
@@ -42,6 +44,10 @@ fn public_paths_agree_on_a_small_malformed_and_valid_corpus() {
         b"{\"method\":\"ping\",\"method\":\"tools/call\"}",
         br#"{"met\u0068od":"ping"}"#,
         b"\"\xff\"",
+        // Inputs the fuzz targets first failed on.
+        b"-0",
+        b"18446744073709551616",
+        b"1e400",
         &[0xff, 0xfe, b'{', b'}'],
         br#"{"method":"tools/call","params":{"query":"entry points","limit":20,"include_source":true}}"#,
     ] {
