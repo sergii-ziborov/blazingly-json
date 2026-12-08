@@ -68,7 +68,10 @@ pub use number::Number;
 pub use raw::RawJson;
 pub use raw_value::{to_raw_value, RawValue};
 #[cfg(feature = "std")]
-pub use read::{from_reader, from_reader_with, json_lines, json_lines_with, JsonLines};
+pub use read::{
+    from_reader, from_reader_with, json_lines, json_lines_with, stream_from_reader,
+    stream_from_reader_with, JsonLines, ReaderStream,
+};
 pub use ser::{
     append_to_vec, limit_capacity, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
     to_vec_reuse, to_writer, Serializer,

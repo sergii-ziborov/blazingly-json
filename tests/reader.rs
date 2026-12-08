@@ -4,8 +4,8 @@
 use std::io::{self, Read};
 
 use blazingly_json::{
-    from_reader, from_reader_with, from_slice, json_lines, json_lines_with, ErrorCategory, Limits,
-    Value,
+    from_reader, from_reader_with, from_slice, json_lines, json_lines_with, stream_from_reader,
+    stream_from_reader_with, Deserializer, ErrorCategory, Limits, Value,
 };
 
 /// Error fields compared between entry points.
@@ -484,4 +484,490 @@ fn json_lines_into_inner_returns_the_unread_rest() {
     let (reader, rest) = lines.into_inner();
     assert_eq!(rest, b"2\n3\n");
     assert!(reader.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// ReaderStream
+
+/// One step of a value stream: a value as JSON text with the stream's
+/// `byte_offset` after it, the first error (category, line, column, offset,
+/// message) with the stream's `byte_offset`, or the end.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Value(String, usize),
+    Error(ErrorCategory, usize, usize, Option<usize>, String, usize),
+    End(usize),
+}
+
+fn error_step(error: &blazingly_json::Error, offset: usize) -> Step {
+    Step::Error(
+        error.category(),
+        error.line(),
+        error.column(),
+        error.byte_offset(),
+        error.to_string(),
+        offset,
+    )
+}
+
+/// The slice stream's steps, which the reader stream must reproduce.
+fn slice_steps(input: &[u8]) -> Vec<Step> {
+    let mut stream = Deserializer::from_slice(input).into_iter::<Value>();
+    let mut steps = Vec::new();
+    loop {
+        match stream.next() {
+            Some(Ok(value)) => steps.push(Step::Value(
+                blazingly_json::to_string(&value).unwrap(),
+                stream.byte_offset(),
+            )),
+            Some(Err(error)) => {
+                steps.push(error_step(&error, stream.byte_offset()));
+                assert!(stream.next().is_none());
+                return steps;
+            }
+            None => {
+                steps.push(Step::End(stream.byte_offset()));
+                return steps;
+            }
+        }
+    }
+}
+
+fn reader_steps_with<R: Read>(reader: R, limits: Limits) -> Vec<Step> {
+    let mut stream = stream_from_reader_with::<_, Value>(reader, limits);
+    let mut steps = Vec::new();
+    loop {
+        match stream.next() {
+            Some(Ok(value)) => steps.push(Step::Value(
+                blazingly_json::to_string(&value).unwrap(),
+                stream.byte_offset(),
+            )),
+            Some(Err(error)) if error.is_io() => {
+                assert_eq!(
+                    error.to_string(),
+                    io::Error::from(io::ErrorKind::WouldBlock).to_string()
+                );
+            }
+            Some(Err(error)) => {
+                steps.push(error_step(&error, stream.byte_offset()));
+                assert!(stream.next().is_none(), "not fused after an error");
+                assert!(stream.next().is_none(), "not fused after an error");
+                return steps;
+            }
+            None => {
+                steps.push(Step::End(stream.byte_offset()));
+                assert!(stream.next().is_none(), "not fused after None");
+                return steps;
+            }
+        }
+    }
+}
+
+fn reader_steps<R: Read>(reader: R) -> Vec<Step> {
+    reader_steps_with(reader, Limits::DEFAULT)
+}
+
+/// Multi-value inputs: the `serde_json` stream probe table and more.
+const STREAMS: &[&str] = &[
+    "1 2",
+    "{}{}",
+    "[1][2]",
+    "12a",
+    "1[2]",
+    "1,2",
+    "\"a\"\"b\"",
+    "truefalse",
+    "true false",
+    " ",
+    "",
+    "{\"a\":1}\n{\"a\":",
+    "1 x 2",
+    "nul",
+    "1 tru",
+    "{\"a\":1}\n\"ab",
+    "[1] 1.",
+    "[1,2]\n  {\"b\":[true,null]}\r\n\t\"s\"  -0.5e3 ",
+    "1}",
+    "[1]]",
+    "null:",
+    "\"x\" , 1",
+    "{\"a\":1}\n\n  [1,]",
+    "1 2 3\n4 5 6\n7 8 x",
+    "{\"a\":\"}]\\\"[{\"} [\"\\\\\"] \"\\\\\" \"\\\"\"",
+    "[[[[[]]]]] {\"a\":{\"b\":{\"c\":[{}]}}}",
+    "-0 0.5e-3 1E+2 12345678901234567890 -1.5",
+    "\"caf\u{e9} \u{1f680} \u{20ac}\" [\"\u{10ffff}\"] {\"\u{e9}\":\"\u{4e2d}\"}",
+    "\"\\ud83d\\ude80\" \"\\u00e9\"",
+    "[1,\n2,\n3 x]",
+    "{\"a\" 1}",
+    "\"control\ncharacter\"",
+    "\"unterminated",
+    "[1, \"two\" , {\"three\": [3, 3.0, -3e0]}]  \n\n\n  \"next\"   \t",
+];
+
+fn stream_inputs() -> Vec<Vec<u8>> {
+    let mut inputs: Vec<Vec<u8>> = STREAMS.iter().map(|s| s.as_bytes().to_vec()).collect();
+    inputs.extend(CORPUS.iter().map(|s| s.as_bytes().to_vec()));
+    let medium = medium();
+    let mut three = Vec::new();
+    for separator in [&b"\n"[..], b" ", b"\r\n\t"] {
+        three.extend_from_slice(&medium);
+        three.extend_from_slice(separator);
+    }
+    inputs.push(three);
+    let mut numbers = String::new();
+    for index in 0..3000 {
+        numbers.push_str(&(index * 7919).to_string());
+        numbers.push(if index % 3 == 0 { '\n' } else { ' ' });
+        numbers.push_str("[\"x\",{\"y\":true}]");
+    }
+    inputs.push(numbers.into_bytes());
+    inputs
+}
+
+#[test]
+fn reader_stream_matches_the_slice_stream_in_any_chunking() {
+    for input in stream_inputs() {
+        let expected = slice_steps(&input);
+        let chunks: &[usize] = if input.len() > 10_000 {
+            &[1, 7, 4096, 65536]
+        } else {
+            &[1, 2, 3, 7, 64, 4096, 65536]
+        };
+        for &chunk in chunks {
+            let actual = reader_steps(Chunked::new(&input, chunk));
+            assert_eq!(
+                actual,
+                expected,
+                "chunk {chunk}: {:?}",
+                String::from_utf8_lossy(&input[..input.len().min(200)])
+            );
+        }
+    }
+}
+
+/// `serde_json`'s reader stream, up to and including its first error.
+fn serde_json_steps(input: &[u8], chunk: usize) -> Vec<Step> {
+    let mut stream = serde_json::Deserializer::from_reader(Chunked::new(input, chunk))
+        .into_iter::<serde_json::Value>();
+    let mut steps = Vec::new();
+    loop {
+        match stream.next() {
+            Some(Ok(value)) => steps.push(Step::Value(
+                blazingly_json::to_string(&value).unwrap(),
+                stream.byte_offset(),
+            )),
+            Some(Err(error)) => {
+                let category = match error.classify() {
+                    serde_json::error::Category::Io => ErrorCategory::Io,
+                    serde_json::error::Category::Syntax => ErrorCategory::Syntax,
+                    serde_json::error::Category::Data => ErrorCategory::Data,
+                    serde_json::error::Category::Eof => ErrorCategory::Eof,
+                };
+                steps.push(Step::Error(
+                    category,
+                    error.line(),
+                    error.column(),
+                    None,
+                    String::new(),
+                    stream.byte_offset(),
+                ));
+                return steps;
+            }
+            None => {
+                steps.push(Step::End(stream.byte_offset()));
+                return steps;
+            }
+        }
+    }
+}
+
+#[test]
+fn reader_stream_matches_serde_json_stream_from_reader() {
+    // A raw control character in a string is reported at the string here and
+    // at the character in serde_json: a single-value difference, not a stream
+    // one (the slice-stream differential covers this input).
+    for input in STREAMS
+        .iter()
+        .filter(|input| !input.contains("\ncharacter"))
+    {
+        for chunk in [1, 3, 4096] {
+            let ours = reader_steps(Chunked::new(input.as_bytes(), chunk));
+            let theirs = serde_json_steps(input.as_bytes(), chunk);
+            assert_eq!(ours.len(), theirs.len(), "{input:?}");
+            assert_eq!(
+                ours[..ours.len() - 1],
+                theirs[..theirs.len() - 1],
+                "{input:?}"
+            );
+            match (ours.last().unwrap(), theirs.last().unwrap()) {
+                (Step::End(ours), Step::End(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (
+                    Step::Error(category, line, column, _, _, offset),
+                    Step::Error(their_category, their_line, their_column, _, _, their_offset),
+                ) => {
+                    assert_eq!(line, their_line, "{input:?}");
+                    assert_eq!(offset, their_offset, "{input:?}");
+                    if *their_category == ErrorCategory::Eof {
+                        // Design finding 0.1: truncation is partly Syntax here,
+                        // and an end-of-input column is one past serde_json's.
+                        assert!(
+                            matches!(category, ErrorCategory::Syntax | ErrorCategory::Eof),
+                            "{input:?}"
+                        );
+                    } else {
+                        assert_eq!(
+                            (category, column),
+                            (their_category, their_column),
+                            "{input:?}"
+                        );
+                    }
+                }
+                other => panic!("{input:?}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// An endless reader of one byte.
+struct Endless {
+    byte: u8,
+    handed_out: usize,
+}
+
+impl Read for Endless {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        buf.fill(self.byte);
+        self.handed_out += buf.len();
+        Ok(buf.len())
+    }
+}
+
+/// Reads `data[..split]` first, then the rest in one piece.
+struct SplitAt<'a> {
+    data: &'a [u8],
+    split: usize,
+}
+
+impl Read for SplitAt<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = if self.split > 0 {
+            self.split
+        } else {
+            self.data.len()
+        }
+        .min(buf.len())
+        .min(self.data.len());
+        self.split = self.split.saturating_sub(n);
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+#[test]
+fn reader_stream_handles_utf8_split_at_every_position() {
+    let input = "\"caf\u{e9}\" [\"\u{1f680}\u{20ac}\",\"\u{10ffff}x\"] {\"\u{e9}\u{4e2d}\":\"\u{1f600}\"} 7 \"\u{e9}\"";
+    let expected = slice_steps(input.as_bytes());
+    assert_eq!(expected.len(), 6);
+    for split in 0..=input.len() {
+        let actual = reader_steps(SplitAt {
+            data: input.as_bytes(),
+            split,
+        });
+        assert_eq!(actual, expected, "split at {split}");
+    }
+}
+
+#[test]
+fn reader_stream_prefixes_match_the_slice_stream() {
+    let document =
+        "{\"a\":[1,\"x\u{e9}\",true,{\"b\":null}]} [null, -12.5e3]\n\"str\\\"ing\" 123 false {}";
+    for end in 0..document.len() {
+        if !document.is_char_boundary(end) {
+            continue;
+        }
+        let prefix = &document.as_bytes()[..end];
+        let expected = slice_steps(prefix);
+        let actual = reader_steps(Chunked::new(prefix, 1));
+        assert_eq!(actual, expected, "{:?}", &document[..end]);
+        if let Some(Step::Error(category, ..)) = actual.last() {
+            assert!(
+                matches!(category, ErrorCategory::Syntax | ErrorCategory::Eof),
+                "{:?}",
+                &document[..end]
+            );
+        }
+    }
+}
+
+#[test]
+fn reader_stream_applies_max_input_per_value() {
+    let limits = Limits::DEFAULT.max_input(8);
+    let input = b"[1] [1,2,3,4,5] [6]";
+    for chunk in [1, 3, 4096] {
+        let mut stream = stream_from_reader_with::<_, Value>(Chunked::new(input, chunk), limits);
+        assert!(stream.next().unwrap().is_ok());
+        let error = stream.next().unwrap().unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Limit);
+        assert_eq!(
+            (error.line(), error.column(), error.byte_offset()),
+            (1, 5, Some(4))
+        );
+        assert_eq!(stream.byte_offset(), 4);
+        assert!(stream.next().is_none());
+    }
+
+    // Values of exactly max_input bytes pass, many per read.
+    let input = "12345678 [1,2,33] \"123456\"{\"a\":11} 87654321";
+    for chunk in [1, 2, 5, 4096] {
+        let values: Vec<Value> =
+            stream_from_reader_with(Chunked::new(input.as_bytes(), chunk), limits)
+                .collect::<Result<_, _>>()
+                .unwrap();
+        assert_eq!(values.len(), 5);
+    }
+    let mut stream = stream_from_reader_with::<_, Value>(Chunked::new(b"1 123456789", 2), limits);
+    assert!(stream.next().unwrap().is_ok());
+    assert_eq!(
+        stream.next().unwrap().unwrap_err().category(),
+        ErrorCategory::Limit
+    );
+
+    // A value that never ends is not buffered without bound.
+    for byte in *b"[1x" {
+        let mut endless = Endless {
+            byte,
+            handed_out: 0,
+        };
+        let limits = Limits::DEFAULT.max_input(100_000);
+        let mut stream = stream_from_reader_with::<_, Value>(&mut endless, limits);
+        let error = stream.next().unwrap().unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Limit);
+        assert!(stream.next().is_none());
+        drop(stream);
+        assert!(endless.handed_out <= 300_000, "{}", endless.handed_out);
+    }
+}
+
+#[test]
+fn reader_stream_resumes_after_would_block_and_retries_interrupted() {
+    for input in STREAMS {
+        let expected = slice_steps(input.as_bytes());
+        let actual = reader_steps(Blocking {
+            data: input.as_bytes(),
+            chunk: 2,
+            block: false,
+        });
+        assert_eq!(actual, expected, "{input:?}");
+        let actual = reader_steps(Interrupting {
+            data: input.as_bytes(),
+            interrupt: false,
+        });
+        assert_eq!(actual, expected, "{input:?}");
+    }
+
+    let mut stream = stream_from_reader::<_, Value>(Failing { data: b"1 [2" });
+    assert_eq!(stream.next().unwrap().unwrap(), blazingly_json::json!(1));
+    let error = stream.next().unwrap().unwrap_err();
+    assert!(error.is_io());
+    assert_eq!(error.category(), ErrorCategory::Io);
+    assert!(stream.next().is_none());
+}
+
+#[test]
+fn reader_stream_stops_at_invalid_utf8() {
+    let input = b"[1] \"\xc3\xa9\" \"bad \xff\" [2]";
+    for chunk in [1, 2, 3, 4096] {
+        let mut stream = stream_from_reader::<_, Value>(Chunked::new(input, chunk));
+        assert_eq!(stream.next().unwrap().unwrap(), blazingly_json::json!([1]));
+        assert_eq!(
+            stream.next().unwrap().unwrap(),
+            blazingly_json::json!("\u{e9}")
+        );
+        let error = stream.next().unwrap().unwrap_err();
+        assert_eq!(error.category(), ErrorCategory::Syntax);
+        assert_eq!(
+            error.to_string(),
+            "input is not valid UTF-8 at line 1 column 15"
+        );
+        assert_eq!(error.byte_offset(), Some(14));
+        assert_eq!(stream.byte_offset(), 9);
+        assert!(stream.next().is_none());
+    }
+    for (input, values, offset) in [
+        (&b"1\xff"[..], 0, 1),
+        (b"[1]\xff", 1, 3),
+        (b"[1]\n \xff", 1, 5),
+        (b"[1] [2, \xff]", 1, 8),
+        (b"[1] \"\xe2\x82", 1, 5),
+    ] {
+        for chunk in [1, 4096] {
+            let mut stream = stream_from_reader::<_, Value>(Chunked::new(input, chunk));
+            for _ in 0..values {
+                assert!(stream.next().unwrap().is_ok());
+            }
+            let error = stream.next().unwrap().unwrap_err();
+            assert_eq!(error.category(), ErrorCategory::Syntax, "{input:?}");
+            assert_eq!(error.byte_offset(), Some(offset), "{input:?}");
+            assert!(stream.next().is_none());
+        }
+    }
+}
+
+#[test]
+fn reader_stream_into_inner_returns_the_unconsumed_bytes() {
+    let mut stream = stream_from_reader::<_, Value>(&b"1 [2] {\"three\":3}"[..]);
+    assert!(stream.next().unwrap().is_ok());
+    assert!(stream.next().unwrap().is_ok());
+    assert!(stream.get_ref().is_empty());
+    let (reader, rest) = stream.into_inner();
+    assert!(reader.is_empty());
+    assert_eq!(rest, b" {\"three\":3}");
+
+    // Bytes after invalid UTF-8 are kept as they were read.
+    let mut stream = stream_from_reader::<_, Value>(Chunked::new(b"[1] \"\xff\" 2", 4096));
+    assert!(stream.next().unwrap().is_ok());
+    assert!(stream.next().unwrap().is_err());
+    assert_eq!(stream.into_inner().1, b"\"\xff\" 2");
+}
+
+#[test]
+fn reader_stream_deserializes_owned_types() {
+    #[derive(serde::Deserialize, Debug)]
+    struct Call {
+        method: String,
+        params: Box<blazingly_json::RawValue>,
+    }
+    let input =
+        b"{\"method\":\"a\",\"params\":[1, 2]}\n{\"method\":\"b\",\"params\":{\"x\":\"y\"}}\n";
+    for chunk in [1, 5, 4096] {
+        let calls: Vec<Call> = stream_from_reader(Chunked::new(input, chunk))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].params.get(), "[1, 2]");
+        assert_eq!(calls[1].method, "b");
+    }
+    let mut stream = stream_from_reader::<_, Call>(&b"{\"method\":\"a\"} {}"[..]);
+    let error = stream.next().unwrap().unwrap_err();
+    assert_eq!(error.category(), ErrorCategory::Data);
+    assert!(stream.next().is_none());
+}
+
+/// Many small values must stream in linear time: no per-value error is
+/// built and the buffer is compacted, not rescanned.
+#[test]
+fn reader_stream_is_linear_in_the_number_of_values() {
+    let mut input = String::new();
+    for index in 0..200_000u64 {
+        input.push_str(&index.to_string());
+        input.push('\n');
+    }
+    for chunk in [4096, 65536] {
+        let count = stream_from_reader::<_, u64>(Chunked::new(input.as_bytes(), chunk))
+            .map(Result::unwrap)
+            .count();
+        assert_eq!(count, 200_000);
+    }
 }

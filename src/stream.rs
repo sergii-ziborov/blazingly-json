@@ -107,3 +107,131 @@ impl<'de, T: Deserialize<'de>> Iterator for StreamDeserializer<'de, T> {
 }
 
 impl<'de, T: Deserialize<'de>> FusedIterator for StreamDeserializer<'de, T> {}
+
+/// Finds where one top-level JSON value ends, without validating it, so a
+/// reader stream knows when it has buffered a whole value. It runs only on
+/// the reader stream's slow path, after an optimistic parse failed.
+///
+/// The kind of frame comes from its first byte. A container ends where the
+/// count of `{[` minus `}]` outside strings returns to zero; a string ends
+/// at its closing quote; a number or literal ends before the next
+/// whitespace or one of `{}[],:"` (or at the end of input); and any of
+/// `,:]}` is a one-byte frame, so the parser reports it in place. The parser
+/// fails inside a frame or ends exactly at its end, so parsing a complete
+/// frame gives the same result as parsing the whole input.
+#[cfg(feature = "std")]
+pub(crate) struct Framer {
+    kind: FrameKind,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// Bytes of the frame already scanned.
+    scanned: usize,
+}
+
+#[cfg(feature = "std")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Container,
+    String,
+    Scalar,
+    Single,
+}
+
+#[cfg(feature = "std")]
+impl Framer {
+    pub(crate) const fn new(first: u8) -> Self {
+        let kind = match first {
+            b'{' | b'[' => FrameKind::Container,
+            b'"' => FrameKind::String,
+            b',' | b':' | b']' | b'}' => FrameKind::Single,
+            _ => FrameKind::Scalar,
+        };
+        let string = matches!(kind, FrameKind::String);
+        Self {
+            kind,
+            depth: 0,
+            in_string: string,
+            escaped: false,
+            scanned: if string { 1 } else { 0 },
+        }
+    }
+
+    /// Continues scanning `frame`, which holds every byte of the frame
+    /// buffered so far, from its first byte on. Returns the frame's length
+    /// once it is complete; `eof` says that no more bytes will follow.
+    pub(crate) fn scan(&mut self, frame: &[u8], eof: bool) -> Option<usize> {
+        match self.kind {
+            FrameKind::Single => Some(1),
+            FrameKind::Scalar => {
+                let from = self.scanned.min(frame.len());
+                if let Some(found) = frame[from..].iter().position(|&byte| {
+                    matches!(
+                        byte,
+                        b' ' | b'\n'
+                            | b'\r'
+                            | b'\t'
+                            | b'{'
+                            | b'}'
+                            | b'['
+                            | b']'
+                            | b','
+                            | b':'
+                            | b'"'
+                    )
+                }) {
+                    return Some(from + found);
+                }
+                self.scanned = frame.len();
+                eof.then_some(frame.len())
+            }
+            FrameKind::Container | FrameKind::String => self.scan_nested(frame),
+        }
+    }
+
+    fn scan_nested(&mut self, frame: &[u8]) -> Option<usize> {
+        let mut index = self.scanned;
+        loop {
+            if self.in_string {
+                if self.escaped {
+                    if index >= frame.len() {
+                        break;
+                    }
+                    index += 1;
+                    self.escaped = false;
+                }
+                let Some(found) = memchr::memchr2(b'"', b'\\', &frame[index..]) else {
+                    index = frame.len();
+                    break;
+                };
+                index += found + 1;
+                if frame[index - 1] == b'\\' {
+                    self.escaped = true;
+                    continue;
+                }
+                self.in_string = false;
+                if self.depth == 0 {
+                    return Some(index);
+                }
+            } else {
+                let Some(&byte) = frame.get(index) else {
+                    break;
+                };
+                index += 1;
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => {
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            return Some(index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.scanned = index;
+        None
+    }
+}
