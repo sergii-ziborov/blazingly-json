@@ -1258,12 +1258,8 @@ impl Parser<'_> {
         }
         // Up to 19 digits cannot overflow a u64; longer runs are re-checked.
         if index - digits_start > 19 {
-            // An integer above u64::MAX keeps its digits, as `Value` does.
-            let Some(value) = wide_magnitude(&bytes[digits_start..index]) else {
-                self.push_text_number(start, index);
-                return Ok(());
-            };
-            magnitude = value;
+            self.parse_long_integer(start, digits_start, index, negative);
+            return Ok(());
         }
         // With the feature, `-0` and integers below i64::MIN keep their text,
         // as in `Value`; without it `-0` is a float (below).
@@ -1327,7 +1323,35 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// An integer of more than 19 digits: a `u64` or `i64` node when it fits,
+    /// otherwise its digits as text, as `Value` keeps it. Out of the hot path,
+    /// which only reads numbers of up to 19 digits.
     #[cold]
+    #[inline(never)]
+    fn parse_long_integer(
+        &mut self,
+        start: usize,
+        digits_start: usize,
+        end: usize,
+        negative: bool,
+    ) {
+        let node = match wide_magnitude(&self.bytes[digits_start..end]) {
+            Some(magnitude) if !negative => Node::U64(magnitude),
+            // The leading digit is not 0, so the magnitude is not 0 either.
+            Some(magnitude) if magnitude <= i64::MAX as u64 + 1 => {
+                Node::I64((magnitude as i64).wrapping_neg())
+            }
+            _ => {
+                self.push_text_number(start, end);
+                return;
+            }
+        };
+        self.nodes.push(node);
+        self.pos = end;
+    }
+
+    #[cold]
+    #[inline(never)]
     fn push_text_number(&mut self, start: usize, end: usize) {
         self.nodes.push(Node::Num {
             start: start as u32,
