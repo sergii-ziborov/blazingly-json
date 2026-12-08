@@ -13,7 +13,11 @@
 //!
 //! The grammar, error categories and limits are the same as
 //! [`crate::from_str`]`::<Value>`: a document parses exactly when `Value` does,
-//! and [`Document::to_value`] returns the equal `Value`.
+//! and [`Document::to_value`] returns the equal `Value`. (A one-member object
+//! `{"$serde_json::private::Number":"<digits of an integer outside i64/u64>"}`
+//! stays an object in the document, as it is the token this crate's `Value`
+//! reads as that number without `arbitrary_precision`; `to_value` applies the
+//! same rule, so the two still agree.)
 //!
 //! An integer outside `i64`/`u64` is not rounded: it is stored as a node
 //! pointing at its digits in the input, so it costs no allocation and is
@@ -533,6 +537,14 @@ impl Document<'_> {
                     let (value, after) = self.build_value(next + 1);
                     map.insert(key, value);
                     next = after;
+                }
+                // `Value` reads the number token alone as a number when its
+                // text is an integer outside i64/u64 (without
+                // `arbitrary_precision`). The document keeps it as an object,
+                // and the value built from it follows `Value`'s rule.
+                #[cfg(not(feature = "arbitrary_precision"))]
+                if let Some(number) = crate::value::token_object_number(&map) {
+                    return (Value::Number(number), end as usize);
                 }
                 (Value::Object(map), end as usize)
             }

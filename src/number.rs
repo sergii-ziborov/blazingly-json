@@ -148,7 +148,7 @@ impl Number {
 
     /// The number as an `f64`. A number kept as text (an integer outside the
     /// 64-bit range) is converted with correct rounding, and one too large
-    /// for `f64` (more than 309 digits) gives `None`.
+    /// for `f64` (above `f64::MAX`) gives `None`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn as_f64(&self) -> Option<f64> {
@@ -212,6 +212,24 @@ impl Number {
         Some(Self::from_valid_text(text))
     }
 
+    /// Like [`Self::from_text`], for the text of a token map read from input.
+    ///
+    /// Without `arbitrary_precision` the only token this crate ever hands out
+    /// is an integer outside the `i64`/`u64` range, so that is the only text
+    /// accepted: any other one-member `{"$serde_json::private::Number": ...}`
+    /// object is ordinary JSON and stays what it says it is (a document
+    /// written by `to_string` reads back as it was, and `Value` and
+    /// `Document` agree on it). With the feature the token is strict and any
+    /// valid number text is accepted, as in 0.2.0.
+    pub(crate) fn from_token_text(text: Cow<'_, str>) -> Option<Self> {
+        let number = Self::from_text(text)?;
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if !matches!(number.0, Repr::Text(_)) {
+            return None;
+        }
+        Some(number)
+    }
+
     /// Visits the number as `serde_json`'s `Number` deserializer does: an
     /// integer in range natively, a float as `f64`. A number kept as text is
     /// visited as `u128` or `i128` when it is an integer that fits one, as
@@ -236,6 +254,17 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
     text: Box<str>,
     visitor: V,
 ) -> crate::Result<V::Value> {
+    // Without `arbitrary_precision` every integer text goes out as the token
+    // map, as the parser hands it over: serde's buffer for untagged,
+    // internally tagged and flattened data has no 128-bit variant, so
+    // `visit_u128` would fail there for an integer that fits 128 bits. Typed
+    // `u128`/`i128` targets do not come through here (they read
+    // `as_u128`/`as_i128`).
+    #[cfg(not(feature = "arbitrary_precision"))]
+    if is_integer_text(&text) {
+        return visitor.visit_map(NumberTokenMap::new(Cow::Owned(text.into_string())));
+    }
+    #[cfg(feature = "arbitrary_precision")]
     if is_integer_text(&text) {
         if let Some(value) = text_u128(&text) {
             return visitor.visit_u128(value);
@@ -485,11 +514,12 @@ impl serde::de::Visitor<'_> for NumberTextSeed {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Number, E> {
-        Number::from_text(Cow::Borrowed(value)).ok_or_else(|| E::custom("invalid JSON number"))
+        Number::from_token_text(Cow::Borrowed(value))
+            .ok_or_else(|| E::custom("invalid JSON number"))
     }
 
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Number, E> {
-        Number::from_text(Cow::Owned(value)).ok_or_else(|| E::custom("invalid JSON number"))
+        Number::from_token_text(Cow::Owned(value)).ok_or_else(|| E::custom("invalid JSON number"))
     }
 }
 

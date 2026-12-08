@@ -361,6 +361,185 @@ fn buffered_serde_paths_keep_wide_integers() {
     }
 }
 
+/// The same buffered shapes fed from an already parsed `Value` (`from_value`)
+/// give what `from_str` gives, for every wide integer. (With
+/// `arbitrary_precision` a 65 to 128 bit integer still fails here, as in
+/// 0.2.0: that build is unchanged.)
+#[cfg(not(feature = "arbitrary_precision"))]
+#[test]
+fn buffered_serde_paths_agree_between_from_str_and_from_value() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(untagged)]
+    enum Untagged {
+        Flag(bool),
+        Any(Value),
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(untagged)]
+    enum UntaggedNumber {
+        Flag(bool),
+        Number(Number),
+    }
+
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct Flattened {
+        a: u8,
+        #[serde(flatten)]
+        rest: Map<String, Value>,
+    }
+
+    for text in [
+        TWO_POW_64,
+        "-9223372036854775809",
+        "170141183460469231731687303715884105727",
+        "-170141183460469231731687303715884105728",
+        "340282366920938463463374607431768211455",
+        "340282366920938463463374607431768211456",
+        TWO_POW_200,
+    ] {
+        let value: Value = from_str(text).unwrap();
+        assert_eq!(
+            from_value::<Untagged>(value.clone()).unwrap(),
+            from_str::<Untagged>(text).unwrap(),
+            "{text}"
+        );
+        assert_eq!(
+            from_value::<UntaggedNumber>(value.clone()).unwrap(),
+            from_str::<UntaggedNumber>(text).unwrap(),
+            "{text}"
+        );
+        match from_value::<UntaggedNumber>(value.clone()).unwrap() {
+            UntaggedNumber::Number(number) => assert_eq!(number.as_str(), text),
+            UntaggedNumber::Flag(flag) => panic!("matched bool {flag}"),
+        }
+        let flat = format!(r#"{{"a":1,"big":{text},"list":[{text}]}}"#);
+        let parsed: Value = from_str(&flat).unwrap();
+        let from_text: Flattened = from_str(&flat).unwrap();
+        let from_tree: Flattened = from_value(parsed).unwrap();
+        assert_eq!(from_text, from_tree, "{text}");
+        assert_eq!(from_tree.rest["big"].as_number().unwrap().as_str(), text);
+        // A typed target reads it through the typed accessors, not the buffer.
+        if let Ok(wide) = text.parse::<u128>() {
+            assert_eq!(from_value::<u128>(value.clone()).unwrap(), wide);
+        }
+        if let Ok(wide) = text.parse::<i128>() {
+            assert_eq!(from_value::<i128>(value.clone()).unwrap(), wide);
+        }
+    }
+}
+
+/// The documented side effects of the token map reaching `deserialize_any`:
+/// an `untagged` map variant matches a wide integer, an `f64` variant does
+/// not, and the number is none of `is_u64`/`is_i64`/`is_f64`.
+#[cfg(not(feature = "arbitrary_precision"))]
+#[test]
+fn wide_integers_have_documented_shapes_under_other_visitors() {
+    #[derive(Debug, Deserialize)]
+    #[serde(untagged)]
+    enum Shape {
+        Float(f64),
+        Map(std::collections::HashMap<String, String>),
+    }
+
+    match from_str::<Shape>(TWO_POW_64).unwrap() {
+        Shape::Map(map) => {
+            assert_eq!(map.len(), 1);
+            assert_eq!(map["$serde_json::private::Number"], TWO_POW_64);
+        }
+        Shape::Float(value) => panic!("matched the f64 variant: {value}"),
+    }
+    assert!(matches!(from_str::<Shape>("1.5").unwrap(), Shape::Float(_)));
+
+    let number: Number = from_str(TWO_POW_64).unwrap();
+    assert!(!number.is_u64() && !number.is_i64() && !number.is_f64());
+    let huge: Number = from_str(&"9".repeat(400)).unwrap();
+    assert_eq!(huge.as_f64(), None);
+    // `max_number` is the way to refuse that from untrusted input.
+    assert!(from_str_with::<Number>(&"9".repeat(400), Limits::DEFAULT.max_number(100)).is_err());
+}
+
+/// A typed `u128`/`i128` field does not survive the buffered serde paths
+/// (serde's buffer has no 128-bit variant); a `Number` or `Value` field does.
+#[test]
+fn typed_u128_fields_do_not_survive_buffered_paths() {
+    #[derive(Debug, Deserialize)]
+    struct Inner {
+        #[allow(dead_code)]
+        x: u128,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Outer {
+        #[serde(flatten)]
+        #[allow(dead_code)]
+        inner: Inner,
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Holder {
+        x: u128,
+    }
+
+    let wide = format!(r#"{{"x":{TWO_POW_64}}}"#);
+    assert!(from_str::<Outer>(&wide).is_err());
+    // Unbuffered, it works.
+    assert_eq!(from_str::<Holder>(&wide).unwrap().x, 1u128 << 64);
+}
+
+/// Without `arbitrary_precision`, the number token is read as a number only
+/// when its text is an integer outside i64/u64 (all this build ever writes as
+/// a token). Any other one-member token object is an ordinary object, so a
+/// parse round-trips and `Value` and `Document` agree.
+#[cfg(not(feature = "arbitrary_precision"))]
+#[test]
+fn a_token_object_is_a_number_only_for_a_wide_integer() {
+    const TOKEN: &str = "$serde_json::private::Number";
+    for text in [
+        "5",
+        "-5",
+        "0",
+        "-0",
+        "1.5",
+        "1e3",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let source = format!(r#"{{"{TOKEN}":"{text}"}}"#);
+        let value: Value = from_str(&source).unwrap();
+        assert!(value.is_object(), "{source}: {value:?}");
+        assert_eq!(to_string(&value).unwrap(), source);
+        assert_eq!(
+            from_str::<Value>(&to_string(&value).unwrap()).unwrap(),
+            value
+        );
+        let document = Document::parse(&source).unwrap();
+        assert_eq!(document.to_value(), value, "{source}");
+        assert!(from_str::<Number>(&source).is_err(), "{source}");
+    }
+    // Duplicate keys and nested positions follow the same rule.
+    for source in [
+        format!(r#"{{"{TOKEN}":"1","{TOKEN}":"2"}}"#),
+        format!(r#"[{{"{TOKEN}":"1"}}]"#),
+        format!(r#"{{"{TOKEN}":"abc"}}"#),
+    ] {
+        let value: Value = from_str(&source).unwrap();
+        assert_eq!(
+            Document::parse(&source).unwrap().to_value(),
+            value,
+            "{source}"
+        );
+        assert!(!value.is_number());
+    }
+    // A wide integer text is the one number the token carries.
+    for text in [TWO_POW_64, "-9223372036854775809", TWO_POW_200] {
+        let source = format!(r#"{{"{TOKEN}":"{text}"}}"#);
+        let value: Value = from_str(&source).unwrap();
+        assert_eq!(value.as_number().unwrap().as_str(), text);
+        assert_eq!(Document::parse(&source).unwrap().to_value(), value);
+        assert_eq!(from_str::<Number>(&source).unwrap().as_str(), text);
+    }
+}
 #[test]
 fn a_typed_number_field_holds_any_json_integer() {
     #[derive(Debug, PartialEq, Deserialize, Serialize)]

@@ -435,14 +435,8 @@ impl<'de> Deserialize<'de> for Value {
                 // object costs one length comparison and the parsing loop is
                 // the plain one.
                 #[cfg(not(feature = "arbitrary_precision"))]
-                if values.len() == 1 {
-                    if let Some((key, Value::String(text))) = values.iter().next() {
-                        if key.len() == crate::number::NUMBER_TOKEN.len() {
-                            if let Some(number) = token_number(key, text) {
-                                return Ok(Value::Number(number));
-                            }
-                        }
-                    }
+                if let Some(number) = token_object_number(&values) {
+                    return Ok(Value::Number(number));
                 }
                 Ok(Value::Object(values))
             }
@@ -451,14 +445,37 @@ impl<'de> Deserialize<'de> for Value {
     }
 }
 
-/// The number a one-member object holds when its member is the number token
-/// with the text of one valid JSON number (without `arbitrary_precision`).
+/// The number a parsed object stands for, without `arbitrary_precision`: an
+/// object that is the number token alone with the digits of an integer outside
+/// `i64`/`u64` as its text (what this crate hands a visitor for such an
+/// integer). Any other object is just an object, so a document that was
+/// written out reads back as it was. `Document::to_value` applies the same
+/// rule to the object it builds.
+///
+/// A one-member object costs one length comparison; only a token key is
+/// looked at further.
+#[cfg(not(feature = "arbitrary_precision"))]
+#[inline]
+pub(crate) fn token_object_number(values: &Map<String, Value>) -> Option<Number> {
+    if values.len() != 1 {
+        return None;
+    }
+    let (key, Value::String(text)) = values.iter().next()? else {
+        return None;
+    };
+    if key.len() != crate::number::NUMBER_TOKEN.len() {
+        return None;
+    }
+    token_number(key, text)
+}
+
 #[cfg(not(feature = "arbitrary_precision"))]
 #[cold]
 #[inline(never)]
 fn token_number(key: &str, text: &str) -> Option<Number> {
-    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_text(Cow::Borrowed(text)))?
+    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(Cow::Borrowed(text)))?
 }
+
 impl fmt::Display for Value {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match crate::to_string(self) {

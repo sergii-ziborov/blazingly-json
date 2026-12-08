@@ -378,9 +378,15 @@ fn the_number_struct_is_a_number_in_every_build() {
 
 #[test]
 fn the_token_map_is_read_as_a_number() {
-    let value: Value = from_str(&format!(r#"{{"{TOKEN}":"123"}}"#)).unwrap();
-    assert_eq!(value, Value::from(123_u8));
-    assert!(value.as_number().unwrap().is_u64());
+    // With the feature the token is strict: any number text. Without it, only
+    // an integer outside i64/u64 is the token (`123` is an ordinary object;
+    // see `an_object_with_the_token_key_is_still_an_object`).
+    #[cfg(feature = "arbitrary_precision")]
+    {
+        let value: Value = from_str(&format!(r#"{{"{TOKEN}":"123"}}"#)).unwrap();
+        assert_eq!(value, Value::from(123_u8));
+        assert!(value.as_number().unwrap().is_u64());
+    }
     let value: Value = from_str(&format!(r#"{{"{TOKEN}":"{TWO_POW_200}"}}"#)).unwrap();
     assert_eq!(value.as_number().unwrap().as_str(), TWO_POW_200);
     let number: Number = from_str(&format!(r#"{{"{TOKEN}":"-{TWO_POW_200}"}}"#)).unwrap();
@@ -400,6 +406,11 @@ fn an_object_with_the_token_key_is_still_an_object() {
         format!(r#"{{"{TOKEN}":"1","x":2}}"#),
         format!(r#"{{"{TOKEN}":"1e999"}}"#),
         format!(r#"{{"{TOKEN}":""}}"#),
+        // A valid number that is not an integer outside i64/u64.
+        format!(r#"{{"{TOKEN}":"123"}}"#),
+        format!(r#"{{"{TOKEN}":"-9223372036854775808"}}"#),
+        format!(r#"{{"{TOKEN}":"1.5"}}"#),
+        format!(r#"{{"{TOKEN}":"-0"}}"#),
     ] {
         let value: Value = from_str(&input).unwrap();
         assert!(value.is_object(), "{input}");
