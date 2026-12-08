@@ -369,24 +369,42 @@ Deliberate 0.1 exclusions:
 - arbitrary-precision numbers;
 - JSON5, comments, trailing commas, NaN, and infinities;
 - `preserve_order`;
-- synchronous `Read`-based incremental parsing;
 - private `serde_json` implementation details other than the established
   `RawValue` Serde token used for serializer interoperability.
 
-## Features and 
-o_std`
+## Features and `no_std`
 
-- std (default): enables std::io and the std::error::Error impl.
-- lloc: the library is #![no_std] and needs only a global allocator. Use
-  default-features = false, features = ["alloc"]. 	o_writer, Serializer and
-  RawValue::write_to stay available through the lazingly_json::io::Write`n  shim; with std that path is std::io::Write. As with serde_json, a
-  #![no_std] crate that implements the shim trait for its own type breaks if
-  another crate in the graph enables std.
-- derive: #[derive(JsonObject)]. The generated code and json! also expand
-  in a #![no_std] crate.
+- `std` (default): enables `std::io` (the reader functions below) and the
+  `std::error::Error` impl.
+- `alloc`: the library is `#![no_std]` and needs only a global allocator. Use
+  `default-features = false, features = ["alloc"]`. `to_writer`, `Serializer`
+  and `RawValue::write_to` stay available through the
+  `blazingly_json::io::Write` shim; with `std` that path is `std::io::Write`.
+  As with `serde_json`, a `#![no_std]` crate that implements the shim trait
+  for its own type breaks if another crate in the graph enables `std`.
+- `derive`: `#[derive(JsonObject)]`. The generated code and `json!` also
+  expand in a `#![no_std]` crate.
 
-CI builds the library for 	humbv7em-none-eabihf and
-iscv32imac-unknown-none-elf without std.
+CI builds the library for `thumbv7em-none-eabihf` and
+`riscv32imac-unknown-none-elf` without `std`.
+
+## Readers and value streams
+
+- `Deserializer::into_iter` (also without `std`): whitespace-separated values
+  in one slice, with `serde_json`'s `StreamDeserializer` semantics up to the
+  first error, after which it stops.
+- `from_reader` / `from_reader_with` (`std`): read to the end, then parse
+  like `from_slice`. `Limits::max_input` bounds the bytes read.
+- `stream_from_reader` / `stream_from_reader_with` (`std`): values from a
+  reader that may never end. They give the same values, first error and
+  positions as `Deserializer::into_iter` over the same bytes, however the
+  reader splits them; `max_input` bounds each value.
+- `json_lines` / `json_lines_with` (`std`): one value per line; a bad line is
+  reported and the stream goes on.
+
+The reader functions read in 64 KiB pieces, so they do not need a
+`BufReader`. Values must own their data (`DeserializeOwned`; `Box<RawValue>`
+works).
 
 ## Dependencies and safety
 
