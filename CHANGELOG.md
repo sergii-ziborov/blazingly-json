@@ -35,6 +35,8 @@
 - `stream_from_reader`, `stream_from_reader_with` and `ReaderStream` (`std`):
   a value stream from any `std::io::Read`.
 - `pub mod io`: `std::io` with `std`, a minimal `Write` shim without it.
+- The streams and the `Document` iterators implement `Debug` (without
+  requiring it of the item or reader type).
 - `no_std` support: the `std` (default) and `alloc` features; without `std`
   the crate is `#![no_std]` and needs only a global allocator. CI builds it
   for `thumbv7em-none-eabihf` and `riscv32imac-unknown-none-elf`.
