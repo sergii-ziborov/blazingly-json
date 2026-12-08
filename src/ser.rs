@@ -1403,13 +1403,9 @@ impl ser::Serializer for ValueSerializer {
     }
 
     fn serialize_i128(self, value: i128) -> Result<Value> {
-        if let Ok(value) = u64::try_from(value) {
-            Ok(Value::from(value))
-        } else if let Ok(value) = i64::try_from(value) {
-            Ok(Value::from(value))
-        } else {
-            Err(Error::message("i128 is outside JSON range"))
-        }
+        Number::from_i128(value)
+            .map(Value::Number)
+            .ok_or_else(|| Error::message("i128 is outside JSON range"))
     }
 
     fn serialize_u8(self, value: u8) -> Result<Value> {
@@ -1429,9 +1425,9 @@ impl ser::Serializer for ValueSerializer {
     }
 
     fn serialize_u128(self, value: u128) -> Result<Value> {
-        let value =
-            u64::try_from(value).map_err(|_| Error::message("u128 is outside JSON range"))?;
-        Ok(Value::from(value))
+        Number::from_u128(value)
+            .map(Value::Number)
+            .ok_or_else(|| Error::message("u128 is outside JSON range"))
     }
 
     fn serialize_f32(self, value: f32) -> Result<Value> {

@@ -82,7 +82,7 @@ impl<'de> de::Deserializer<'de> for Value {
     }
 
     fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_u128(unsigned(&self)?)
+        visitor.visit_u128(unsigned_u128(&self)?)
     }
 
     fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -270,6 +270,12 @@ fn unsigned<T: TryFrom<u64>>(value: &Value) -> Result<T> {
         .as_u64()
         .ok_or_else(|| type_error("unsigned integer", value))?;
     T::try_from(value).map_err(|_| Error::message("integer is out of range"))
+}
+
+fn unsigned_u128(value: &Value) -> Result<u128> {
+    value
+        .as_u128()
+        .ok_or_else(|| type_error("unsigned integer", value))
 }
 
 fn float(value: &Value) -> Result<f64> {

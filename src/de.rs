@@ -1843,6 +1843,20 @@ impl ParsedNumber<'_> {
     }
 }
 
+/// Parses exactly one JSON number token, with no surrounding whitespace, into
+/// a [`crate::Number`] (`Number::from_str`).
+pub(crate) fn number_from_str(input: &str) -> Result<crate::Number> {
+    let mut deserializer = Deserializer::from_str(input);
+    if !matches!(input.as_bytes().first(), Some(b'-' | b'0'..=b'9')) {
+        return Err(deserializer.error("invalid number"));
+    }
+    let number = deserializer.parse_number()?;
+    if deserializer.index != input.len() {
+        return Err(deserializer.error("trailing characters"));
+    }
+    deserializer.located(number.visit_any(crate::number::NumberVisitor))
+}
+
 /// Deserializes one complete JSON value from a byte slice.
 ///
 /// # Errors

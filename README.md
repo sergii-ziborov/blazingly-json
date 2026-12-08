@@ -340,7 +340,9 @@ if let Some((method, limit)) = recognized {
 
 ## Supported surface
 
-- `Value`, `Map<String, Value>`, `Number`, and `json!`;
+- `Value`, `Map<String, Value>`, `Number`, and `json!`; `Number` is `Clone`
+  but not `Copy` since 0.2.0, and has `as_u128`, `from_i128`, `from_u128` and
+  `FromStr` (one JSON number, no surrounding whitespace);
 - `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`;
 - `JsonObject::from_json_str_with` / `from_json_slice_with` sharing the same `Limits`;
 - `to_string`, pretty/string/vector/writer variants, `to_vec_reuse`,

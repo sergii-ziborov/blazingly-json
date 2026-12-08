@@ -100,6 +100,14 @@ impl Value {
     }
 
     #[must_use]
+    pub fn as_u128(&self) -> Option<u128> {
+        match self {
+            Self::Number(value) => value.as_u128(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Number(value) => value.as_f64(),
@@ -362,6 +370,18 @@ impl<'de> Deserialize<'de> for Value {
 
             fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
                 Ok(Value::from(value))
+            }
+
+            fn visit_i128<E: serde::de::Error>(self, value: i128) -> Result<Self::Value, E> {
+                Number::from_i128(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("integer is out of range"))
+            }
+
+            fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                Number::from_u128(value)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("integer is out of range"))
             }
 
             fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
