@@ -172,7 +172,10 @@ fn values_pass_between_the_crates_in_both_directions() {
     let their_value = serde_json::Value::deserialize(&mut deserializer).unwrap();
     deserializer.end().unwrap();
     assert_eq!(their_value, theirs);
-    assert_eq!(serde_json::to_string(&their_value).unwrap(), expected_theirs);
+    assert_eq!(
+        serde_json::to_string(&their_value).unwrap(),
+        expected_theirs
+    );
     assert_eq!(bj::to_string(&their_value).unwrap(), expected_theirs);
 
     // Our Value from serde_json's text deserializer keeps the text it is
@@ -205,10 +208,9 @@ fn values_pass_between_the_crates_in_both_directions() {
         let ours_as_theirs: serde_json::Number = bj::from_value(bj::Value::Number(ours.clone()))
             .unwrap_or_else(|error| panic!("{text}: {error}"));
         assert_eq!(ours_as_theirs, theirs);
-        let theirs_as_ours: bj::Number = serde_json::from_value(serde_json::Value::Number(
-            theirs.clone(),
-        ))
-        .unwrap_or_else(|error| panic!("{text}: {error}"));
+        let theirs_as_ours: bj::Number =
+            serde_json::from_value(serde_json::Value::Number(theirs.clone()))
+                .unwrap_or_else(|error| panic!("{text}: {error}"));
         assert_eq!(theirs_as_ours.to_string(), theirs.to_string());
         assert_eq!(bj::to_string(&theirs).unwrap(), theirs.to_string());
         assert_eq!(serde_json::to_string(&ours).unwrap(), text);
@@ -221,7 +223,10 @@ fn documents_serialize_numbers_verbatim_through_both_serializers() {
     let document = bj::Document::parse(&input).unwrap();
     assert_eq!(bj::to_string(&document).unwrap(), input);
     assert_eq!(serde_json::to_string(&document).unwrap(), input);
-    assert_eq!(document.to_value(), bj::from_str::<bj::Value>(&input).unwrap());
+    assert_eq!(
+        document.to_value(),
+        bj::from_str::<bj::Value>(&input).unwrap()
+    );
 }
 
 #[test]
@@ -252,6 +257,66 @@ fn integers_in_range_are_still_visited_natively() {
     assert!(serde_json::from_str::<Float>("5.5").is_err());
 }
 
+#[test]
+fn values_visit_numbers_like_serde_json_values() {
+    // From a Value (not from text), serde_json visits a wide integer as
+    // u128/i128 and a float whose text is its f64's shortest spelling as f64.
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum Any {
+        Signed(i64),
+        Wide(u128),
+        Float(f64),
+        Text(String),
+    }
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum Float {
+        Number(f64),
+        Text(String),
+    }
+    for text in [
+        "1.5",
+        "2.25",
+        "1.0",
+        "0.1",
+        "-0.0",
+        "1.00",
+        "1e2",
+        "1E400",
+        "0",
+        "100000000000000000000",
+        "340282366920938463463374607431768211455",
+        "-170141183460469231731687303715884105729",
+    ] {
+        let ours: bj::Value = bj::from_str(text).unwrap();
+        let theirs: serde_json::Value = serde_json::from_str(text).unwrap();
+        let ours_any = bj::from_value::<Any>(ours.clone()).map_err(|error| error.to_string());
+        let theirs_any =
+            serde_json::from_value::<Any>(theirs.clone()).map_err(|error| error.to_string());
+        assert_eq!(ours_any, theirs_any, "{text}");
+        let back: bj::Value = bj::from_value(ours.clone()).unwrap();
+        assert_eq!(back, ours, "{text}");
+        assert_eq!(bj::to_string(&back).unwrap(), text, "{text}");
+    }
+    // The documented exception: serde_json's parser reads -0 as the integer
+    // 0; here it stays the text -0, a float, and reaches `deserialize_any`
+    // as the token map, which no variant above accepts.
+    let ours: bj::Value = bj::from_str("-0").unwrap();
+    assert!(bj::from_value::<Any>(ours).is_err());
+    let theirs: serde_json::Value = serde_json::from_str("-0").unwrap();
+    assert_eq!(
+        serde_json::from_value::<Any>(theirs).unwrap(),
+        Any::Signed(0)
+    );
+
+    let ours: bj::Value = bj::from_str("[1.5, 2.25]").unwrap();
+    let theirs: serde_json::Value = serde_json::from_str("[1.5, 2.25]").unwrap();
+    assert_eq!(
+        bj::from_value::<Vec<Float>>(ours).unwrap(),
+        serde_json::from_value::<Vec<Float>>(theirs).unwrap()
+    );
+}
 fn suite_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../json_test_suite/test_parsing")
 }
@@ -273,11 +338,9 @@ fn same_value(ours: &bj::Value, theirs: &serde_json::Value) -> bool {
         }
         (bj::Value::Object(left), serde_json::Value::Object(right)) => {
             left.len() == right.len()
-                && left.iter().all(|(key, left)| {
-                    right
-                        .get(key)
-                        .is_some_and(|right| same_value(left, right))
-                })
+                && left
+                    .iter()
+                    .all(|(key, left)| right.get(key).is_some_and(|right| same_value(left, right)))
         }
         _ => false,
     }

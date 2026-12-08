@@ -208,9 +208,12 @@ impl Number {
         is_number_token(text.as_bytes()).then(|| Self::from_valid_text(text))
     }
 
-    /// Visits the number as the text parser would: an integer in range
-    /// natively, a float as `f64`, or (with `arbitrary_precision`) a number
-    /// kept as text through the private token map.
+    /// Visits the number as `serde_json`'s `Number` deserializer does: an
+    /// integer in range natively, a float as `f64`. With
+    /// `arbitrary_precision`, a number kept as text is visited as `u128` or
+    /// `i128` when it is an integer that fits one, as `f64` when its text is
+    /// exactly how that `f64` is written (so nothing is lost), and through the
+    /// private token map otherwise.
     pub(crate) fn visit<'de, V: serde::de::Visitor<'de>>(
         self,
         visitor: V,
@@ -220,11 +223,31 @@ impl Number {
             Repr::I64(value) => visitor.visit_i64(value),
             Repr::F64(value) => visitor.visit_f64(value),
             #[cfg(feature = "arbitrary_precision")]
-            Repr::Text(text) => {
-                visitor.visit_map(NumberTokenMap::new(Cow::Owned(text.into_string())))
-            }
+            Repr::Text(text) => visit_text(text, visitor),
         }
     }
+}
+
+#[cfg(feature = "arbitrary_precision")]
+fn visit_text<'de, V: serde::de::Visitor<'de>>(
+    text: Box<str>,
+    visitor: V,
+) -> crate::Result<V::Value> {
+    if is_integer_text(&text) {
+        if let Ok(value) = text.parse::<u128>() {
+            return visitor.visit_u128(value);
+        }
+        if let Ok(value) = text.parse::<i128>() {
+            return visitor.visit_i128(value);
+        }
+    } else if let Some(value) = text_f64(&text) {
+        // Only the spelling the serializer writes back, so a `Value` built
+        // from the visit is equal to this one and prints the same text.
+        if *zmij::Buffer::new().format_finite(value) == *text {
+            return visitor.visit_f64(value);
+        }
+    }
+    visitor.visit_map(NumberTokenMap::new(Cow::Owned(text.into_string())))
 }
 
 /// `text` without a fraction, an exponent, or the `-0` that the parser

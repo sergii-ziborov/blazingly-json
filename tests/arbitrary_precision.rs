@@ -360,3 +360,39 @@ proptest! {
         prop_assert!(from_str_with::<Value>(&text, Limits::DEFAULT.max_number(text.len())).is_ok());
     }
 }
+
+#[test]
+fn from_value_visits_shortest_floats_and_wide_integers_natively() {
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum Any {
+        Float(f64),
+        Text(String),
+    }
+    let value: Value = from_str(&format!("[1.5, 2.25, 0.1, 1.50, 1e2, {FORTY_DIGITS}]")).unwrap();
+    let visited = from_value::<Vec<Value>>(value.clone()).unwrap();
+    assert_eq!(Value::Array(visited.clone()), value);
+    assert_eq!(
+        to_string(&visited).unwrap(),
+        format!("[1.5,2.25,0.1,1.50,1e2,{FORTY_DIGITS}]")
+    );
+    let items = value.as_array().unwrap();
+    assert_eq!(
+        from_value::<Any>(items[0].clone()).unwrap(),
+        Any::Float(1.5)
+    );
+    assert_eq!(
+        from_value::<Any>(items[2].clone()).unwrap(),
+        Any::Float(0.1)
+    );
+    // Not the shortest spelling: the token map, which no variant accepts.
+    assert!(from_value::<Any>(items[3].clone()).is_err());
+    assert!(from_value::<Any>(items[4].clone()).is_err());
+    // A wide integer that fits u128 is visited as one.
+    let wide: Value = from_str("340282366920938463463374607431768211455").unwrap();
+    assert_eq!(from_value::<u128>(wide.clone()).unwrap(), u128::MAX);
+    assert_eq!(
+        from_value::<Number>(wide.clone()).unwrap(),
+        *wide.as_number().unwrap()
+    );
+}

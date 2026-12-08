@@ -403,10 +403,17 @@ Deliberate exclusions:
   `arbitrary_precision` feature; `serde_json`'s parser respells `-0` as `0`
   and exponents as `e+N`, this crate does not. Typed targets (`f64`, `u64`,
   `u128`, structs) are parsed as without the feature. Like `serde_json`'s,
-  the feature changes `deserialize_any` for every visitor: floats and wide
-  integers arrive as the one-entry token map, so an untagged enum with an
-  `f64` variant no longer matches a float (an untagged `u64` variant still
-  matches in-range integers). Applications should opt in, not libraries.
+  the feature changes `deserialize_any` for every visitor: from text, floats
+  and wide integers arrive as the one-entry token map, so an untagged enum
+  with an `f64` variant no longer matches a float (an untagged `u64` variant
+  still matches in-range integers). From a `Value` (`from_value`), as from
+  `serde_json`'s `Value`, a wide integer is visited as `u128`/`i128` and a
+  float whose text is its `f64`'s shortest spelling (`1.5`, not `1.50` or
+  `1e2`) as `f64`; other text numbers are the token map. Because `-0` stays
+  a float spelled `-0` (where `serde_json`'s parser reads the integer `0`),
+  it always reaches `deserialize_any` as the token map: an internally
+  tagged or untagged enum with an `f64` or `i64` field rejects `-0` with
+  the feature on. Applications should opt in, not libraries.
   Each text number is one allocation, so set `Limits::max_number` for
   untrusted input.
 
