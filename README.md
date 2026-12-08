@@ -573,14 +573,16 @@ for a serde-derive struct with an `f64` (typed), the same without the float
 
 | probe | 0.2.1 before this work | now | `serde_json` | `serde-json-core` |
 |---|---:|---:|---:|---:|
-| typed (parse and write back) | 66 438 | 53 770 | 33 902 | 42 505 |
+| typed (parse and write back) | 66 438 | 40 490 | 33 902 | 42 505 |
 | typed int | 37 138 | 28 572 | 33 182 | 7 955 |
-| `Value` | 48 396 | 46 150 | 17 486 | n/a |
-| `Document` | 40 396 | 37 094 | n/a | n/a |
+| `Value` | 48 396 | 32 230 | 17 486 | n/a |
+| `Document` | 40 396 | 22 656 | n/a | n/a |
 
 `serde_json` without `float_roundtrip` does not round floats correctly;
-this crate does, which is where most of the remaining flash goes (the float
-fallback is `core`'s parser). The rest of what a build links is up to you:
+this crate does, with its own parser (about 2.7 KB of the flash above on
+`thumbv7em`, 3.6 KB on `riscv32imc`) instead of `core`'s, whose float parser,
+with its 10 KB power table, would add 13 to 16 KB. The rest of what a build
+links is up to you:
 
 - **Error messages.** `serde`'s default text for a wrong-typed number links
   `core`'s float formatting (about 11 KB). This crate writes it with its own
@@ -652,8 +654,10 @@ works).
 
 The runtime dependencies are `serde` (traits only, without its `derive`
 feature), `memchr`, `itoa`, and `zmij`. Float parsing is in-crate (a
-safe Clinger and Eisel-Lemire fast path over `core`'s correctly rounded
-`FromStr`). `serde_json` is a development-only oracle for differential tests and
+safe Clinger and Eisel-Lemire fast path, an Eisel-Lemire slow path with an
+error interval for the whole exponent range, and an exact big-integer
+comparison for the few inputs left; it uses no `core` float parsing, and no
+heap). `serde_json` is a development-only oracle for differential tests and
 benchmarks. Tokio, Hyper, and Axum are absent.
 
 `unsafe_code` is denied crate-wide. The sole exception is `raw_value.rs`,

@@ -116,6 +116,26 @@ no trait bound is added.
   without a float 8.7 KB smaller.
 - `Limits::max_depth` documents the stack a level costs and recommends a low
   limit on a small stack.
+- Floats that leave the fast paths are parsed in-crate, correctly rounded and without
+  `core`'s float parser: Eisel-Lemire over the whole `f64` and `f32` range
+  (including subnormals) with an explicit error interval, then an exact comparison
+  of the digits (at most 768, as in `core`) with the halfway point in a
+  fixed-size big integer for the inputs the interval cannot decide. No heap (a
+  token with an exponent of 2^16 or more used to allocate a `String`), no new
+  dependency, no `unsafe`, and the fast paths are unchanged. Results are
+  bit-identical to `str::parse`: checked on 482 million tokens, each as `f64` and
+  `f32` (random, exponent bands, 20 to 5,000 digits, exact halfway points and
+  their neighbours, a subnormal's 770-digit halfway point, spelling variants), 0
+  differences (`cargo test --release --lib float::slow::tests::differential_long -- --ignored`).
+  Hard inputs are faster than before (in-process A/B, pinned to one core, medians of
+  three runs): 17 digits outside the table 9% faster, 20 to 40 digits 19%, 17-digit
+  subnormals the same as before for `f64` and 2.2x faster for `f32`, exact halfway
+  cases 3.8x, 800 digits 2x, a subnormal's 770-digit halfway point 3.3x (and 3.3x
+  faster than `core`'s own parser on it); ordinary floats are unchanged. Flash on an
+  embedded target: a typed
+  struct with an `f64` is another 14.7 KB smaller on `thumbv7em` and 13.3 KB on
+  `riscv32imc` (`opt-level = "z"`, LTO), a `Document` 15.2 and 14.4 KB, and no
+  `dec2flt` symbol is linked. (`examples/float_hard.rs` times the hard cases against `core`.)
 
 ## 0.2.0 (2026-12-08)
 

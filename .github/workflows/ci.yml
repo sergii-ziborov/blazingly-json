@@ -116,9 +116,9 @@ jobs:
       # one on purpose when a change adds code, never to make a run pass.
       - name: Flash size of the probes
         env:
-          BUDGET_typed_riscv32imc: "58000"
-          BUDGET_value_riscv32imc: "50000"
-          BUDGET_doc_riscv32imc: "40500"
+          BUDGET_typed_riscv32imc: "44000"
+          BUDGET_value_riscv32imc: "35500"
+          BUDGET_doc_riscv32imc: "25000"
           BUDGET_ser_riscv32imc: "10000"
         run: |
           { echo '### Flash size of the probes (bytes, opt-level z, LTO)'; echo; ci/size-report.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
