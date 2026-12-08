@@ -7,3 +7,4 @@ WEAVATRIX.md
 
 /ci/nostd-smoke/target/
 /tests/ap_differential/target/
+/ci/size-probe/target/

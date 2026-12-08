@@ -1,0 +1,39 @@
+[package]
+name = "size-probe"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.78"
+publish = false
+
+# Firmware-shaped probes of what the library costs in flash: a linked
+# `#![no_main]` binary with a bump allocator, one feature per probe. CI builds
+# it for the embedded targets and prints the sizes (ci/size-report.sh). Not a
+# member of the repository workspace.
+[workspace]
+
+[[bin]]
+name = "probe"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+typed = []      # a serde-derive struct with an f64: parse and serialize back
+typed_int = []  # the same struct without the float
+parse_only = [] # typed parse only
+value = []      # parse into Value, read three fields
+doc = []        # parse into Document, read three fields
+ser = []        # serialize a struct only
+empty = []      # allocator and panic handler only
+
+[dependencies]
+serde = { version = "1.0.229", default-features = false, features = ["derive"] }
+blazingly-json = { path = "../..", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = false

@@ -37,6 +37,13 @@ jobs:
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,derive --lib --tests -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,arbitrary_precision --lib --tests -- -D warnings
+      # Compact error messages: a cfg an application sets, so a separate build.
+      - run: cargo test --locked --lib --test compact_errors
+        env:
+          RUSTFLAGS: --cfg blazingly_json_compact_errors
+      - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
+        env:
+          RUSTFLAGS: --cfg blazingly_json_compact_errors
       - name: Test the packaged crate
         if: runner.os == 'Linux'
         shell: bash
@@ -80,7 +87,41 @@ jobs:
       # derive and json! expanded in a #![no_std] user crate that imports no alloc items.
       - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml --target thumbv7em-none-eabihf
       - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml --target riscv32imac-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf
+        env:
+          RUSTFLAGS: --cfg blazingly_json_compact_errors
 
+  # riscv32imc (ESP32-C3 class: no atomics, no unaligned loads) has no prebuilt
+  # core, so core and alloc are built from source: nightly with rust-src.
+  nostd-riscv32imc:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: thumbv7em-none-eabihf
+          components: rust-src, llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            ci/nostd-smoke
+            ci/size-probe
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,arbitrary_precision -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
+      - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
+      # Firmware-shaped probes, linked: what the library costs in flash. The
+      # budgets are a little above the sizes measured when they were set; raise
+      # one on purpose when a change adds code, never to make a run pass.
+      - name: Flash size of the probes
+        env:
+          BUDGET_typed_riscv32imc: "58000"
+          BUDGET_value_riscv32imc: "50000"
+          BUDGET_doc_riscv32imc: "40500"
+          BUDGET_ser_riscv32imc: "10000"
+        run: |
+          { echo '### Flash size of the probes (bytes, opt-level z, LTO)'; echo; ci/size-report.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
   fuzz:
     runs-on: ubuntu-24.04
     steps:

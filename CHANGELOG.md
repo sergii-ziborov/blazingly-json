@@ -24,7 +24,21 @@ no trait bound is added.
   `PartialEq<i128>`/`PartialEq<u128>` for `Value`.
 - A typed `Number` field (`struct Event { id: Number }`) holds any JSON
   integer and writes it back exactly, in every format this crate writes.
-
+- Opt-in compact error messages: `--cfg blazingly_json_compact_errors`, set by an
+  application in `RUSTFLAGS` or `.cargo/config.toml` (a cfg, so no library in the
+  tree can turn it on). No message is formatted through `core::fmt`: custom
+  validation text is `invalid data`, `invalid type`/`invalid value`/`invalid
+  length` name the kind only, `unknown variant`/`unknown field` drop the expected
+  list, and field names are kept. The category, line, column and byte offset are
+  unchanged.
+- `tests/thread_safety.rs` pins at compile time that the public types are `Send`,
+  `Sync` and `Unpin` whenever their parameters are, and runs parallel parses
+  against the sequential result; `examples/parallel_json_lines.rs` parses a JSON
+  Lines file on every core with `std::thread::scope`. README: "Threads" and
+  "Embedded targets" (sizes, RAM, stack, `Limits::max_depth` for a small stack).
+- CI: `riscv32imc-unknown-none-elf` (built with `-Zbuild-std`), a flash-size
+  report with budgets (`ci/size-report.sh`, `ci/size-probe`), and the compact
+  error messages.
 ### Changed
 
 - Inputs that used to fail with `integer is out of range` now succeed for
@@ -80,6 +94,28 @@ no trait bound is added.
   `i_number_very_big_negative_int` are accepted.
 - The `arbitrary_precision` feature behaves as in 0.2.0. It now only adds floats
   and `-0` kept as text, and the strict private-token reading.
+- The `invalid type` and `invalid value` messages are `serde_json`'s: a float is
+  written with the shortest digits (`floating point `1e+300``, was a 300-digit
+  `1000...0.0`; `5e-324`, was a 327-character `0.000...5`) and a null the type
+  did not expect is `null` (was `unit value`). Everything else is the same text.
+  This also removes about 11 KB of `core`'s float formatting from a firmware that
+  does not print floats itself.
+- Errors allocate less: a fixed message is not copied (a syntax error or a
+  value of the wrong type is one allocation, the box; a `missing field` or an
+  `invalid type` from a visitor is two, was four), and a container whose visitor
+  failed no longer builds a second error for its closing bracket. A
+  `JsonObject::encode_vec` of a small object is one allocation (was five).
+- A `Document` gives back the node capacity it did not use (a parsed
+  `medium.json` keeps 120 KB, was 173 KB; a dense array of integers 320 KB, was
+  623 KB), reserves `len / 12 + 8` nodes instead of `len / 8 + 4` on a 32-bit
+  target, and a flat document no longer allocates the container stack (384 bytes).
+- The string scanner and the `Document` digit step use 32-bit words on a 32-bit
+  target (64-bit targets compile the same code as before).
+- Flash on an embedded target: a typed struct with an `f64` is 12.6 KB smaller
+  on `thumbv7em` and `riscv32imc` (`opt-level = "z"`, LTO), a typed struct
+  without a float 8.7 KB smaller.
+- `Limits::max_depth` documents the stack a level costs and recommends a low
+  limit on a small stack.
 
 ## 0.2.0 (2026-12-08)
 

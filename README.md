@@ -559,7 +559,76 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
   `i64`/`u64` only).
 
 CI builds the library for `thumbv7em-none-eabihf` and
-`riscv32imac-unknown-none-elf` without `std`.
+`riscv32imac-unknown-none-elf` without `std`, and for `riscv32imc-unknown-none-elf`
+(ESP32-C3 class: no atomics, no unaligned loads) with `-Zbuild-std`.
+
+### Embedded targets
+
+Sizes are from the firmware-shaped probes in `ci/size-probe` (a linked
+`#![no_main]` binary, `opt-level = "z"`, LTO, `panic = "abort"`; `ci/size-report.sh`
+prints the table and CI runs it). Flash is code plus read-only data, in bytes,
+for a serde-derive struct with an `f64` (typed), the same without the float
+(typed int), a parse into `Value` and a parse into `Document`, on
+`riscv32imc-unknown-none-elf`:
+
+| probe | 0.2.1 before this work | now | `serde_json` | `serde-json-core` |
+|---|---:|---:|---:|---:|
+| typed (parse and write back) | 66 438 | 53 770 | 33 902 | 42 505 |
+| typed int | 37 138 | 28 572 | 33 182 | 7 955 |
+| `Value` | 48 396 | 46 150 | 17 486 | n/a |
+| `Document` | 40 396 | 37 094 | n/a | n/a |
+
+`serde_json` without `float_roundtrip` does not round floats correctly;
+this crate does, which is where most of the remaining flash goes (the float
+fallback is `core`'s parser). The rest of what a build links is up to you:
+
+- **Error messages.** `serde`'s default text for a wrong-typed number links
+  `core`'s float formatting (about 11 KB). This crate writes it with its own
+  code, in `serde_json`'s wording, so a firmware that does not print floats
+  itself does not pay for it. To drop the formatting of values altogether, an
+  application (never a library) can set `--cfg blazingly_json_compact_errors`
+  in `RUSTFLAGS` or `.cargo/config.toml`:
+
+  ```toml
+  [build]
+  rustflags = ["--cfg", "blazingly_json_compact_errors"]
+  ```
+
+  Messages then name the kind and keep field and variant names, and drop the
+  values and the "expected" lists (`invalid type: floating point`, `invalid
+  length 1`, `unknown field `c``); `serde::de::Error::custom` text becomes
+  `invalid data`. `Error::category`, `line`, `column` and `byte_offset` are
+  unchanged, and they are what code should handle an error by.
+- **RAM.** A `Document` reserves its node tape up front: `len / 8 + 4` nodes on
+  a 64-bit host, `len / 12 + 8` on a 32-bit target (a node is 16 bytes), and
+  gives back what it did not use, so a parsed `Document` keeps about its
+  document's size: 120 KB for the 76.5 KB `medium.json` (it kept 173 KB).
+  A flat document does not allocate the container stack at all, and
+  `JsonObject::encode_vec` is one allocation for a small object, like
+  `to_vec`. Serialize into a buffer you keep with `to_vec_reuse` to allocate
+  nothing. `from_str` into a struct that borrows its strings allocates
+  nothing.
+- **Stack.** Parsing into `Value` recurses: 160 bytes a level on `thumbv7em`,
+  144 on `riscv32imc` (`opt-level = "z"`), so the default `max_depth` of 128 can
+  take 20 KB. Set `Limits::DEFAULT.max_depth(16)` (or whatever your stack
+  allows) on a small stack: deeper input is then a `Limit` error instead of a
+  stack overflow. `Document` parses without recursion.
+- **Floats.** `f32` fields are parsed and rounded from the digits without
+  going through `f64`, which matters on a chip with no (or a single-precision)
+  FPU. `Value` and `Document` store `f64`.
+
+## Threads
+
+blazingly-json has no global, static or thread-local state and uses no interior
+mutability. Every public type is `Send + Sync` whenever its type parameters
+are: `Value`, `Number`, `Limits`, `Error`, `Document`, `DocValue`,
+`Deserializer`, `JsonLines<R, _>`, `ReaderStream<R, _>`, `Serializer<W, _>` and
+the rest. The item type of a stream never restricts it. A `&Document` or
+`&Value` can be shared across threads, and independent parses never contend,
+so parsing scales with cores, for example over chunks of a JSON Lines file with
+`std::thread::scope` (`examples/parallel_json_lines.rs`). The guarantees are
+checked at compile time in `tests/thread_safety.rs`. `Error` is not
+`UnwindSafe` because it can wrap a `std::io::Error`.
 
 ## Readers and value streams
 

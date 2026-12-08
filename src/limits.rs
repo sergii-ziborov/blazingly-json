@@ -7,6 +7,20 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     /// Maximum nesting of arrays and objects. The default is 128.
+    ///
+    /// Parsing into a [`Value`](crate::Value) (and any recursive `Deserialize`
+    /// type) recurses once per level, and this limit is what bounds the stack
+    /// it can take. The recursion costs about 150 bytes a level on a 32-bit
+    /// embedded target built for size (measured: 160 bytes on `thumbv7em` and
+    /// 144 on `riscv32imc` at `opt-level = "z"`) and around 400 on a 64-bit host
+    /// built for speed, so the default of 128 can take 20 KB of stack, more than
+    /// a typical microcontroller task has. On a small stack, set a limit that
+    /// fits it, for example `Limits::DEFAULT.max_depth(16)`: payloads for such a
+    /// device are rarely nested deeper, and a deeper one is then a
+    /// [`ErrorCategory::Limit`](crate::ErrorCategory::Limit) error instead of a
+    /// stack overflow, which on a chip without a stack guard corrupts memory.
+    /// [`Document`](crate::Document) parses without recursion, so its stack use
+    /// does not depend on the depth of the input; the limit still applies.
     pub max_depth: usize,
     /// Maximum accepted input length in bytes.
     pub max_input: usize,
