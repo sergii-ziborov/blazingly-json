@@ -1650,6 +1650,25 @@ impl<'de> Deserializer<'de> {
             _ => return Err(self.error("invalid number")),
         }
 
+        // A float token is scanned once, by the number converter. Anything it
+        // declines (a malformed or non-finite token) takes the scan below, so
+        // error texts and positions do not change.
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if matches!(self.input.get(self.index), Some(b'.' | b'e' | b'E')) {
+            if let Some((value, consumed)) = crate::float::parse_f64(&self.input[start..])
+                .filter(|&(value, _)| value.is_finite())
+            {
+                self.index = start + consumed;
+                self.check_number_len(consumed)?;
+                return Ok(ParsedNumber {
+                    raw: self.number_text(start)?,
+                    float: true,
+                    negative,
+                    magnitude,
+                    value: Some(value),
+                });
+            }
+        }
         let mut float = false;
         if self.input.get(self.index) == Some(&b'.') {
             float = true;
@@ -1679,14 +1698,26 @@ impl<'de> Deserializer<'de> {
         }
 
         self.check_number_len(self.index.saturating_sub(start))?;
-        let raw = str::from_utf8(&self.input[start..self.index])
-            .map_err(|_| self.error("number is not ASCII"))?;
         Ok(ParsedNumber {
-            raw,
+            raw: self.number_text(start)?,
             float,
             negative,
             magnitude,
+            #[cfg(not(feature = "arbitrary_precision"))]
+            value: None,
         })
+    }
+
+    /// The text of the number token that ends at the cursor. A cursor made
+    /// from a string already holds valid UTF-8, so only `from_slice` checks.
+    #[inline]
+    fn number_text(&self, start: usize) -> Result<&'de str> {
+        if let Some(source) = self.source {
+            Ok(&source[start..self.index])
+        } else {
+            str::from_utf8(&self.input[start..self.index])
+                .map_err(|_| self.error("number is not ASCII"))
+        }
     }
 
     #[inline]
@@ -1865,10 +1896,17 @@ struct ParsedNumber<'de> {
     float: bool,
     negative: bool,
     magnitude: Option<u64>,
+    /// The finished value of a float token the fused scan converted.
+    #[cfg(not(feature = "arbitrary_precision"))]
+    value: Option<f64>,
 }
 
 impl<'de> ParsedNumber<'de> {
     fn visit_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if let Some(value) = self.value {
+            return visitor.visit_f64(value);
+        }
         if self.float || self.raw == "-0" {
             // With `arbitrary_precision`, a float and `-0` keep their text,
             // handed over borrowed in `serde_json`'s arbitrary-precision token
