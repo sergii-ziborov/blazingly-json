@@ -41,7 +41,10 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          cargo package --locked --no-verify -p blazingly-json
+          # Both crates together: the lib requires the derive crate at its own,
+          # not yet published version (=X.Y.Z, lockstep), which cargo then
+          # resolves from the workspace instead of crates.io.
+          cargo package --locked --no-verify -p blazingly-json -p blazingly-json-derive
           crate=$(ls target/package/blazingly-json-[0-9]*.crate | head -n 1)
           tar -xzf "$crate" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/$(basename "$crate" .crate)"
