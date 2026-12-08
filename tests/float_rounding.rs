@@ -288,3 +288,48 @@ fn medium_document_floats_match_core_for_value_document_and_typed() {
     from_doc.sort_unstable();
     assert_eq!(from_doc, want, "Document of the whole document");
 }
+
+/// Leading fraction zeros can cancel an exponent of any size; neither the
+/// exponent digits nor `core`'s own exponent limit (about 2^16) may cut it.
+#[test]
+fn huge_exponents_cancelled_by_leading_zeros_stay_exact() {
+    fn all_paths(text: &str, want: f64, want32: f32) {
+        assert_eq!(
+            from_str::<f64>(text).unwrap().to_bits(),
+            want.to_bits(),
+            "f64"
+        );
+        assert_eq!(
+            from_str::<f32>(text).unwrap().to_bits(),
+            want32.to_bits(),
+            "f32"
+        );
+        let value: Value = from_str(text).unwrap();
+        assert_eq!(value.as_f64().unwrap().to_bits(), want.to_bits(), "Value");
+        let number: blazingly_json::Number = text.parse().unwrap();
+        assert_eq!(number.as_f64().unwrap().to_bits(), want.to_bits(), "Number");
+        let document = Document::parse(text).unwrap();
+        assert_eq!(
+            document.root().as_f64().unwrap().to_bits(),
+            want.to_bits(),
+            "Document"
+        );
+    }
+    let zeros = "0".repeat(1_000_000);
+    // The review's case: 5e9 written with a million leading fraction zeros.
+    all_paths(&format!("0.{zeros}5e1000010"), 5e9, 5e9);
+    // Past core's exponent limit with an exact mantissa (fast path), a
+    // subnormal result (core fallback) and a truncated mantissa (core fallback).
+    let zeros = "0".repeat(100_000);
+    all_paths(&format!("0.{zeros}25e100001"), 2.5, 2.5);
+    all_paths(&format!("-0.{zeros}5e99680"), -5e-321, -0.0);
+    let digits = "12345678901234567890123";
+    let want = digits.parse::<f64>().unwrap();
+    let want32 = digits.parse::<f32>().unwrap();
+    all_paths(&format!("0.{zeros}{digits}e100023"), want, want32);
+    all_paths(&format!("1{zeros}.5e-100000"), 1.0, 1.0);
+    all_paths(&format!("0.{zeros}e100000"), 0.0, 0.0);
+    // Still out of range or zero when the exponent wins.
+    assert!(from_str::<f64>(&format!("0.{zeros}5e200000")).is_err());
+    assert_eq!(from_str::<f64>(&format!("5{zeros}e-300000")).unwrap(), 0.0);
+}

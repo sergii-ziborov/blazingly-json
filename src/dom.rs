@@ -1326,7 +1326,9 @@ impl Parser<'_> {
             };
             let exponent_start = index;
             while let Some(&digit @ b'0'..=b'9') = bytes.get(index) {
-                exponent = (exponent * 10 + i64::from(digit - b'0')).min(1 << 40);
+                exponent = exponent
+                    .saturating_mul(10)
+                    .saturating_add(i64::from(digit - b'0'));
                 index += 1;
             }
             if index == exponent_start {

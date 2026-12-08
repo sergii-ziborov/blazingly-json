@@ -33,15 +33,19 @@ const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 
 /// there, as `core` does.
 const FAST_PATH: bool = !cfg!(all(target_arch = "x86", not(target_feature = "sse2")));
 
-/// Exponent digits saturate here; anything this large is 0 or infinity anyway.
-const EXPONENT_CAP: i64 = 1_000_000;
+/// `core`'s parser stops accumulating exponent digits at about this size, so a
+/// token with a larger explicit exponent is normalized before it is handed over.
+const CORE_EXPONENT_LIMIT: u64 = 0x1_0000;
 
 struct Scanned {
     negative: bool,
     /// The decimal digits as an integer; meaningful only if `!truncated`.
     mantissa: u64,
     /// The power of ten to apply to `mantissa`; meaningful only if `!truncated`.
+    /// Exact for any token that fits in memory (it saturates only past i64).
     exp10: i64,
+    /// The written exponent (after `e`), saturating at the i64 range.
+    exponent: i64,
     /// More significant digits than fit in a `u64`.
     truncated: bool,
     /// Bytes consumed.
@@ -168,7 +172,9 @@ fn scan(bytes: &[u8]) -> Option<Scanned> {
             if digit > 9 {
                 break;
             }
-            exponent = (exponent * 10 + i64::from(digit)).min(EXPONENT_CAP);
+            // Saturating, never capped low: leading fraction zeros can cancel
+            // any exponent the input has room for.
+            exponent = exponent.saturating_mul(10).saturating_add(i64::from(digit));
             index += 1;
         }
         if index == start {
@@ -183,9 +189,53 @@ fn scan(bytes: &[u8]) -> Option<Scanned> {
         negative,
         mantissa,
         exp10: exponent.saturating_sub(fraction_digits),
+        exponent,
         truncated,
         len: index,
     })
+}
+
+/// The slow path: `core`'s correctly rounded `FromStr` on the scanned token.
+///
+/// `core` saturates a written exponent near 2^16 before applying it, which is
+/// wrong when many leading fraction zeros cancel a larger exponent
+/// (`0.000…5e1000010`). Such a token is first rewritten as `0.DIGITSeP`, with
+/// the leading zeros and the decimal point folded into a small `P`.
+#[cold]
+fn core_parse<F: core::str::FromStr>(token: &[u8], exponent: i64) -> Option<F> {
+    let text = core::str::from_utf8(token).ok()?;
+    if exponent.unsigned_abs() < CORE_EXPONENT_LIMIT {
+        return text.parse().ok();
+    }
+    let negative = token.first() == Some(&b'-');
+    let body = &token[usize::from(negative)..];
+    let mantissa_len = body
+        .iter()
+        .position(|&byte| matches!(byte, b'e' | b'E'))
+        .unwrap_or(body.len());
+    let mantissa = &body[..mantissa_len];
+    let integer_len = mantissa
+        .iter()
+        .position(|&byte| byte == b'.')
+        .unwrap_or(mantissa.len());
+    let digits = mantissa.iter().copied().filter(u8::is_ascii_digit);
+    let leading_zeros = digits.clone().take_while(|&digit| digit == b'0').count();
+    let mut normalized = crate::prelude::String::with_capacity(token.len() + 24);
+    if negative {
+        normalized.push('-');
+    }
+    normalized.push_str("0.");
+    normalized.extend(digits.skip(leading_zeros).map(char::from));
+    if normalized.ends_with('.') {
+        normalized.push('0');
+    }
+    let point = i64::try_from(integer_len)
+        .unwrap_or(i64::MAX)
+        .saturating_sub(i64::try_from(leading_zeros).unwrap_or(i64::MAX))
+        .saturating_add(exponent);
+    normalized.push('e');
+    normalized.push_str(itoa::Buffer::new().format(point));
+    normalized.parse().ok()
 }
 /// 128-bit significands of 5^q (rounded up for -27 <= q < 0, truncated otherwise) for q in -64..=64, as (high, low).
 const POW5_LO: i64 = -64;
@@ -433,10 +483,7 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Option<(f64, usize)> {
             return Some((value, scanned.len));
         }
     }
-    let value = core::str::from_utf8(&bytes[..scanned.len])
-        .ok()?
-        .parse::<f64>()
-        .ok()?;
+    let value = core_parse::<f64>(&bytes[..scanned.len], scanned.exponent)?;
     Some((value, scanned.len))
 }
 /// Parses the JSON number at the start of `bytes` as an `f32`, rounding
@@ -469,9 +516,6 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Option<(f32, usize)> {
             ));
         }
     }
-    let value = core::str::from_utf8(&bytes[..scanned.len])
-        .ok()?
-        .parse::<f32>()
-        .ok()?;
+    let value = core_parse::<f32>(&bytes[..scanned.len], scanned.exponent)?;
     Some((value, scanned.len))
 }
