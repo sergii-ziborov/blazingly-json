@@ -6,9 +6,11 @@
 //! byte that cannot continue it. Short numbers take the exact Clinger fast
 //! path (a mantissa and a power of ten that are both exactly representable,
 //! combined with one correctly rounded IEEE operation); other numbers with at
-//! most 19 significant digits and a small exponent take Eisel-Lemire; anything
-//! uncertain is handed to `core`'s `FromStr`, which is correctly rounded for
-//! any input.
+//! most 19 significant digits and a small exponent take Eisel-Lemire over a
+//! 128-bit table; anything uncertain goes to the slow path in `slow`
+//! (Eisel-Lemire over the whole range with an error interval, then an exact
+//! big-integer comparison), which is correctly rounded for any input without
+//! `core`'s float parser.
 
 // Every cast below is guarded: the mantissa is checked against 2^53 (2^24)
 // before it becomes a float, and the exponent is range-matched before it
@@ -18,6 +20,8 @@
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
+
+mod slow;
 
 /// `10^0 ..= 10^22` are exactly representable as `f64`.
 const POW10_F64: [f64; 23] = [
@@ -33,19 +37,14 @@ const POW10_F32: [f32; 11] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 
 /// there, as `core` does.
 const FAST_PATH: bool = !cfg!(all(target_arch = "x86", not(target_feature = "sse2")));
 
-/// `core`'s parser stops accumulating exponent digits at about this size, so a
-/// token with a larger explicit exponent is normalized before it is handed over.
-const CORE_EXPONENT_LIMIT: u64 = 0x1_0000;
-
 struct Scanned {
     negative: bool,
     /// The decimal digits as an integer; meaningful only if `!truncated`.
     mantissa: u64,
-    /// The power of ten to apply to `mantissa`; meaningful only if `!truncated`.
-    /// Exact for any token that fits in memory (it saturates only past i64).
+    /// The power of ten to apply to all the digits, as the integer they spell
+    /// (`mantissa`, if it holds them). Exact for any token that fits in memory
+    /// (it saturates only past i64).
     exp10: i64,
-    /// The written exponent (after `e`), saturating at the i64 range.
-    exponent: i64,
     /// More significant digits than fit in a `u64`.
     truncated: bool,
     /// Bytes consumed.
@@ -114,13 +113,35 @@ fn digit_run(bytes: &[u8], mut index: usize, mantissa: &mut u64, truncated: &mut
         if digit > 9 {
             break;
         }
-        match mantissa
+        let Some(value) = mantissa
             .checked_mul(10)
             .and_then(|value| value.checked_add(u64::from(digit)))
-        {
-            Some(value) => *mantissa = value,
-            None => *truncated = true,
+        else {
+            // The slow path reads the digits again; only the length of the
+            // rest of the run matters here.
+            *truncated = true;
+            return skip_digits(bytes, index + 1);
+        };
+        *mantissa = value;
+        index += 1;
+    }
+    index
+}
+
+/// The index after the run of ASCII digits starting at index.
+#[cold]
+#[inline(never)]
+fn skip_digits(bytes: &[u8], mut index: usize) -> usize {
+    while let Some(chunk) = bytes.get(index..index + 8) {
+        let digits = u64::from_le_bytes(chunk.try_into().unwrap()) ^ 0x3030_3030_3030_3030;
+        let non_digits =
+            (digits.wrapping_add(0x7676_7676_7676_7676) | digits) & 0x8080_8080_8080_8080;
+        if non_digits != 0 {
+            return index + (non_digits.trailing_zeros() / 8) as usize;
         }
+        index += 8;
+    }
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
         index += 1;
     }
     index
@@ -189,54 +210,11 @@ fn scan(bytes: &[u8]) -> Option<Scanned> {
         negative,
         mantissa,
         exp10: exponent.saturating_sub(fraction_digits),
-        exponent,
         truncated,
         len: index,
     })
 }
 
-/// The slow path: `core`'s correctly rounded `FromStr` on the scanned token.
-///
-/// `core` saturates a written exponent near 2^16 before applying it, which is
-/// wrong when many leading fraction zeros cancel a larger exponent
-/// (`0.000…5e1000010`). Such a token is first rewritten as `0.DIGITSeP`, with
-/// the leading zeros and the decimal point folded into a small `P`.
-#[cold]
-fn core_parse<F: core::str::FromStr>(token: &[u8], exponent: i64) -> Option<F> {
-    let text = core::str::from_utf8(token).ok()?;
-    if exponent.unsigned_abs() < CORE_EXPONENT_LIMIT {
-        return text.parse().ok();
-    }
-    let negative = token.first() == Some(&b'-');
-    let body = &token[usize::from(negative)..];
-    let mantissa_len = body
-        .iter()
-        .position(|&byte| matches!(byte, b'e' | b'E'))
-        .unwrap_or(body.len());
-    let mantissa = &body[..mantissa_len];
-    let integer_len = mantissa
-        .iter()
-        .position(|&byte| byte == b'.')
-        .unwrap_or(mantissa.len());
-    let digits = mantissa.iter().copied().filter(u8::is_ascii_digit);
-    let leading_zeros = digits.clone().take_while(|&digit| digit == b'0').count();
-    let mut normalized = crate::prelude::String::with_capacity(token.len() + 24);
-    if negative {
-        normalized.push('-');
-    }
-    normalized.push_str("0.");
-    normalized.extend(digits.skip(leading_zeros).map(char::from));
-    if normalized.ends_with('.') {
-        normalized.push('0');
-    }
-    let point = i64::try_from(integer_len)
-        .unwrap_or(i64::MAX)
-        .saturating_sub(i64::try_from(leading_zeros).unwrap_or(i64::MAX))
-        .saturating_add(exponent);
-    normalized.push('e');
-    normalized.push_str(itoa::Buffer::new().format(point));
-    normalized.parse().ok()
-}
 /// 128-bit significands of 5^q (rounded up for -27 <= q < 0, truncated otherwise) for q in -64..=64, as (high, low).
 const POW5_LO: i64 = -64;
 const POW5_HI: i64 = 64;
@@ -380,7 +358,7 @@ const POW5_128: [(u64, u64); 129] = [
 /// Returns the explicit mantissa bits and the biased exponent of a normal,
 /// finite result, or `None` whenever the answer is not certain or not a normal
 /// number (table miss, ambiguous rounding, subnormal, overflow). The caller
-/// then falls back to `core`'s `FromStr`, so `None` is always safe.
+/// then takes the slow path, so `None` is always safe.
 ///
 /// `MANT` is the explicit mantissa width, `MIN_EXP` the minimum exponent,
 /// `INF` the biased exponent of infinity, and `RTE_LO..=RTE_HI` the range of
@@ -448,8 +426,8 @@ fn eisel_lemire<
 }
 
 /// Converts `mantissa * 10^exp10` to the nearest `f64` without a fallback:
-/// Clinger's exact path, then Eisel-Lemire. `None` means "uncertain, use
-/// `core`'s parser". The caller guarantees `mantissa` holds every digit.
+/// Clinger's exact path, then Eisel-Lemire. `None` means "uncertain, use the
+/// slow path". The caller guarantees `mantissa` holds every digit.
 #[inline]
 pub(crate) fn f64_from_parts(negative: bool, mantissa: u64, exp10: i64) -> Option<f64> {
     let sign = u64::from(negative) << 63;
@@ -483,8 +461,17 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Option<(f64, usize)> {
             return Some((value, scanned.len));
         }
     }
-    let value = core_parse::<f64>(&bytes[..scanned.len], scanned.exponent)?;
-    Some((value, scanned.len))
+    let bits = slow::slow(
+        &slow::F64,
+        &bytes[..scanned.len],
+        scanned.mantissa,
+        scanned.exp10,
+        scanned.truncated,
+    );
+    Some((
+        f64::from_bits(bits | (u64::from(scanned.negative) << 63)),
+        scanned.len,
+    ))
 }
 /// Parses the JSON number at the start of `bytes` as an `f32`, rounding
 /// directly from the decimal digits (never through `f64`).
@@ -516,6 +503,15 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Option<(f32, usize)> {
             ));
         }
     }
-    let value = core_parse::<f32>(&bytes[..scanned.len], scanned.exponent)?;
-    Some((value, scanned.len))
+    let bits = slow::slow(
+        &slow::F32,
+        &bytes[..scanned.len],
+        scanned.mantissa,
+        scanned.exp10,
+        scanned.truncated,
+    );
+    Some((
+        f32::from_bits(bits as u32 | (u32::from(scanned.negative) << 31)),
+        scanned.len,
+    ))
 }
