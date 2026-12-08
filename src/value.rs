@@ -411,55 +411,54 @@ impl<'de> Deserialize<'de> for Value {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut values = Map::new();
-                // A number kept as text arrives as serde_json's one-entry
-                // token map; any other first key starts an ordinary object.
-                //
-                // With `arbitrary_precision` the token is strict: its map is a
-                // number or an error. Without it, only a map that holds the
-                // token alone, with one valid number as its text, is read as a
-                // number; every other map with that key stays the object it
-                // was before 0.2.1.
-                match map.next_key_seed(crate::number::KeyClassifier)? {
+                // A number kept as text arrives as serde_json's one-entry token
+                // map. With `arbitrary_precision` the token is strict: a map
+                // that starts with it is a number or an error.
+                #[cfg(feature = "arbitrary_precision")]
+                match map.next_key::<String>()? {
                     None => return Ok(Value::Object(values)),
-                    Some(crate::number::KeyClass::Number) => {
-                        #[cfg(feature = "arbitrary_precision")]
-                        {
-                            let number = map.next_value_seed(crate::number::NumberTextSeed)?;
-                            crate::number::finish_token_map(map)?;
-                            return Ok(Value::Number(number));
-                        }
-                        #[cfg(not(feature = "arbitrary_precision"))]
-                        {
-                            let first: Value = map.next_value()?;
-                            let next: Option<String> = map.next_key()?;
-                            if next.is_none() {
-                                if let Value::String(text) = &first {
-                                    if let Some(number) = Number::from_text(Cow::Borrowed(text)) {
-                                        return Ok(Value::Number(number));
-                                    }
-                                }
-                            }
-                            values.insert(crate::number::NUMBER_TOKEN.to_owned(), first);
-                            if let Some(key) = next {
-                                values.insert(key, map.next_value()?);
-                            }
-                        }
+                    Some(key) if key == crate::number::NUMBER_TOKEN => {
+                        let number = map.next_value_seed(crate::number::NumberTextSeed)?;
+                        crate::number::finish_token_map(map)?;
+                        return Ok(Value::Number(number));
                     }
-                    Some(crate::number::KeyClass::Map(key)) => {
+                    Some(key) => {
                         values.insert(key, map.next_value()?);
                     }
                 }
                 while let Some((key, value)) = map.next_entry()? {
                     values.insert(key, value);
                 }
+                // Without the feature, the only object read as a number is one
+                // that is the token alone with one valid number as its text.
+                // It is looked for once the object is built, so an ordinary
+                // object costs one length comparison and the parsing loop is
+                // the plain one.
+                #[cfg(not(feature = "arbitrary_precision"))]
+                if values.len() == 1 {
+                    if let Some((key, Value::String(text))) = values.iter().next() {
+                        if key.len() == crate::number::NUMBER_TOKEN.len() {
+                            if let Some(number) = token_number(key, text) {
+                                return Ok(Value::Number(number));
+                            }
+                        }
+                    }
+                }
                 Ok(Value::Object(values))
             }
         }
-
         deserializer.deserialize_any(ValueVisitor)
     }
 }
 
+/// The number a one-member object holds when its member is the number token
+/// with the text of one valid JSON number (without `arbitrary_precision`).
+#[cfg(not(feature = "arbitrary_precision"))]
+#[cold]
+#[inline(never)]
+fn token_number(key: &str, text: &str) -> Option<Number> {
+    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_text(Cow::Borrowed(text)))?
+}
 impl fmt::Display for Value {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match crate::to_string(self) {

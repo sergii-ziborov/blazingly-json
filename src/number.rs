@@ -462,50 +462,6 @@ impl serde::de::Visitor<'_> for NumberKey {
     }
 }
 
-/// The first key of a map given to the `Value` visitor: the number token, or
-/// an ordinary key.
-pub(crate) enum KeyClass {
-    Number,
-    Map(String),
-}
-
-pub(crate) struct KeyClassifier;
-
-impl<'de> DeserializeSeed<'de> for KeyClassifier {
-    type Value = KeyClass;
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> Result<KeyClass, D::Error> {
-        deserializer.deserialize_str(self)
-    }
-}
-
-impl serde::de::Visitor<'_> for KeyClassifier {
-    type Value = KeyClass;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a string key")
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<KeyClass, E> {
-        Ok(if value == NUMBER_TOKEN {
-            KeyClass::Number
-        } else {
-            KeyClass::Map(value.to_owned())
-        })
-    }
-
-    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<KeyClass, E> {
-        Ok(if value == NUMBER_TOKEN {
-            KeyClass::Number
-        } else {
-            KeyClass::Map(value)
-        })
-    }
-}
-
 /// Reads the token map's value: the number's text, which is validated.
 pub(crate) struct NumberTextSeed;
 
