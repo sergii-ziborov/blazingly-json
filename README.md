@@ -66,7 +66,16 @@ Read these with care:
   against 61.4 KB for `serde_json`, 92 KB for simd-json and 184 KB for sonic-rs.
   Without features its normal dependency tree is `itoa`, `memchr`, `serde`,
   `serde_core`, and `zmij`.
-- Synthetic data on one laptop. Your payload shape will move the ranking.
+- 0.2.1 re-run of the same harness (same machine, but busy: absolute throughput was
+  about a third of the quiet run above, and some rows spread 90% or more, so read the
+  ratios only): owned `Value` 1.04x, `Value` from `from_slice` 1.21x of
+  `serde_json`'s `from_slice`, `Document` 6.06x (sonic-rs `Value` 6.68x in the
+  default build, 7.02x native), `Vec<Record>` `from_str` 1.09x and `from_slice` 0.94x of
+  `serde_json`'s `from_str` (the `from_slice` row compares two entry points: against
+  `serde_json`'s own `from_slice` it is faster), `from_reader` 1.68x (sonic-rs
+  1.83x default, 1.96x native). The remaining `from_reader` and `from_slice` gap to
+  sonic-rs is UTF-8 validation, which sonic-rs does with `simdutf8`; closing it needs
+  an `unsafe` unchecked `&str` or a new dependency.- Synthetic data on one laptop. Your payload shape will move the ranking.
 
 ### 0.1.9 workload snapshots
 
@@ -573,9 +582,9 @@ for a serde-derive struct with an `f64` (typed), the same without the float
 
 | probe | 0.2.1 before this work | now | `serde_json` | `serde-json-core` |
 |---|---:|---:|---:|---:|
-| typed (parse and write back) | 66 438 | 40 490 | 33 902 | 42 505 |
-| typed int | 37 138 | 28 572 | 33 182 | 7 955 |
-| `Value` | 48 396 | 32 230 | 17 486 | n/a |
+| typed (parse and write back) | 66 438 | 38 948 | 33 902 | 42 505 |
+| typed int | 37 138 | 27 042 | 33 182 | 7 955 |
+| `Value` | 48 396 | 30 864 | 17 486 | n/a |
 | `Document` | 40 396 | 22 656 | n/a | n/a |
 
 `serde_json` without `float_roundtrip` does not round floats correctly;
