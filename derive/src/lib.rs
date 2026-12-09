@@ -481,9 +481,8 @@ fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
         "Cow" => FieldKind::CowStr,
         "RawJson" => FieldKind::RawJson,
         "u8" | "u16" | "u32" | "u128" | "i8" | "i16" | "i32" | "i128" | "f32" | "f64" | "usize"
-        | "isize" | "Value" | "Number" | "RawValue" | "Vec" | "Map" | "BTreeMap" | "HashMap" => {
-            FieldKind::Deserialize
-        }
+        | "isize" | "Value" | "Number" | "Decimal" | "RawValue" | "Vec" | "Map" | "BTreeMap"
+        | "HashMap" => FieldKind::Deserialize,
         _ => FieldKind::Object,
     })
 }

@@ -25,6 +25,7 @@ mod error;
 mod format;
 mod parse;
 mod round;
+pub mod serde;
 #[cfg(test)]
 mod tests;
 mod wide;
@@ -32,6 +33,8 @@ mod wide;
 pub use error::{DecimalError, DecimalErrorKind};
 pub use format::DecimalText;
 pub use round::RoundingMode;
+
+pub(crate) use self::serde::{DECIMAL_NUMBER_TOKEN, DECIMAL_TOKEN};
 
 /// The most significant digits a [`Decimal`] holds.
 const MAX_DIGITS: u32 = 38;

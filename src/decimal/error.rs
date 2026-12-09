@@ -18,7 +18,10 @@ pub enum DecimalErrorKind {
     /// conversion to an integer type that would lose a fraction or overflow.
     OutOfRange,
     /// The value reached the decimal as a binary float (an `f64`), which cannot
-    /// be trusted to hold the digits that were written.
+    /// be trusted to hold the digits that were written. This is how the default
+    /// `Deserialize` answers any `f64`, whatever the format;
+    /// [`decimal::serde::lenient`](crate::decimal::serde::lenient) accepts one
+    /// of at most 15 significant digits.
     InexactFloat,
 }
 
@@ -44,7 +47,9 @@ impl DecimalError {
                 "decimal is out of range (38 digits, scale 0..=38, or not exact in the target type)"
             }
             DecimalErrorKind::InexactFloat => {
-                "value reached the decimal as a binary float and cannot be trusted to be exact"
+                "a decimal cannot be read from a binary float (the number reached it as an f64: \
+                 through serde flatten, tag or untagged buffering, a Value, or a float-only \
+                 format); send it as a string"
             }
         }
     }
