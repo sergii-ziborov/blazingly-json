@@ -49,7 +49,9 @@ no trait bound is added.
   (`flatten`, `tag`, `untagged`), `from_value`, `serde_json` without its
   `arbitrary_precision`, and float-only formats such as TOML. The README has the
   table, path by path; every path is exact or an error, and none changes an
-  amount silently. **Writing is a string:** every serializer writes
+  amount silently (a one-entry `{"$serde_json::private::Number":"19.90"}` object
+  is the number it holds where serde buffers the input, and an error on the
+  direct typed read: always the amount the document spells). **Writing is a string:** every serializer writes
   `"19.90"`, scale kept. `decimal::serde::number` (and `::option`) writes a bare
   number through this crate's serializers instead (a string elsewhere), and
   `decimal::serde::lenient` (and `::option`) also reads an `f64` of at most 15

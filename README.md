@@ -675,7 +675,12 @@ its digits. Where a number arrives as an `f64` depends on the path:
 | CBOR, bincode, postcard (not human-readable) | the string written is exact; a float or an integer from another producer is an error | the same |
 
 Every row either gives the digits that were written or an error. None changes an
-amount without saying so. (`tests/decimal_serde.rs`, `tests/ap_differential`
+amount without saying so. One more shape is read on the buffered rows only: the
+one-entry object `{"$serde_json::private::Number":"19.90"}`, which is how
+`serde_json` with `arbitrary_precision` hands over a number kept as text, reads
+as the number it holds (serde's buffer cannot tell it from a number), while the
+direct typed read refuses it as an object. It is always exactly the amount the
+document spells, never a different one; do not write amounts that way. (`tests/decimal_serde.rs`, `tests/ap_differential`
 and `ci/decimal-diff` run every row, with amounts such as `1.000000000000000001`
 and `0.1000000000000000000001` that an `f64` cannot tell from `1` and `0.1`.)
 Prefer strings, or keep a `Decimal` out of `flatten`, `tag` and `untagged`

@@ -1468,3 +1468,30 @@ fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
         assert!(value["amount"].as_decimal().unwrap().is_identical(dec(written)));
     }
 }
+#[test]
+fn a_token_shaped_object_with_a_fraction_is_read_as_that_number_where_serde_buffers() {
+    // `{"$serde_json::private::Number":"19.90"}` is how `serde_json` with
+    // `arbitrary_precision` hands over a number kept as text, so a `Decimal`
+    // that sees this shape in a buffer reads the text it holds: the amount the
+    // document spells, exact, never a changed one. Where this crate reads the
+    // field directly (not through serde's buffer) the object is not a number,
+    // in every build.
+    let object = r#"{"$serde_json::private::Number":"19.90"}"#;
+    let typed = from_str::<Typed>(&format!(r#"{{"amount":{object}}}"#));
+    let flat = from_str::<Flat>(&format!(r#"{{"id":1,"amount":{object}}}"#));
+    let tagged = from_str::<Tagged>(&format!(r#"{{"type":"Payment","amount":{object}}}"#));
+    let untagged = from_str::<Untagged>(&format!(r#"{{"amount":{object}}}"#));
+    assert!(typed.unwrap_err().to_string().contains("decimal number"));
+    // Every buffered read agrees with itself in every build: the spelled amount.
+    assert!(flat.unwrap().inner.amount.is_identical(dec("19.90")));
+    let Tagged::Payment { amount } = tagged.unwrap();
+    assert!(amount.is_identical(dec("19.90")));
+    let Untagged::Payment { amount } = untagged.unwrap();
+    assert!(amount.is_identical(dec("19.90")));
+    // The amount is never a different one, whatever text the object holds.
+    for text in ["19.9", "0.5", "1e2", "-7", "0.1000000000000000000001"] {
+        let object = format!(r#"{{"$serde_json::private::Number":"{text}"}}"#);
+        let flat = from_str::<Flat>(&format!(r#"{{"id":1,"amount":{object}}}"#)).unwrap();
+        assert!(flat.inner.amount.is_identical(dec(text)), "{text}");
+    }
+}

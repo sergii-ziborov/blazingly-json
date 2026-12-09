@@ -29,6 +29,17 @@
 //! the `Decimal` sees it. That is an error here, never a silently changed
 //! amount; send such amounts as strings. The README has the full table.
 //!
+//! A number that `serde_json` with `arbitrary_precision` keeps as text arrives
+//! as a one-entry object, `{"$serde_json::private::Number":"19.90"}`, and a
+//! `Decimal` reads it as the number it holds. serde's buffer cannot tell that
+//! object from the same object written in a JSON document, so where a field is
+//! read from a buffer (`flatten`, `tag`, `untagged`, `from_value` into such a
+//! target) a document that spells an amount that way is read as that amount:
+//! exact, the digits it spells, never a different one. Where this crate reads
+//! the field directly it is an error ("expected a decimal number"), as is any
+//! other object, so the same document can be accepted on one path and refused
+//! on another. Do not use that object shape as a way to write an amount.
+//!
 //! A string is read as plain notation only (`"19.90"`, `"-0.5"`): an exponent
 //! in a string (`"1e5"`) is a syntax error, so a string is never a way around
 //! the number grammar. A bare number may carry an exponent.
