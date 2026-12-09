@@ -48,6 +48,11 @@ arbitrary_precision = []
 # Validate UTF-8 with the SIMD-accelerated simdutf8 crate in from_slice, from_reader
 # and Document::parse_slice. Results, error positions included, do not change.
 simdutf8 = ["dep:simdutf8"]
+# Give the float parser the full table of powers of five (651 entries, 10.4 KB,
+# like `core`'s) so that Eisel-Lemire covers every exponent in one lookup,
+# instead of the 129-entry table (2 KB) plus a composition for large exponents.
+# Faster on numbers with a large decimal exponent; parsed values do not change.
+float-table = []
 
 [dependencies]
 # Lockstep with the derive crate: its generated code uses this crate's

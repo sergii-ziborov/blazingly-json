@@ -27,9 +27,11 @@ use super::round_clear_of_halfway;
 // The library is `no_std` without the `std` feature; the test harness is not.
 extern crate std;
 
+#[cfg(not(feature = "float-table"))]
+use super::POW5_STEP;
 use super::{
     exact, floor_log2_pow5, leading_digits, mul_64_128, power_of_five, round_top, round_u128, wide,
-    Big, Format, F32, F64, MARGIN, POW5_STEP,
+    Big, Format, F32, F64, MARGIN,
 };
 use crate::float::{parse_f32, parse_f64, scan};
 use alloc::string::{String, ToString};
@@ -1075,6 +1077,41 @@ fn differential_quick() {
     assert!(total.wide_gave_up > 0, "the exact stage was never reached");
 }
 
+/// Tokens with more than 19 digits at every exponent the formats can reach
+/// (and past it), with the digits after the 19th random, all zeros, all nines,
+/// or a lone one at the end: the cases the `float-table` feature's bracketing
+/// of `[w, w + 1] * 10^q` decides without the slow path, and the ones it must
+/// hand over to it.
+#[test]
+fn long_tokens_at_every_exponent() {
+    let mut rng = Rng(0x10_4E75);
+    let mut stats = Stats::default();
+    let mut digits = Vec::new();
+    let mut buf = String::new();
+    for exp in -360_i64..=330 {
+        for count in [20_usize, 21, 25, 30, 40, 80] {
+            for variant in 0..6 {
+                random_digits(&mut rng, count, &mut digits);
+                match variant {
+                    1 => digits[19..].fill(b'0'),
+                    2 => digits[19..].fill(b'9'),
+                    3 => {
+                        digits[19..].fill(b'0');
+                        digits[count - 1] = b'1';
+                    }
+                    _ => {}
+                }
+                let point = 1 + rng.below(count as u64 - 1) as usize;
+                push_decimal(&mut rng, &mut buf, &digits, point, Some(exp));
+                check(&buf, false, &mut stats);
+            }
+        }
+    }
+    report(&stats);
+    assert_eq!(stats.mismatches, 0);
+    assert!(stats.tokens > 20_000);
+}
+
 /// The long tier, in release mode (see the module docs).
 #[test]
 #[ignore = "hundreds of millions of tokens; run with --release -- --ignored"]
@@ -1110,6 +1147,7 @@ fn top128_of_pow5(n: u32) -> (u128, i64) {
     (power.top_bits(128).0, i64::from(power.bit_len()) - 128)
 }
 
+#[cfg(not(feature = "float-table"))]
 #[test]
 fn step_table_is_exact() {
     for j in [-3_i64, -2, -1, 1, 2] {
@@ -1135,6 +1173,55 @@ fn step_table_is_exact() {
             assert!(product.compare(&target).is_le());
             assert!(target.compare(&next).is_lt());
         }
+    }
+}
+
+/// Every entry of the full table (the one behind `float-table`) against big
+/// integers: normalized, within one unit of `5^q / 2^e`, and rounded the way
+/// Eisel-Lemire's exactness checks assume: down, except for `-27 <= q < 0`,
+/// where `5^q` is not exact and the entry is rounded up.
+#[test]
+fn full_table_is_exact() {
+    use crate::float::table::{POW5_128, POW5_HI, POW5_LO};
+    assert_eq!(POW5_128.len() as i64, POW5_HI - POW5_LO + 1);
+    for q in POW5_LO..=POW5_HI {
+        let (high, low) = POW5_128[(q - POW5_LO) as usize];
+        let c = (u128::from(high) << 64) | u128::from(low);
+        assert_eq!(c >> 127, 1, "q = {q} not normalized");
+        if q >= 0 {
+            // Truncated: exactly the top 128 bits of 5^q.
+            assert_eq!(c, top128_of_pow5(q as u32).0, "5^{q}");
+        } else {
+            // With p = 5^-q and L its bit length, 5^q * 2^(L + 127) = 2^(L + 127) / p,
+            // so f = floor(2^(L + 127) / p) satisfies f * p <= 2^(L + 127) < (f + 1) * p.
+            let power = Nat::pow(5, q.unsigned_abs() as u32);
+            let mut target = Nat::from_u128(1);
+            target.shl(power.bit_len() + 127);
+            let f = c - u128::from(q >= -27);
+            assert!(
+                Nat::from_u128(f).mul(&power).compare(&target).is_le(),
+                "5^{q}: too high"
+            );
+            assert!(
+                target.compare(&Nat::from_u128(f + 1).mul(&power)).is_lt(),
+                "5^{q}: too low"
+            );
+        }
+    }
+}
+
+/// The default 129-entry table is the middle of the full one.
+#[cfg(not(feature = "float-table"))]
+#[test]
+fn default_table_is_a_slice_of_the_full_table() {
+    use crate::float::table::POW5_128 as FULL;
+    use crate::float::{POW5_128, POW5_HI, POW5_LO};
+    for q in POW5_LO..=POW5_HI {
+        assert_eq!(
+            POW5_128[(q - POW5_LO) as usize],
+            FULL[(q + 342) as usize],
+            "5^{q}"
+        );
     }
 }
 

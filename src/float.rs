@@ -11,6 +11,12 @@
 //! (Eisel-Lemire over the whole range with an error interval, then an exact
 //! big-integer comparison), which is correctly rounded for any input without
 //! `core`'s float parser.
+//!
+//! With the `float-table` feature the 128-bit table holds every power of five a
+//! finite `f64` can need (`core`'s 651 entries, 10.4 KB, instead of 129 entries),
+//! so Eisel-Lemire covers every exponent, the slow path looks `5^q` up instead of
+//! composing it, and a token with more than 19 digits is first tried with two
+//! Eisel-Lemire runs, as `core` does. The results do not change.
 
 // Every cast below is guarded: the mantissa is checked against 2^53 (2^24)
 // before it becomes a float, and the exponent is range-matched before it
@@ -22,6 +28,14 @@
 )]
 
 mod slow;
+
+// The full table of powers of five: used with the `float-table` feature, and by the
+// tests, which check it against the smaller default table below.
+#[cfg(any(test, feature = "float-table"))]
+#[cfg_attr(not(feature = "float-table"), allow(dead_code))]
+mod table;
+#[cfg(feature = "float-table")]
+use table::{POW5_128, POW5_HI, POW5_LO};
 
 /// `10^0 ..= 10^22` are exactly representable as `f64`.
 const POW10_F64: [f64; 23] = [
@@ -216,8 +230,11 @@ fn scan(bytes: &[u8]) -> Option<Scanned> {
 }
 
 /// 128-bit significands of 5^q (rounded up for -27 <= q < 0, truncated otherwise) for q in -64..=64, as (high, low).
+#[cfg(not(feature = "float-table"))]
 const POW5_LO: i64 = -64;
+#[cfg(not(feature = "float-table"))]
 const POW5_HI: i64 = 64;
+#[cfg(not(feature = "float-table"))]
 #[rustfmt::skip]
 #[allow(clippy::unreadable_literal)]
 const POW5_128: [(u64, u64); 129] = [
@@ -361,8 +378,9 @@ const POW5_128: [(u64, u64); 129] = [
 /// then takes the slow path, so `None` is always safe.
 ///
 /// `MANT` is the explicit mantissa width, `MIN_EXP` the minimum exponent,
-/// `INF` the biased exponent of infinity, and `RTE_LO..=RTE_HI` the range of
-/// `q` where an exact halfway case can occur.
+/// `INF` the biased exponent of infinity, `RTE_LO..=RTE_HI` the range of
+/// `q` where an exact halfway case can occur, and `Q_LO..=Q_HI` the range of
+/// `q` it is tried for (inside the table).
 #[inline]
 fn eisel_lemire<
     const MANT: u32,
@@ -370,11 +388,13 @@ fn eisel_lemire<
     const INF: i64,
     const RTE_LO: i64,
     const RTE_HI: i64,
+    const Q_LO: i64,
+    const Q_HI: i64,
 >(
     q: i64,
     w: u64,
 ) -> Option<(u64, u64)> {
-    if !(POW5_LO..=POW5_HI).contains(&q) {
+    if !(Q_LO..=Q_HI).contains(&q) {
         return None;
     }
     let lz = w.leading_zeros();
@@ -425,6 +445,20 @@ fn eisel_lemire<
     Some((mantissa, power2 as u64))
 }
 
+/// [`eisel_lemire`] for `f64`: every exponent in the table.
+#[inline]
+fn eisel_f64(q: i64, w: u64) -> Option<(u64, u64)> {
+    eisel_lemire::<52, -1023, 0x7FF, -4, 23, POW5_LO, POW5_HI>(q, w)
+}
+
+/// [`eisel_lemire`] for `f32`: `w * 10^q` is a normal `f32` (at least 1.2e-38,
+/// at most 3.4e38) only for `q` in `-57..=38`, so the 129-entry table's range is
+/// enough with the full table too.
+#[inline]
+fn eisel_f32(q: i64, w: u64) -> Option<(u64, u64)> {
+    eisel_lemire::<23, -127, 0xFF, -17, 10, -64, 64>(q, w)
+}
+
 /// Converts `mantissa * 10^exp10` to the nearest `f64` without a fallback:
 /// Clinger's exact path, then Eisel-Lemire. `None` means "uncertain, use the
 /// slow path". The caller guarantees `mantissa` holds every digit.
@@ -445,7 +479,7 @@ pub(crate) fn f64_from_parts(negative: bool, mantissa: u64, exp10: i64) -> Optio
             return Some(f64::from_bits(magnitude.to_bits() | sign));
         }
     }
-    let (mantissa, power2) = eisel_lemire::<52, -1023, 0x7FF, -4, 23>(exp10, mantissa)?;
+    let (mantissa, power2) = eisel_f64(exp10, mantissa)?;
     Some(f64::from_bits(sign | (power2 << 52) | mantissa))
 }
 
@@ -501,9 +535,7 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Option<(f32, usize)> {
                 return Some((f32::from_bits(magnitude.to_bits() | sign), scanned.len));
             }
         }
-        if let Some((mantissa, power2)) =
-            eisel_lemire::<23, -127, 0xFF, -17, 10>(scanned.exp10, scanned.mantissa)
-        {
+        if let Some((mantissa, power2)) = eisel_f32(scanned.exp10, scanned.mantissa) {
             return Some((
                 f32::from_bits(sign | ((power2 as u32) << 23) | mantissa as u32),
                 scanned.len,

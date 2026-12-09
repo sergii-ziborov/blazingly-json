@@ -27,7 +27,9 @@
 // parent module; the one-letter names are the maths (w, q, c, x).
 #![allow(clippy::cast_possible_wrap, clippy::many_single_char_names)]
 
-use super::{POW5_128, POW5_HI, POW5_LO};
+#[cfg(not(feature = "float-table"))]
+use super::POW5_HI;
+use super::{POW5_128, POW5_LO};
 use core::cmp::Ordering;
 
 #[cfg(test)]
@@ -68,6 +70,7 @@ pub(super) const F32: Format = Format {
 /// the 128-bit normalized significand (truncated; for `j < 0` the floor of
 /// `2^k / 5^(128 |j|)`) and the power of two it is scaled by. A unit test
 /// recomputes every entry with a big integer.
+#[cfg(not(feature = "float-table"))]
 #[rustfmt::skip]
 #[allow(clippy::unreadable_literal)]
 const POW5_STEP: [(u64, u64, i16); 5] = [
@@ -154,10 +157,41 @@ pub(super) fn slow(
     if w == 0 {
         return 0;
     }
+    #[cfg(feature = "float-table")]
+    if truncated {
+        if let Some(bits) = bracket(format, w, q, inexact) {
+            return bits;
+        }
+    }
     match wide(format, w, q, inexact) {
         Ok(bits) => bits,
         Err(below) => exact(format, token, exp10, below),
     }
+}
+
+/// The bit pattern of a token with more than 19 digits, when plain
+/// Eisel-Lemire is certain about both ends of `[w, w + 1] * 10^q` (the value
+/// lies between them, and rounding is monotone) and gives the same float: the
+/// way `core` does it. `None` for anything else, which [`wide`] then settles.
+///
+/// With the full table this covers every exponent; the default table would miss
+/// the large ones, so it is not tried there (the default build skips this).
+#[cfg(feature = "float-table")]
+#[inline]
+fn bracket(format: &Format, w: u64, q: i64, inexact: bool) -> Option<u64> {
+    let el = |w: u64| {
+        if format.mant == 52 {
+            super::eisel_f64(q, w)
+        } else {
+            super::eisel_f32(q, w)
+        }
+    };
+    let (mantissa, power2) = el(w)?;
+    // `w` is below 10^19 (the first 19 digits), so `w + 1` cannot overflow.
+    if inexact && el(w + 1)? != (mantissa, power2) {
+        return None;
+    }
+    Some((power2 << format.mant) | mantissa)
 }
 
 /// The first 19 significant digits of the token as `w`, the exponent that goes
@@ -174,6 +208,22 @@ fn leading_digits(token: &[u8], exp10: i64) -> (u64, i64, bool) {
     let mut significant = 0_u32;
     let mut index = 0;
     while significant < 19 && index < mantissa.len() {
+        // With the full table this is a hot path (the whole of a long token's
+        // work after the scan): eight digits at a time once the first one is in.
+        #[cfg(feature = "float-table")]
+        if significant > 0 && significant <= 11 {
+            if let Some(chunk) = mantissa.get(index..index + 8) {
+                let digits = u64::from_le_bytes(chunk.try_into().unwrap()) ^ 0x3030_3030_3030_3030;
+                let non_digits =
+                    (digits.wrapping_add(0x7676_7676_7676_7676) | digits) & 0x8080_8080_8080_8080;
+                if non_digits == 0 {
+                    w = w * 100_000_000 + super::parse_eight_digits(digits);
+                    significant += 8;
+                    index += 8;
+                    continue;
+                }
+            }
+        }
         let byte = mantissa[index];
         index += 1;
         if byte == b'-' || byte == b'.' || (significant == 0 && byte == b'0') {
@@ -200,6 +250,7 @@ fn table_power(q: i64) -> u128 {
 }
 
 /// The 256-bit product of `a` and `b` as `(high, low)` halves.
+#[cfg(not(feature = "float-table"))]
 #[inline]
 fn mul_wide(a: u128, b: u128) -> (u128, u128) {
     // Widening 64-bit multiplications only: written with u128 operands the
@@ -221,7 +272,14 @@ fn mul_wide(a: u128, b: u128) -> (u128, u128) {
 ///
 /// Inside the table it is the table entry; outside, `q = 128 j + r` with
 /// `r` in `-64..64` and the entry for `5^r` times the entry for `5^(128 j)`,
-/// the top 128 bits of the exact 256-bit product.
+/// the top 128 bits of the exact 256-bit product. With the `float-table`
+/// feature the table covers the whole range, and the error is below one unit.
+#[cfg(feature = "float-table")]
+fn power_of_five(q: i64) -> (u128, i64) {
+    (table_power(q), floor_log2_pow5(q) - 127)
+}
+
+#[cfg(not(feature = "float-table"))]
 fn power_of_five(q: i64) -> (u128, i64) {
     if (POW5_LO..=POW5_HI).contains(&q) {
         return (table_power(q), floor_log2_pow5(q) - 127);
