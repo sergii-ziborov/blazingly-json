@@ -58,6 +58,36 @@ fn streams(c: &mut Criterion) {
                 .len()
         });
     });
+    group.bench_function("A3 array_from_reader Record (each dropped)", |b| {
+        b.iter(|| {
+            blazingly_json::array_from_reader::<_, Record>(black_box(&array[..]))
+                .map(|record| record.unwrap().id)
+                .sum::<u64>()
+        });
+    });
+    group.bench_function("A4 array_from_reader collected into Vec<Record>", |b| {
+        b.iter(|| {
+            blazingly_json::array_from_reader::<_, Record>(black_box(&array[..]))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .len()
+        });
+    });
+    group.bench_function("A5 from_reader Vec<Value>", |b| {
+        b.iter(|| {
+            blazingly_json::from_reader::<_, Vec<blazingly_json::Value>>(black_box(&array[..]))
+                .unwrap()
+                .len()
+        });
+    });
+    group.bench_function("A6 array_from_reader Value (each dropped)", |b| {
+        b.iter(|| {
+            blazingly_json::array_from_reader::<_, blazingly_json::Value>(black_box(&array[..]))
+                .map(|value| value.unwrap().is_object())
+                .filter(|&object| object)
+                .count()
+        });
+    });
     group.bench_function("L1 memchr lines + from_slice", |b| {
         b.iter(|| {
             black_box(&lines)
