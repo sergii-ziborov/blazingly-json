@@ -106,4 +106,9 @@ fn read_kinds_exist_and_display() {
     assert_ne!(interrupted.kind(), would_block.kind());
     assert_eq!(interrupted.to_string(), "operation interrupted");
     assert_eq!(would_block.to_string(), "operation would block");
+    // Shared by reads and writes: 0.2.0 said "writer error" when it only wrote.
+    assert_eq!(
+        io::Error::from(io::ErrorKind::Other).to_string(),
+        "I/O error"
+    );
 }

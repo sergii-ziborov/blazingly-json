@@ -579,8 +579,8 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
   included, are those of the default build (a failure is checked again with
   `core::str::from_utf8`, which says where the input went wrong). It pays off
   on inputs of a few KB and up, such as `from_slice` of a large array and
-  `Document::parse_slice`; a message of a few hundred bytes gains nothing and
-  loses nothing. With `std` the CPU is detected at run time (AVX2, SSE4.2);
+  `Document::parse_slice`; a message of a few hundred bytes gets 2% to 7%
+  slower (measured, 171 bytes), so leave it off for small messages. With `std` the CPU is detected at run time (AVX2, SSE4.2);
   without it `simdutf8` uses the target features the build was compiled for
   (`-C target-feature=+avx2`, or `-C target-cpu=native`) and otherwise falls
   back to `core`'s routine. This crate gets no `unsafe` from it.
@@ -594,11 +594,12 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
   Eisel-Lemire runs (the first 19 digits, and one more in the last place), as
   `core` does, and read with eight digits at a time. The result is the same bit
   for bit: a unit test recomputes the table, and the float differential tests
-  (482 million tokens) compare the parser with `core`'s `str::parse`. Measured against the default build in one process, pinned:
-  17-digit numbers with a decimal exponent of 65 to 300 in magnitude take
-  0.57x the time (about `core`'s speed, 1.08x it; 1.9x it without the feature),
-  20 to 40 digit numbers 0.75x, `f64` subnormals 0.8x, and ordinary numbers
-  are unchanged. It costs 8.4 KB of flash on `thumbv7em` and 8.5 KB on
+  (482 million tokens) compare the parser with `core`'s `str::parse`. Measured
+  against the default build in one process, pinned: 17-digit numbers with a
+  decimal exponent of 65 to 300 in magnitude take 0.56x the time (1.15x `core`'s;
+  2.1x it without the feature), 20 to 40 digit numbers 0.71x, `f64` subnormals
+  0.8x (still 1.7x `core`'s), and ordinary numbers 0.82x to 0.92x (layout alone
+  moves a result by about 5%: not slower, not a promised gain). It costs 8.4 KB of flash on `thumbv7em` and 8.5 KB on
   `riscv32imc` (see "Embedded targets"), so a firmware that parses only
   small or ordinary numbers should leave it off. The default build is
   unchanged: same code, same flash size on every probe.

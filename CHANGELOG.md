@@ -40,9 +40,11 @@ no trait bound is added.
   unit test recomputes the table, and the float differential tests ran 482
   million tokens against `core` with the feature on. Measured in one process,
   pinned, against the default build: 17 digits with a decimal exponent of 65 to
-  300 in magnitude 0.57x the time (1.08x `core`'s; the default build 1.9x),
-  20 to 40 digits 0.75x (1.14x `core`'s, from 1.5x), `f64` subnormals 0.8x,
-  ordinary numbers unchanged. Flash: +8.4 KB on `thumbv7em`, +8.5 KB on
+  300 in magnitude 0.56x the time (1.15x `core`'s; the default build 2.1x),
+  20 to 40 digits 0.71x (1.13x `core`'s, from 1.6x), `f64` subnormals 0.8x
+  (still 1.7x `core`'s), ordinary numbers 0.82x to 0.92x (a 17 MB file of mixed
+  floats 0.92x; layout alone moves a result by about 5%, so read that as not
+  slower, not as a gain). Flash: +8.4 KB on `thumbv7em`, +8.5 KB on
   `riscv32imc` (`typed_table` size probe). The default build is unchanged,
   flash size included. CI builds, lints and tests it, on the embedded targets
   too, and runs a slice of the long differential.
@@ -54,9 +56,11 @@ no trait bound is added.
   `core::str::from_utf8`. The default dependency tree is the same.
   `tests/utf8_validation.rs` runs in both configurations; CI builds, lints and
   tests the feature, with and without `std`, on the embedded targets too.
-  Measured in one process, pinned: `from_slice` of a 15 MB array (5% non-ASCII)
-  +8% to +13% against the default build, `from_reader` about +5%,
-  `Document::parse_slice` +4% to +16%, a 200-byte message unchanged.
+  Measured in one process, pinned (re-measured by an independent harness, 3 runs
+  of 21 reps, default and `-C target-cpu=native` builds): `from_slice` of a 15 MB
+  array (5% non-ASCII) +5% to +7% against the default build, `from_reader` +5%
+  to +12%,
+  `Document::parse_slice` +4% to +19%, a 171-byte message 2% to 7% slower (5 to 15 ns).
 - Big integers without a feature. `from_str`, `from_slice`, `from_reader`,
   the streams, `Number::from_str` and `Document::parse` keep an integer outside
   `i64`/`u64` as its exact decimal digits (any length; `Limits::max_number`
@@ -229,6 +233,26 @@ no trait bound is added.
 - Docs: `Limits::max_depth` says that `Document::to_value` and serializing a
   `DocValue` still recurse once per level. The riscv32imc flash table in the README
   matches `ci/size-probe` (`Value` 31,254, `Document` 22,688).
+- `array_from_reader` and `stream_from_reader` gave a different result depending
+  on how the reader split malformed input, against their promise of the same
+  result however the reader splits it (all three found by a differential run
+  over 2.5 million mutated documents). A number or literal followed by junk
+  under `Limits::max_input` (`[1aaaaaaaaaaaaaaaaaaaa]` with `max_input(5)`, read
+  as `[1` and the rest) was a `Limit` error that dropped the element `1`: it
+  is now the element, and the junk the next error, as when the read is not cut.
+  A number or literal followed by a byte that is not UTF-8 (`[1x\xff]`, read as
+  `[1` and the rest) reported the bad byte and dropped the element, where the
+  unsplit read returns it and fails on the `x`. A `"` among the four bytes of a
+  `\uXXXX` escape (`["\u12"]`) ended the string early in the framer, so a cut
+  there gave `incomplete Unicode escape` where `from_slice` and the unsplit
+  stream say `invalid Unicode escape`; the four bytes now belong to the escape.
+  `stream_from_reader` had the same three faults in 0.2.0. Only malformed input
+  was affected; the category and byte offset of the error were the same in the
+  third case.
+- With `std` off, the `Display` text of `io::ErrorKind::Other` is `I/O error`
+  (it was `writer error` in 0.2.0, when the shim only wrote): `Other` now also
+  stands for a failed read. This is the only visible change to the shim's
+  existing items.
 
 ## 0.2.0 (2026-12-08)
 
