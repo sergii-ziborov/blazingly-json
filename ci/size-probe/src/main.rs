@@ -69,6 +69,39 @@ struct TelemetryInt<'a> {
     mode: &'a str,
 }
 
+/// Newtype structs, a common serde shape, and no `Decimal` anywhere: a program
+/// that never names `Decimal` must not pay for it, and every newtype visitor
+/// passes through the deserializer's newtype dispatch.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Seq(u64);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Dev<'a>(&'a str);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TelemetryNewtype<'a> {
+    #[serde(borrow)]
+    device: Dev<'a>,
+    seq: Seq,
+    ok: bool,
+    mode: &'a str,
+}
+
+/// The same struct with a `Decimal` where `Telemetry` has an `f64`.
+#[cfg(feature = "decimal_serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Priced<'a> {
+    device: &'a str,
+    seq: u64,
+    amount: blazingly_json::Decimal,
+    ok: bool,
+    mode: &'a str,
+}
+
+#[cfg(feature = "decimal_serde")]
+static INPUT_DECIMAL: &str =
+    r#"{"device":"esp32-01","seq":1234,"amount":21.50,"ok":true,"mode":"auto"}"#;
+
 static DECIMAL_A: &str = "-1234567.8900";
 static DECIMAL_B: &str = "0.0750";
 
@@ -102,6 +135,15 @@ fn run() {
         let tax = a.checked_mul_round(b, 2, RoundingMode::HalfEven);
         let share = a.checked_div_round(b, 4, RoundingMode::HalfEven);
         sink((sum.map(|d| d.to_text()), tax.map(|d| d.to_text()), share.map(|d| d.to_text()), a < b));
+    }
+    // A struct with a Decimal field: parse the exact number and serialize it back.
+    #[cfg(feature = "decimal_serde")]
+    if let Ok(t) = blazingly_json::from_str::<Priced>(black_box(INPUT_DECIMAL)) {
+        sink(blazingly_json::to_vec(&t).ok());
+    }
+    #[cfg(feature = "newtype")]
+    if let Ok(t) = blazingly_json::from_str::<TelemetryNewtype>(input_int()) {
+        sink(blazingly_json::to_vec(&t).ok());
     }
     #[cfg(feature = "typed")]
     if let Ok(t) = blazingly_json::from_str::<Telemetry>(input()) {

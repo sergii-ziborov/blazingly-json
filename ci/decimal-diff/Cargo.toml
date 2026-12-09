@@ -13,6 +13,7 @@ publish = false
 #   cargo test --locked --release --manifest-path ci/decimal-diff/Cargo.toml
 #
 # BJ_DIFF_CASES sets the number of cases per property (default 100 000).
+# tests/serde_formats.rs runs the same way and takes no case count.
 [workspace]
 
 [dev-dependencies]
@@ -21,4 +22,10 @@ blazingly-json = { path = "../.." }
 num-bigint = "0.4"
 num-traits = "0.2"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
+# The foreign formats of tests/serde_formats.rs (a Decimal written and read by
+# serde_json, TOML and CBOR). serde_json is without its "arbitrary_precision":
+# that feature is global to a build and has its own crate, tests/ap_differential.
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
+ciborium = "0.2"
+toml = "1"

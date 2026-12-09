@@ -153,6 +153,10 @@ jobs:
           BUDGET_typed_table_riscv32imc: "48500"
           BUDGET_decimal_riscv32imc: "6000"
           BUDGET_decimal_arith_riscv32imc: "18000"
+          # Newtype structs and no Decimal: serde's newtype dispatch must not pay
+          # for Decimal (26 168 bytes before the type existed).
+          BUDGET_newtype_riscv32imc: "26500"
+          BUDGET_decimal_serde_riscv32imc: "33500"
         run: |
           { echo '### Flash size of the probes (bytes, opt-level z, LTO)'; echo; ci/size-report.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
   fuzz:
