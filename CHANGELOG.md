@@ -9,6 +9,17 @@ no trait bound is added.
 
 ### Added
 
+- Opt-in `simdutf8` feature: `from_slice`, `from_reader` (and the JSON Lines and
+  reader streams), `Document::parse_slice` and `JsonObject::decode_slice`
+  validate UTF-8 with the `simdutf8` crate (optional, `default-features =
+  false`; its `std` feature only with ours). Accepted inputs and every error,
+  byte offset included, are unchanged: a failure is checked again with
+  `core::str::from_utf8`. The default dependency tree is the same.
+  `tests/utf8_validation.rs` runs in both configurations; CI builds, lints and
+  tests the feature, with and without `std`, on the embedded targets too.
+  Measured in one process, pinned: `from_slice` of a 15 MB array (5% non-ASCII)
+  +8% to +13% against the default build, `from_reader` about +5%,
+  `Document::parse_slice` +4% to +16%, a 200-byte message unchanged.
 - Big integers without a feature. `from_str`, `from_slice`, `from_reader`,
   the streams, `Number::from_str` and `Document::parse` keep an integer outside
   `i64`/`u64` as its exact decimal digits (any length; `Limits::max_number`

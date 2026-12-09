@@ -569,6 +569,19 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
   Each text number is one allocation, so set `Limits::max_number` for
   untrusted input (without the feature this applies to integers outside
   `i64`/`u64` only).
+- `simdutf8` (off by default; also without `std`): validates UTF-8 with the
+  [`simdutf8`](https://crates.io/crates/simdutf8) crate, the one optional
+  dependency, in `from_slice`, `from_reader`, the JSON Lines and reader streams,
+  `Document::parse_slice` and `JsonObject::decode_slice`/`from_json_slice`.
+  Nothing else changes: the accepted inputs and every error, its byte offset
+  included, are those of the default build (a failure is checked again with
+  `core::str::from_utf8`, which says where the input went wrong). It pays off
+  on inputs of a few KB and up, such as `from_slice` of a large array and
+  `Document::parse_slice`; a message of a few hundred bytes gains nothing and
+  loses nothing. With `std` the CPU is detected at run time (AVX2, SSE4.2);
+  without it `simdutf8` uses the target features the build was compiled for
+  (`-C target-feature=+avx2`, or `-C target-cpu=native`) and otherwise falls
+  back to `core`'s routine. This crate gets no `unsafe` from it.
 
 CI builds the library for `thumbv7em-none-eabihf` and
 `riscv32imac-unknown-none-elf` without `std`, and for `riscv32imc-unknown-none-elf`
