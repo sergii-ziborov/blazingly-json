@@ -44,6 +44,17 @@ fn borrowing_types_are_send_sync() {
     send_sync::<StreamDeserializer<'static, Value>>();
 }
 
+// Like the other wrappers, the array stream is Send/Sync exactly when its
+// reader is, whatever the item type (available without `std` too).
+#[test]
+fn array_stream_follows_its_reader() {
+    use blazingly_json::ArrayStream;
+
+    send_sync::<ArrayStream<&'static [u8], Value>>();
+    send_sync::<ArrayStream<&'static [u8], std::rc::Rc<u8>>>();
+    unpin::<ArrayStream<&'static [u8], Value>>();
+}
+
 #[test]
 fn unpin_holds() {
     unpin::<Value>();
@@ -57,7 +68,7 @@ fn unpin_holds() {
 #[cfg(feature = "std")]
 #[test]
 fn generic_wrappers_follow_their_parameters() {
-    use blazingly_json::{JsonLines, ReaderStream};
+    use blazingly_json::{ArrayStream, JsonLines, ReaderStream};
     use std::{fs::File, io::BufReader};
 
     send_sync::<JsonLines<&'static [u8], Value>>();
@@ -67,6 +78,8 @@ fn generic_wrappers_follow_their_parameters() {
     send_sync::<ReaderStream<&'static [u8], Value>>();
     send_sync::<ReaderStream<File, Value>>();
     send_sync::<ReaderStream<BufReader<File>, Value>>();
+    send_sync::<ArrayStream<File, Value>>();
+    send_sync::<ArrayStream<BufReader<File>, Value>>();
     send_sync::<Serializer<Vec<u8>>>();
     send_sync::<Serializer<File>>();
     send_sync::<Serializer<BufReader<File>>>();

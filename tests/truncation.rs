@@ -8,8 +8,8 @@
 #![cfg(feature = "std")]
 
 use blazingly_json::{
-    from_reader, from_slice, from_str, json_lines, stream_from_reader, Deserializer, Document,
-    Error, ErrorCategory, JsonCursor, Value,
+    array_from_reader, from_reader, from_slice, from_str, json_lines, stream_from_reader,
+    Deserializer, Document, Error, ErrorCategory, JsonCursor, Value,
 };
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
@@ -686,5 +686,65 @@ proptest! {
             serde_json::to_string(&reference).unwrap()
         };
         check_value_apis(&doc);
+    }
+}
+
+/// Valid array documents for the array stream.
+const ARRAY_DOCS: &[&str] = &[
+    r#"[{"a":[1.5e-3,-12,true,false,null,"x"],"b":{"c":"d"}}, [], {}, "s"]"#,
+    r#"[1, 2.5, -0.0, 1E+2, 0, 10, "s", [], {}, [[1],[2,[3]]]]"#,
+    r#"["plain", "a\"b\\c\/d\b\f\n\r\t", "\u00e9\u20ac\ud83d\ude00", "é€😀 ünï"]"#,
+    "  \n\t[ 1 , 2 , { \"k\" : [ 1 , 2 ] } ]  \r\n",
+    r#"[[[[[[1]]]]]] "#,
+];
+
+/// Every proper prefix of a valid array, cut anywhere a character allows and
+/// read one byte at a time, gives what `Vec<Value>` gives: the same elements,
+/// and for a prefix that is not a complete array the same `Eof` error, located
+/// at the end of the input.
+#[test]
+fn every_prefix_of_an_array_ends_in_eof_on_the_array_stream() {
+    for doc in ARRAY_DOCS {
+        for end in 0..doc.len() {
+            if !doc.is_char_boundary(end) {
+                continue;
+            }
+            let prefix = &doc.as_bytes()[..end];
+            let shown = String::from_utf8_lossy(prefix);
+            let expected = from_slice::<Vec<Value>>(prefix);
+            let mut stream = array_from_reader::<_, Value>(Chunked {
+                data: prefix,
+                chunk: 1,
+            });
+            let mut values = Vec::new();
+            let mut failure = None;
+            for item in &mut stream {
+                match item {
+                    Ok(value) => values.push(value),
+                    Err(error) => failure = Some(error),
+                }
+            }
+            match (expected, failure) {
+                (Ok(expected), None) => assert_eq!(values, expected, "{shown:?}"),
+                (Err(expected), Some(error)) => {
+                    assert_eq!(error.category(), ErrorCategory::Eof, "{shown:?}: {error}");
+                    assert_eq!(error.byte_offset(), Some(prefix.len()), "{shown:?}");
+                    assert_eq!(
+                        (error.line(), error.column(), error.byte_offset()),
+                        (expected.line(), expected.column(), expected.byte_offset()),
+                        "{shown:?}"
+                    );
+                    assert_eq!(error.to_string(), expected.to_string(), "{shown:?}");
+                    assert!(
+                        serde_json::from_slice::<Vec<serde_json::Value>>(prefix)
+                            .is_err_and(|theirs| their_category(&theirs) == ErrorCategory::Eof),
+                        "{shown:?}"
+                    );
+                }
+                (expected, failure) => {
+                    panic!("{shown:?}: slice {expected:?}, array stream {failure:?}")
+                }
+            }
+        }
     }
 }

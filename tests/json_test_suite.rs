@@ -1,4 +1,4 @@
-use blazingly_json::{from_slice, from_str, Value};
+use blazingly_json::{array_from_reader, from_slice, from_str, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -327,4 +327,90 @@ fn reader_stream_matches_the_slice_stream_on_every_fixture() {
             );
         }
     }
+}
+
+/// A reader that hands out at most `chunk` bytes per call.
+struct Chunked<'a> {
+    data: &'a [u8],
+    chunk: usize,
+}
+
+impl std::io::Read for Chunked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.chunk.min(buf.len()).min(self.data.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+/// The array stream returns the elements and the first error of
+/// `from_slice::<Vec<Value>>`, whatever the read sizes (UTF-8 input; for
+/// other input only that it ends in an error without panicking).
+fn assert_array_stream(name: &str, bytes: &[u8]) {
+    let expected = from_slice::<Vec<Value>>(bytes);
+    for chunk in [1, 5, usize::MAX] {
+        let mut values = Vec::new();
+        let mut failure = None;
+        for item in array_from_reader::<_, Value>(Chunked { data: bytes, chunk }) {
+            match item {
+                Ok(value) => values.push(value),
+                Err(error) => failure = Some(error),
+            }
+        }
+        if std::str::from_utf8(bytes).is_err() {
+            // The stream reports the first error in document order; from_slice
+            // reports the bad byte first.
+            assert!(failure.is_some() || expected.is_ok(), "{name}");
+            continue;
+        }
+        match (&expected, failure) {
+            (Ok(expected), None) => assert_eq!(&values, expected, "{name} chunk {chunk}"),
+            (Err(expected), Some(error)) => assert_eq!(
+                (
+                    error.category(),
+                    error.line(),
+                    error.column(),
+                    error.byte_offset()
+                ),
+                (
+                    expected.category(),
+                    expected.line(),
+                    expected.column(),
+                    expected.byte_offset()
+                ),
+                "{name} chunk {chunk}: {error} vs {expected}"
+            ),
+            (expected, failure) => {
+                panic!("{name} chunk {chunk}: slice {expected:?}, array stream {failure:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn array_stream_matches_vec_on_the_suite() {
+    let mut checked = 0;
+    for prefix in ["y_", "n_", "i_"] {
+        for (name, bytes) in fixtures(prefix) {
+            // As they are: a top-level array streams, anything else is the
+            // same "not an array" error as for `Vec<Value>`.
+            assert_array_stream(&name, &bytes);
+            // As the element of an array, and as two elements.
+            let mut one = b"[".to_vec();
+            one.extend_from_slice(&bytes);
+            one.push(b']');
+            assert_array_stream(&format!("[{name}]"), &one);
+            if prefix == "y_" {
+                let mut two = b"[".to_vec();
+                two.extend_from_slice(&bytes);
+                two.push(b',');
+                two.extend_from_slice(&bytes);
+                two.push(b']');
+                assert_array_stream(&format!("[{name},{name}]"), &two);
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 300, "only {checked} fixtures");
 }
