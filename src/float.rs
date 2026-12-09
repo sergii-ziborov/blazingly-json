@@ -473,6 +473,13 @@ pub(crate) fn parse_f64(bytes: &[u8]) -> Option<(f64, usize)> {
         scanned.len,
     ))
 }
+/// [`parse_f64`] behind a call, for the callers that are not a typed float
+/// hot path (untyped `Value` parsing, `Number::as_f64`): they would otherwise
+/// each carry their own copy of the converter, a few hundred bytes of flash.
+#[inline(never)]
+pub(crate) fn parse_f64_outlined(bytes: &[u8]) -> Option<(f64, usize)> {
+    parse_f64(bytes)
+}
 /// Parses the JSON number at the start of `bytes` as an `f32`, rounding
 /// directly from the decimal digits (never through `f64`).
 #[inline]

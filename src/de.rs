@@ -1401,7 +1401,7 @@ impl<'de> Deserializer<'de> {
         self.skip_value_at()
     }
 
-    #[inline]
+    #[inline(never)]
     fn skip_value_at(&mut self) -> Result<()> {
         match self.input.get(self.index).copied() {
             Some(b'n') => self.skip_literal_at(b"null"),
@@ -1427,7 +1427,7 @@ impl<'de> Deserializer<'de> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn skip_array_at(&mut self) -> Result<()> {
         debug_assert_eq!(self.input.get(self.index), Some(&b'['));
         self.index += 1;
@@ -1461,7 +1461,7 @@ impl<'de> Deserializer<'de> {
         result
     }
 
-    #[inline]
+    #[inline(never)]
     fn skip_object_at(&mut self) -> Result<()> {
         debug_assert_eq!(self.input.get(self.index), Some(&b'{'));
         self.index += 1;
@@ -1655,7 +1655,7 @@ impl<'de> Deserializer<'de> {
         // error texts and positions do not change.
         #[cfg(not(feature = "arbitrary_precision"))]
         if matches!(self.input.get(self.index), Some(b'.' | b'e' | b'E')) {
-            if let Some((value, consumed)) = crate::float::parse_f64(&self.input[start..])
+            if let Some((value, consumed)) = crate::float::parse_f64_outlined(&self.input[start..])
                 .filter(|&(value, _)| value.is_finite())
             {
                 self.index = start + consumed;
@@ -1915,7 +1915,7 @@ impl<'de> ParsedNumber<'de> {
             return visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(self.raw)));
             #[cfg(not(feature = "arbitrary_precision"))]
             {
-                let value = crate::float::parse_f64(self.raw.as_bytes())
+                let value = crate::float::parse_f64_outlined(self.raw.as_bytes())
                     .filter(|&(_, consumed)| consumed == self.raw.len())
                     .map(|(value, _)| value)
                     .ok_or_else(|| Error::message("number is out of range"))?;

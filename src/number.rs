@@ -339,7 +339,7 @@ pub(crate) fn text_i128(text: &str) -> Option<i128> {
 
 /// A valid number token as a finite `f64`, or `None` when it is too large.
 pub(crate) fn text_f64(text: &str) -> Option<f64> {
-    crate::float::parse_f64(text.as_bytes())
+    crate::float::parse_f64_outlined(text.as_bytes())
         .filter(|&(value, consumed)| consumed == text.len() && value.is_finite())
         .map(|(value, _)| value)
 }
