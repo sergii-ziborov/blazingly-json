@@ -3,6 +3,7 @@
 
 use super::wide::{Accumulator, U256};
 use super::{Decimal, MAX_MAG, POW10};
+use crate::prelude::{ToString, Vec};
 use core::mem::{align_of, size_of};
 
 /// A small deterministic generator (`SplitMix64`); no dependencies.
