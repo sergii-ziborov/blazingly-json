@@ -240,7 +240,7 @@ fn malformed_and_out_of_range_numbers_are_still_errors() {
         assert!(Document::parse(text).is_err(), "{text}");
         assert!(text.parse::<Number>().is_err(), "{text}");
     }
-    // A float beyond f64 is an error, unless rbitrary_precision keeps its text.
+    // A float beyond f64 is an error, unless arbitrary_precision keeps its text.
     #[cfg(not(feature = "arbitrary_precision"))]
     for text in ["1e400", "-1e400"] {
         assert!(from_str::<Value>(text).is_err(), "{text}");

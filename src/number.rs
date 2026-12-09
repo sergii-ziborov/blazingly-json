@@ -53,9 +53,9 @@ enum Repr {
     Text(TextBox),
 }
 
-/// How a number kept as text is stored. Without rbitrary_precision that is
+/// How a number kept as text is stored. Without `arbitrary_precision` that is
 /// a wide integer, which is rare, so it sits behind a thin pointer and a
-/// Number stays 16 bytes (a Box<str> would make it 24). With the feature
+/// `Number` stays 16 bytes (a `Box<str>` would make it 24). With the feature
 /// a float is stored this way too, and the extra hop would cost every one.
 #[cfg(not(feature = "arbitrary_precision"))]
 type TextBox = Box<Box<str>>;
@@ -72,6 +72,7 @@ fn text_box(text: String) -> TextBox {
 }
 
 #[cfg(not(feature = "arbitrary_precision"))]
+#[allow(clippy::boxed_local)]
 fn text_into_string(text: TextBox) -> String {
     String::from(*text)
 }
