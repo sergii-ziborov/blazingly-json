@@ -587,8 +587,8 @@ for a serde-derive struct with an `f64` (typed), the same without the float
 |---|---:|---:|---:|---:|
 | typed (parse and write back) | 66 438 | 38 948 | 33 902 | 42 505 |
 | typed int | 37 138 | 27 042 | 33 182 | 7 955 |
-| `Value` | 48 396 | 30 864 | 17 486 | n/a |
-| `Document` | 40 396 | 22 656 | n/a | n/a |
+| `Value` | 48 396 | 31 254 | 17 486 | n/a |
+| `Document` | 40 396 | 22 688 | n/a | n/a |
 
 `serde_json` without `float_roundtrip` does not round floats correctly;
 this crate does, with its own parser (about 2.7 KB of the flash above on

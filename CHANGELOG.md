@@ -89,7 +89,6 @@ no trait bound is added.
   `Document` keeps the object, and `Document::to_value` applies the same rule
   as `Value`. `Limits::max_number` does not cover the text inside this object
   form (`max_string` does).
-- `Number` is 24 bytes (was 16); `Value` is still 32.
 - JSONTestSuite `i_number_too_big_neg_int`, `i_number_too_big_pos_int` and
   `i_number_very_big_negative_int` are accepted.
 - The `arbitrary_precision` feature behaves as in 0.2.0. It now only adds floats
@@ -148,16 +147,40 @@ no trait bound is added.
   straight to the converter); anything else takes the path above, so errors are
   unchanged. Same A/B: `Vec<Value>` of integers 0.85x to 0.97x, of floats 0.87x to
   0.91x, `Value::from_str` of the 76 KB document 1.00x to 1.07x.
-- A wide integer sits behind a thin pointer, so `Number` is 16 bytes again (0.2.1's
-  big-integer text had made it 24; `arbitrary_precision` keeps the single pointer,
-  as floats are text there). `to_string(&Value)` is 1.07x to 1.20x of `serde_json`,
-  `Value::from_str` unchanged within noise.
+- A wide integer sits behind a thin pointer, so `Number` stays 16 bytes (the
+  big-integer text would have made it 24) and `Value` 32. With `arbitrary_precision`,
+  where floats are text too, `Number` is 24 bytes and `Value` 32. `to_string(&Value)` is
+  1.0x to 1.2x of `serde_json` depending on how the benchmark binary is laid out
+  (0.99x to 1.24x measured), and `Value::from_str` is unchanged within noise.
 - Smaller `Value` and typed builds on embedded targets: the recursive skip functions and
   the untyped float converter are no longer duplicated at their call sites. `riscv32imc`
   `opt-level = "z"`, `ci/size-probe`: typed 40,490 to 38,948 bytes, integer-only typed
-  28,572 to 27,042, `Value` 32,778 to 30,864; speed within noise.
+  28,572 to 27,042, `Value` 32,778 to 30,864; speed within noise. The untyped integer
+  path above then added 390 bytes to `Value` (31,254 now; typed and integer-only typed
+  are unchanged).
+- Speed against 0.2.0 is neutral where it was re-checked, with one caveat. Typed
+  `Vec<u64>` and `to_string(&Value)` read 3% to 7% slower in a benchmark binary that
+  links 0.2.0 and the current code side by side, and level with 0.2.0 (1.02x and 1.06x,
+  medians of three runs of 21) in one that links ten builds from 0.2.0 to now. The
+  serialiser's hot path is unchanged (the wide-integer arm is outlined and cold), no single commit in between moves either number
+  reproducibly, and identical sources compile to results that differ by that much when
+  other code in the binary changes, so it is code layout and not a regression. These
+  two figures should be read as plus or minus 5%.
 - `tests/stack_depth.rs` pins that the default `max_depth` (128) parses into a `Value`
   on a 512 KiB thread stack, for arrays and objects.
+
+### Fixed
+
+- `Document::parse` of a float with a huge exponent and fraction digits
+  (`1.25e-99999999999999999999`) panicked with "attempt to subtract with overflow" in
+  builds with overflow checks (debug builds, tests, fuzzing); a release build without
+  them gave the right value. Present in 0.2.0. It reads as `0.0` (or an out-of-range
+  error for a positive exponent) like `Value` does.
+- `examples/parallel_json_lines.rs` reports an error's line and byte offset in the
+  whole file, not in the chunk a thread parsed.
+- Docs: `Limits::max_depth` says that `Document::to_value` and serializing a
+  `DocValue` still recurse once per level. The riscv32imc flash table in the README
+  matches `ci/size-probe` (`Value` 31,254, `Document` 22,688).
 
 ## 0.2.0 (2026-12-08)
 
