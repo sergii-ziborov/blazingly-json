@@ -69,6 +69,9 @@ struct TelemetryInt<'a> {
     mode: &'a str,
 }
 
+static DECIMAL_A: &str = "-1234567.8900";
+static DECIMAL_B: &str = "0.0750";
+
 fn sink<T>(value: T) {
     black_box(value);
 }
@@ -82,6 +85,24 @@ fn run() {
     }
 
     // ---------------- blazingly-json
+    // Decimal: parse a JSON number and print it back, in a stack buffer.
+    #[cfg(feature = "decimal")]
+    if let Ok(d) = blazingly_json::Decimal::from_json_number(black_box(DECIMAL_A).as_bytes()) {
+        let text = d.to_text();
+        sink((text.as_bytes(), d.scale()));
+    }
+    // Decimal arithmetic: add, a rounded product and quotient, a comparison.
+    #[cfg(feature = "decimal_arith")]
+    if let (Ok(a), Ok(b)) = (
+        blazingly_json::Decimal::from_json_number(black_box(DECIMAL_A).as_bytes()),
+        blazingly_json::Decimal::from_json_number(black_box(DECIMAL_B).as_bytes()),
+    ) {
+        use blazingly_json::RoundingMode;
+        let sum = a.checked_add(b);
+        let tax = a.checked_mul_round(b, 2, RoundingMode::HalfEven);
+        let share = a.checked_div_round(b, 4, RoundingMode::HalfEven);
+        sink((sum.map(|d| d.to_text()), tax.map(|d| d.to_text()), share.map(|d| d.to_text()), a < b));
+    }
     #[cfg(feature = "typed")]
     if let Ok(t) = blazingly_json::from_str::<Telemetry>(input()) {
         sink(blazingly_json::to_vec(&t).ok());

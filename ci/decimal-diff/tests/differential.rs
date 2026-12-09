@@ -758,3 +758,29 @@ fn sign_helpers_and_digits_match_bigdecimal() {
     }
     report("sign helpers and digits vs bigdecimal", cases());
 }
+
+#[test]
+fn sign_helpers_match_rust_decimal() {
+    // `is_sign_positive` is true for zero in both; there is no negative zero here.
+    let mut rng = Rng(15);
+    for _ in 0..cases() {
+        let value = rng.decimal(28, 28);
+        let theirs = to_rd(value);
+        assert_eq!(value.is_sign_positive(), theirs.is_sign_positive());
+        assert_eq!(value.is_sign_negative(), theirs.is_sign_negative());
+        assert_eq!(value.is_zero(), theirs.is_zero());
+        assert_eq!(value.is_integer(), theirs.fract().is_zero());
+        assert_eq!(value.abs(), theirs.abs().try_into_decimal());
+    }
+    report("sign helpers vs rust_decimal", cases());
+}
+
+trait IntoOurs {
+    fn try_into_decimal(self) -> Decimal;
+}
+
+impl IntoOurs for RustDecimal {
+    fn try_into_decimal(self) -> Decimal {
+        Decimal::new(self.mantissa(), self.scale()).unwrap()
+    }
+}
