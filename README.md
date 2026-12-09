@@ -406,7 +406,7 @@ if let Some((method, limit)) = recognized {
 - `Document` and `DocValue` (`dom`): a read-only tape DOM with borrowed
   views, accepting what `Value` accepts and reporting the same errors;
 - `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`,
-  `from_reader`, `json_lines`, `stream_from_reader`, and
+  `from_reader`, `json_lines`, `stream_from_reader`, `array_from_reader`, and
   `Deserializer::into_iter` (see Readers and value streams);
 - `JsonObject::from_json_str_with` / `from_json_slice_with` sharing the same `Limits`;
 - `to_string`, pretty/string/vector/writer variants, `to_vec_reuse`,
@@ -530,14 +530,16 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
 
 ## Features and `no_std`
 
-- `std` (default): enables `std::io` (the reader functions below) and the
+- `std` (default): enables `std::io` (the reader streams below) and the
   `std::error::Error` impl.
 - `alloc`: the library is `#![no_std]` and needs only a global allocator. Use
   `default-features = false, features = ["alloc"]`. `to_writer`, `Serializer`
   and `RawValue::write_to` stay available through the
-  `blazingly_json::io::Write` shim; with `std` that path is `std::io::Write`.
-  As with `serde_json`, a `#![no_std]` crate that implements the shim trait
-  for its own type breaks if another crate in the graph enables `std`.
+  `blazingly_json::io::Write` shim, and `array_from_reader` through the
+  `blazingly_json::io::Read` shim (implemented for `&[u8]` and `&mut R`); with
+  `std` those paths are `std::io::Write` and `std::io::Read`. As with
+  `serde_json`, a `#![no_std]` crate that implements a shim trait for its own
+  type breaks if another crate in the graph enables `std`.
 - `derive`: `#[derive(JsonObject)]`. The generated code and `json!` also
   expand in a `#![no_std]` crate.
 - `arbitrary_precision` (also without `std`): integers outside `i64`/`u64` are
@@ -671,7 +673,8 @@ links is up to you:
 blazingly-json has no global, static or thread-local state and uses no interior
 mutability. Every public type is `Send + Sync` whenever its type parameters
 are: `Value`, `Number`, `Limits`, `Error`, `Document`, `DocValue`,
-`Deserializer`, `JsonLines<R, _>`, `ReaderStream<R, _>`, `Serializer<W, _>` and
+`Deserializer`, `JsonLines<R, _>`, `ReaderStream<R, _>`, `ArrayStream<R, _>`,
+`Serializer<W, _>` and
 the rest. The item type of a stream never restricts it. A `&Document` or
 `&Value` can be shared across threads, and independent parses never contend,
 so parsing scales with cores, for example over chunks of a JSON Lines file with
@@ -692,10 +695,67 @@ checked at compile time in `tests/thread_safety.rs`. `Error` is not
   reader splits them; `max_input` bounds each value.
 - `json_lines` / `json_lines_with` (`std`): one value per line; a bad line is
   reported and the stream goes on.
+- `array_from_reader` / `array_from_reader_with` (also without `std`): the
+  elements of a top-level array, one at a time (next section).
 
 The reader functions read in 64 KiB pieces, so they do not need a
 `BufReader`. Values must own their data (`DeserializeOwned`; `Box<RawValue>`
 works).
+
+### Streaming a top-level array
+
+`from_reader::<Vec<T>>` holds the whole input and the whole result.
+`array_from_reader` returns each element as soon as it is complete, so a
+multi-gigabyte array of records costs the memory of one record:
+
+```rust
+use blazingly_json::{array_from_reader, Value};
+
+let input = b"[{\"id\":1},\n {\"id\":2}]\n";
+let mut ids = Vec::new();
+for item in array_from_reader::<_, Value>(&input[..]) {
+    ids.push(item?["id"].as_u64().unwrap());
+}
+assert_eq!(ids, [1, 2]);
+# Ok::<(), blazingly_json::Error>(())
+```
+
+`examples/array_stream.rs` streams a file or standard input.
+
+- **Same result as `Vec<T>`.** For UTF-8 input and any read sizes (one byte at
+  a time included) it returns the elements and the first error of
+  `from_slice_with::<Vec<T>>`: the same category, message, line, column and
+  byte offset, relative to the whole input. A top-level value that is not an
+  array, a missing `,`, a trailing comma, a missing `]` and data after the `]`
+  are the errors `Vec<T>` gives. This is tested differentially (the JSONTestSuite
+  fixtures, a corpus, truncations at every byte, limits, invalid UTF-8) and by a
+  fuzz target. After an error, or at the end, it returns `None`; a read that
+  fails with `WouldBlock` is returned and the next call resumes, in the middle
+  of an element too.
+- **Limits.** Each element is a document of its own: `Limits::max_input`
+  bounds one element (at most that plus 64 KiB is buffered; to bound the whole
+  input wrap the reader in `Read::take`), `max_depth` counts the enclosing
+  array, and `max_string`, `max_number` and `max_collection` apply inside
+  each element. The number of elements is not limited.
+- **After the `]`** it reads to the end of the input to check that only
+  whitespace follows, as `from_slice` does, so on a connection that stays
+  open it waits for the end.
+- **Memory.** About 260 KB while streaming the 15 MB record array below, from
+  64 KiB reads plus the text buffer; a huge element grows the buffer to about
+  its size and the buffer is shrunk after it (`tests/array_memory.rs` counts
+  the allocations).
+- **Speed.** Measured in one process, pinned to one core, 54,171 records in
+  15 MB, `Record` with 11 fields, interleaved, 5 runs of 21 repetitions each,
+  median of the per-run ratios with [min..max] (the machine was busy, and
+  code layout alone moves a result by about 5%): visiting each element and
+  dropping it takes 0.91x the time of `from_reader::<Vec<Record>>` (1.10x the
+  throughput, [0.81..1.16]) with 0.9% of its peak heap (262 KB against 30.2
+  MB: the 15 MB input plus the 15 MB result), the same as `from_slice` on a
+  slice; collecting the elements into a `Vec<Record>` takes 1.12x the time of
+  `from_reader` (0.89x the throughput, [0.87..0.94]) with half its peak heap
+  (16.5 MB). A file read through `File` gives the same ratios. `sonic-rs` and
+  `serde_json` have no equivalent: `sonic-rs` reads the whole input, and
+  `serde_json` needs a hand-written `Visitor`.
 
 ## Dependencies and safety
 

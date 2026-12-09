@@ -9,6 +9,28 @@ no trait bound is added.
 
 ### Added
 
+- `array_from_reader` / `array_from_reader_with` and `ArrayStream`: the elements
+  of a top-level JSON array, streamed from a reader one at a time, without
+  buffering the array. For UTF-8 input and any read sizes the stream returns the
+  elements and the first error of `from_slice_with::<Vec<T>>` (category,
+  message, line, column and byte offset, relative to the whole input), proven by
+  a differential test over a corpus, the JSONTestSuite fixtures, every
+  truncation, limits and invalid UTF-8, with one-byte, random and large readers,
+  and by a fuzz target (`array_stream`, run in CI). `Limits::max_input` bounds
+  one element, `max_depth` counts the enclosing array, the other limits apply
+  inside each element, and the number of elements is not limited. `WouldBlock`
+  resumes, in the middle of an element too, without rescanning it; `Interrupted`
+  is retried. Memory is about 260 KB for a 15 MB array of small records and
+  about the size of the largest element otherwise (the buffer shrinks after a
+  big element; a counting-allocator test checks it). Measured in one process,
+  pinned: visiting each of 54,171 records (15 MB) takes 0.91x the time of
+  `from_reader::<Vec<Record>>` with 0.9% of its peak heap (262 KB against 30.2
+  MB); collecting them into a `Vec` takes 1.12x the time with half the heap.
+  It works without `std`.
+- `io::Read` in the `io` module: with `std` the re-export of `std::io::Read`;
+  without it a minimal `core` trait (implemented for `&[u8]` and `&mut R`),
+  like the existing `io::Write` shim, and `ErrorKind::Interrupted` and
+  `WouldBlock` for it. Existing code is unaffected.
 - Opt-in `float-table` feature (no dependency): the float parser gets `core`'s
   full table of powers of five (651 entries, 10.4 KB) in place of the 129-entry
   table and its composition for large exponents, so Eisel-Lemire covers every
