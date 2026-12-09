@@ -33,6 +33,7 @@ const ALL_MODES: [RoundingMode; 7] = [
 
 fn assert_traits<T: Copy + Send + Sync + Unpin + Default + Eq + Ord + std::hash::Hash>() {}
 
+#[cfg(feature = "std")]
 fn assert_error<T: std::error::Error + Copy + Send + Sync + 'static>() {}
 
 const FIVE: Option<Decimal> = Decimal::new(5, 0);
@@ -45,6 +46,7 @@ fn size_and_traits() {
 
     assert_traits::<Decimal>();
 
+    #[cfg(feature = "std")]
     assert_error::<DecimalError>();
 }
 
@@ -749,8 +751,11 @@ fn errors_are_small_static_values() {
         .message()
         .contains("float"));
     assert_eq!(std::mem::size_of::<DecimalError>(), 1);
-    let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(error);
-    assert_eq!(boxed.to_string(), error.to_string());
+    #[cfg(feature = "std")]
+    {
+        let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(error);
+        assert_eq!(boxed.to_string(), error.to_string());
+    }
     assert!(format!("{error:?}").contains("Syntax"));
 }
 
