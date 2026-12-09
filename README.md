@@ -528,6 +528,110 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
   only that token map. With `arbitrary_precision` the token is strict, as in
   0.2.0.
 
+## Exact decimals for money
+
+`Decimal` holds up to 38 significant digits with a scale of 0..=38, like SQL
+`DECIMAL(38, s)`: 20 bytes, `Copy`, no heap, no dependency, and it works in
+`no_std` builds without an allocator. The value is the digits and the scale
+exactly as written: `19.90` keeps its two fraction digits and prints back as
+`19.90`. Equality, ordering and hashing are by value (`1.50 == 1.5`);
+`is_identical` also compares the scale. Arithmetic is checked (an overflow is
+`None`, never a panic or a wrap) and every rounding names a `RoundingMode`:
+there is no default and there are no `+`, `-`, `*`, `/` operators.
+
+```rust
+use blazingly_json::{Decimal, RoundingMode};
+
+struct Payment {
+    id: &'static str,
+    currency: &'static str,
+    amount: Decimal,
+    fee: Option<Decimal>,
+}
+
+let payment = Payment {
+    id: "p-1",
+    currency: "EUR",
+    amount: "1999.90".parse()?,
+    fee: Some("0.50".parse()?),
+};
+assert_eq!(payment.amount.to_string(), "1999.90"); // the scale is kept
+assert_eq!(payment.amount, "1999.9".parse()?); // equal by value
+assert!(!payment.amount.is_identical("1999.9".parse()?)); // not the same scale
+let charged = payment.amount.checked_add(payment.fee.unwrap_or_default());
+assert_eq!(charged.unwrap().to_string(), "2000.40");
+
+// Summing: exact, order-independent (a wide accumulator), `None` only when the
+// exact total does not fit 38 digits.
+let items = ["19.99", "0.01", "100.00"].map(|s| s.parse::<Decimal>().unwrap());
+let total = Decimal::checked_sum(items).expect("overflow");
+assert_eq!(total.to_string(), "120.00");
+assert_eq!(total.to_minor_units(2, RoundingMode::HalfEven), Some(12_000)); // cents
+
+// VAT: the exact product has four fraction digits; round once, with a named mode.
+let net: Decimal = "2.50".parse()?;
+let rate: Decimal = "0.05".parse()?;
+assert_eq!(net.checked_mul(rate).unwrap().to_string(), "0.1250");
+let vat = net.checked_mul_round(rate, 2, RoundingMode::HalfEven).unwrap();
+assert_eq!(vat.to_string(), "0.12"); // banker's rounding: the tie goes to the even digit
+let vat_up = net.checked_mul_round(rate, 2, RoundingMode::HalfAwayFromZero).unwrap();
+assert_eq!(vat_up.to_string(), "0.13");
+assert_eq!(net.checked_add(vat).unwrap().to_string(), "2.62");
+
+// Division rounds the exact quotient once: 100.00 split three ways.
+let share = total.checked_div_round("3".parse()?, 2, RoundingMode::HalfEven);
+assert_eq!(share.unwrap().to_string(), "40.00");
+# Ok::<(), blazingly_json::DecimalError>(())
+```
+
+`RoundingMode` has seven modes, named for what they do to the value:
+
+| mode | 2.5 | -2.5 | 1.6 | 1.1 | other names |
+|---|---|---|---|---|---|
+| `HalfEven` | 2 | -2 | 2 | 1 | `HALF_EVEN`, `MidpointNearestEven`, banker's rounding |
+| `HalfAwayFromZero` | 3 | -3 | 2 | 1 | `HALF_UP`, `MidpointAwayFromZero`, school rounding |
+| `HalfTowardZero` | 2 | -2 | 2 | 1 | `HALF_DOWN`, `MidpointTowardZero` |
+| `AwayFromZero` | 3 | -3 | 2 | 2 | `UP`, `RoundUp` |
+| `TowardZero` | 2 | -2 | 1 | 1 | `DOWN`, `ToZero`, truncation |
+| `Ceiling` | 3 | -2 | 2 | 2 | `CEILING`, `ToPositiveInfinity` |
+| `Floor` | 2 | -3 | 1 | 1 | `FLOOR`, `ToNegativeInfinity` |
+
+The other names are `#[doc(alias)]` on each variant, so a rustdoc search for
+`HALF_UP` finds it. The table above is Java's `RoundingMode` table, and it is
+tested through every rounding path: `round_dp`, `rescale`, `to_minor_units`,
+`checked_mul_round`, `checked_div_round` (both branches, and a negative
+divisor) and `Display` with a precision.
+
+What each way of making a `Decimal` accepts:
+
+| Source | Accepted | Rejected |
+|---|---|---|
+| `str::parse`, `Decimal::from_json_number(&[u8])` | the JSON number grammar: `19.90`, `-0.5`, `1.50e-2`, `1E+2`, `0` | a syntax error for `+1`, `.5`, `5.`, `01`, `1_000`, a space, `NaN`, `Infinity`, `0x10` |
+| the same, limits | 38 digits and a scale of 38: `1e-38`, `99999999999999999999999999999999999999` | out of range beyond them, trailing zeros included (`1.` and 38 zeros); `0e-50` too |
+| the same, exponents | applied to the digits: `1.5e2` is `150`, `1e3` is `1000`, `0e999999999` is `0` | `1e999999999` is out of range at once: no loop or allocation depends on the exponent |
+| the same, zero | `-0`, `-0.00`, `-0e5` are zero, with the scale written (`0.00`); there is no negative zero | |
+| `From<i8..i64, isize, u8..u64, usize>` | always, exact, scale 0 | |
+| `TryFrom<i128>`, `TryFrom<u128>` | up to 38 digits | 10^38 and above |
+| `Decimal::new(mantissa, scale)`, `from_minor_units(units, scale)` | `from_minor_units(1999, 2)` is `19.99` | `None` for more than 38 digits or a scale above 38 |
+| `f64` | `from_f64_lossy` (the shortest text that reads back as the float, normalized: `100.0` is `100`), `to_f64_lossy` (correctly rounded) | no `From<f64>`; `None` for NaN, an infinity or a value out of range; `0.1 + 0.2` is `0.30000000000000004` |
+| `TryFrom<Decimal>` for `i64`, `i128`, `u64`, `u128` | whole numbers that fit (`2.00` is `2`) | a fraction or a value outside the type |
+
+`Display` prints plain notation with the exact scale, never an exponent, and
+honours width, fill, alignment, `+`, `0` and a precision: a larger precision
+pads with zeros (`{:.4}` of `1.5` is `1.5000`) and a smaller one rounds half to
+even (`{:.1}` of `1.25` is `1.2`); use `round_dp` for another mode.
+`to_text()` gives the same text in a 41-byte stack buffer, so a firmware prints
+a `Decimal` without an allocator. The sign helpers follow `f64`:
+`is_sign_positive` is true for zero (so does `rust_decimal`'s), and
+`is_positive`, `is_negative` and `signum` have the mathematical meaning.
+
+`Decimal` is checked against `bigdecimal` over the whole 38-digit range and
+against `rust_decimal` where it stays exact (at most 28 digits), by `ci/decimal-diff`:
+a crate of its own, outside the workspace and never published, so neither is a
+dependency of this one. The run behind this release compared about 128 million
+parse, format, add, subtract, multiply, divide, round and compare cases with no
+difference, and the library's own property tests check every operation against
+a schoolbook big-integer reference.
 ## Features and `no_std`
 
 - `std` (default): enables `std::io` (the reader functions below) and the
@@ -621,6 +725,11 @@ for a serde-derive struct with an `f64` (typed), the same without the float
 | `Value` | 48 396 | 31 254 | 17 486 | n/a |
 | `Document` | 40 396 | 22 688 | n/a | n/a |
 
+`Decimal` (see "Exact decimals for money") costs nothing until it is used. The
+`decimal` probe parses a JSON number and prints it back through `to_text()`:
+5 620 bytes on `riscv32imc` and 5 662 on `thumbv7em`. The `decimal_arith`
+probe adds a checked add, a rounded multiply, a rounded divide and a
+comparison to that: 17 420 bytes on `riscv32imc` and 14 422 on `thumbv7em`.
 The `float-table` feature (the `typed_table` probe) adds the rest of `core`'s
 power table: typed grows from 38 948 to 47 464 bytes on `riscv32imc` and from
 34 974 to 43 358 on `thumbv7em`.

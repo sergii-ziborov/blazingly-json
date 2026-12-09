@@ -1601,3 +1601,75 @@ fn every_mode_is_deterministic_on_zero_and_exact_values() {
         assert_eq!(dec("5.000").round_dp(0, mode).to_string(), "5", "{mode:?}");
     }
 }
+
+/// The example of the README's "Exact decimals for money", kept in step with it.
+#[test]
+fn readme_example() -> Result<(), DecimalError> {
+    struct Payment {
+        id: &'static str,
+        currency: &'static str,
+        amount: Decimal,
+        fee: Option<Decimal>,
+    }
+
+    let payment = Payment {
+        id: "p-1",
+        currency: "EUR",
+        amount: "1999.90".parse()?,
+        fee: Some("0.50".parse()?),
+    };
+    assert_eq!((payment.id, payment.currency), ("p-1", "EUR"));
+    assert_eq!(payment.amount.to_string(), "1999.90");
+    assert_eq!(payment.amount, "1999.9".parse()?);
+    assert!(!payment.amount.is_identical("1999.9".parse()?));
+    let charged = payment.amount.checked_add(payment.fee.unwrap_or_default());
+    assert_eq!(charged.unwrap().to_string(), "2000.40");
+
+    let items = ["19.99", "0.01", "100.00"].map(|s| s.parse::<Decimal>().unwrap());
+    let total = Decimal::checked_sum(items).expect("overflow");
+    assert_eq!(total.to_string(), "120.00");
+    assert_eq!(
+        total.to_minor_units(2, RoundingMode::HalfEven),
+        Some(12_000)
+    );
+
+    let net: Decimal = "2.50".parse()?;
+    let rate: Decimal = "0.05".parse()?;
+    assert_eq!(net.checked_mul(rate).unwrap().to_string(), "0.1250");
+    let vat = net
+        .checked_mul_round(rate, 2, RoundingMode::HalfEven)
+        .unwrap();
+    assert_eq!(vat.to_string(), "0.12");
+    let vat_up = net
+        .checked_mul_round(rate, 2, RoundingMode::HalfAwayFromZero)
+        .unwrap();
+    assert_eq!(vat_up.to_string(), "0.13");
+    assert_eq!(net.checked_add(vat).unwrap().to_string(), "2.62");
+
+    let share = total.checked_div_round("3".parse()?, 2, RoundingMode::HalfEven);
+    assert_eq!(share.unwrap().to_string(), "40.00");
+    Ok(())
+}
+
+/// The README's table of rounding modes: 2.5, -2.5, 1.6 and 1.1 to a whole number.
+#[test]
+fn readme_rounding_table() {
+    let rows: [(RoundingMode, [&str; 4]); 7] = [
+        (RoundingMode::HalfEven, ["2", "-2", "2", "1"]),
+        (RoundingMode::HalfAwayFromZero, ["3", "-3", "2", "1"]),
+        (RoundingMode::HalfTowardZero, ["2", "-2", "2", "1"]),
+        (RoundingMode::AwayFromZero, ["3", "-3", "2", "2"]),
+        (RoundingMode::TowardZero, ["2", "-2", "1", "1"]),
+        (RoundingMode::Ceiling, ["3", "-2", "2", "2"]),
+        (RoundingMode::Floor, ["2", "-3", "1", "1"]),
+    ];
+    for (mode, expected) in rows {
+        for (input, want) in ["2.5", "-2.5", "1.6", "1.1"].into_iter().zip(expected) {
+            assert_eq!(
+                dec(input).round_dp(0, mode).to_string(),
+                want,
+                "{input} {mode:?}"
+            );
+        }
+    }
+}

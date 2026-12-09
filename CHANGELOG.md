@@ -9,6 +9,33 @@ no trait bound is added.
 
 ### Added
 
+- `Decimal`: an exact decimal number for money, with up to 38 significant
+  digits and a scale of 0..=38 (like SQL `DECIMAL(38, s)`), in `Copy` 20 bytes
+  with no heap, no new dependency and no allocator needed (it builds for the
+  embedded targets, `riscv32imc` included). The digits and the scale are kept as
+  written (`19.90` prints back as `19.90`); equality, ordering and hashing are
+  by value (`1.50 == 1.5`), `is_identical` also compares the scale, and there is
+  no negative zero. `Decimal::from_json_number` and `FromStr` read exactly the
+  JSON number grammar (an exponent is applied to the digits; `1e999999999` is an
+  error at once, with no work proportional to the exponent). Arithmetic is
+  checked: `checked_add`, `checked_sub`, `checked_mul`, an order-independent
+  `checked_sum` (wide accumulator), `checked_mul_round` and `checked_div_round`
+  (the exact product or quotient, rounded once), `round_dp`, `rescale`,
+  `rescale_exact` and `to_minor_units`. Rounding always names a `RoundingMode`
+  (`HalfEven`, `HalfAwayFromZero`, `HalfTowardZero`, `AwayFromZero`,
+  `TowardZero`, `Ceiling`, `Floor`, with the Java, `rust_decimal` and C# names as
+  `#[doc(alias)]`); there is no default and there are no panicking operators.
+  `to_text()` prints plain notation into a 41-byte stack buffer, `Display`
+  honours width, flags and precision (padding, or rounding half to even).
+  Conversions: `From` the integer types up to 64 bits, `TryFrom<i128/u128>`,
+  `TryFrom<Decimal>` for `i64/i128/u64/u128` (whole numbers only),
+  `from_f64_lossy` and `to_f64_lossy` (named for what they do; no `From<f64>`).
+  Checked against `bigdecimal` and `rust_decimal` in `ci/decimal-diff` (a crate
+  of its own, so neither is a dependency): about 128 million parse, format,
+  arithmetic, rounding and comparison cases without a difference. Flash on
+  `riscv32imc` (size probes `decimal` and `decimal_arith`, budgeted in CI):
+  parse and print 5 620 bytes, with add, rounded multiply and divide and compare
+  17 420; nothing when `Decimal` is not used. README: "Exact decimals for money".
 - Opt-in `float-table` feature (no dependency): the float parser gets `core`'s
   full table of powers of five (651 entries, 10.4 KB) in place of the 129-entry
   table and its composition for large exponents, so Eisel-Lemire covers every
