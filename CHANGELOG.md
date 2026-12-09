@@ -143,6 +143,11 @@ no trait bound is added.
   5 runs, busy machine): `Vec<Value>` of integers 0.79x to 0.88x, of floats 0.64x to
   0.92x, `Value::from_str` of a 76 KB document 0.96x to 1.02x. Error texts and
   positions are unchanged.
+- An untyped integer of up to 18 digits is read in one loop and handed to the visitor
+  as `u64`/`i64`, with no token and no text (a float with such an integer part goes
+  straight to the converter); anything else takes the path above, so errors are
+  unchanged. Same A/B: `Vec<Value>` of integers 0.85x to 0.97x, of floats 0.87x to
+  0.91x, `Value::from_str` of the 76 KB document 1.00x to 1.07x.
 - A wide integer sits behind a thin pointer, so `Number` is 16 bytes again (0.2.1's
   big-integer text had made it 24; `arbitrary_precision` keeps the single pointer,
   as floats are text there). `to_string(&Value)` is 1.07x to 1.20x of `serde_json`,
