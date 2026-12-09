@@ -51,7 +51,9 @@ no trait bound is added.
   table, path by path; every path is exact or an error, and none changes an
   amount silently (a one-entry `{"$serde_json::private::Number":"19.90"}` object
   is the number it holds where serde buffers the input, and an error on the
-  direct typed read: always the amount the document spells). **Writing is a string:** every serializer writes
+  direct typed read: always the amount the document spells; with
+  `arbitrary_precision`, `from_value` of an integer above `u64` into a `flatten`,
+  `tag` or `untagged` target is an error, as in `serde_json`). **Writing is a string:** every serializer writes
   `"19.90"`, scale kept. `decimal::serde::number` (and `::option`) writes a bare
   number through this crate's serializers instead (a string elsewhere), and
   `decimal::serde::lenient` (and `::option`) also reads an `f64` of at most 15
