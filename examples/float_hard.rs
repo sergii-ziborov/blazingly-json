@@ -14,7 +14,17 @@
 //! decimal expansion of a subnormal's halfway point plus a trailing 1 (about 770
 //! digits); `r1` ordinary 8 to 17 digit decimals; `r2` the file given, if any.
 
+// A timing driver that builds its inputs from random bits and divides nanoseconds
+// by counts: the casts truncate, reinterpret and round on purpose.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+
 use blazingly_json::{from_str, Document};
+use std::fmt::Write as _;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -82,7 +92,7 @@ fn times_pow5(n: u64, s: u32) -> String {
     }
     let mut out = chunks.last().unwrap().to_string();
     for chunk in chunks.iter().rev().skip(1) {
-        out.push_str(&format!("{chunk:09}"));
+        write!(out, "{chunk:09}").unwrap();
     }
     out
 }
@@ -230,9 +240,9 @@ fn main() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     for name in ["h1", "h2", "h3", "h4", "h5", "h6", "r1"] {
         let tokens = make_set(name, &mut rng);
-        let refs: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let views: Vec<&str> = tokens.iter().map(String::as_str).collect();
         let text = format!("[{}]", tokens.join(","));
-        run_set(name, &text, &refs, reps);
+        run_set(name, &text, &views, reps);
     }
     if let Some(path) = file {
         let text = std::fs::read_to_string(path).unwrap();
