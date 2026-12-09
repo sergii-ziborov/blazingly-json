@@ -103,3 +103,66 @@ fn nested_and_forced_serde_fields() {
     assert!(wrapper.total.is_identical(dec("120.00")));
     assert!(wrapper.invoice.amount.is_identical(dec("19.90")));
 }
+
+// A user's own `#[derive(JsonObject)]` type that happens to be called
+// `Decimal` keeps working as a field, as it did in 0.2.0.
+mod money {
+    use blazingly_json::JsonObject;
+
+    #[derive(Debug, PartialEq, JsonObject)]
+    pub struct Decimal {
+        pub units: i64,
+        pub scale: u64,
+    }
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct Order {
+    price: money::Decimal,
+    maybe: Option<money::Decimal>,
+}
+
+#[derive(Debug, PartialEq, JsonObject)]
+struct OrderOurs {
+    price: blazingly_json::Decimal,
+    other: ::blazingly_json::Decimal,
+}
+
+mod bare {
+    use super::money::Decimal;
+    use blazingly_json::JsonObject;
+
+    // A bare `Decimal` is the crate's type unless the field says otherwise.
+    #[derive(Debug, PartialEq, JsonObject)]
+    pub struct Order {
+        #[blazingly(nested)]
+        pub price: Decimal,
+    }
+}
+
+#[test]
+fn a_users_own_type_named_decimal_is_still_an_object() {
+    let order = Order::from_json_str(
+        r#"{"price":{"units":1990,"scale":2},"maybe":{"units":1,"scale":0}}"#,
+    )
+    .unwrap();
+    assert_eq!(order.price.units, 1990);
+    assert_eq!(order.price.scale, 2);
+    assert_eq!(order.maybe.map(|d| d.units), Some(1));
+    // The canonical fast path still serves a type with only object fields.
+    let text = r#"{"price":{"units":1990,"scale":2},"maybe":null}"#;
+    assert!(Order::from_json_str(text).is_ok());
+}
+
+#[test]
+fn a_path_through_blazingly_json_is_the_crates_decimal() {
+    let order = OrderOurs::from_json_str(r#"{"price":19.90,"other":-0.50}"#).unwrap();
+    assert!(order.price.is_identical(dec("19.90")));
+    assert!(order.other.is_identical(dec("-0.50")));
+}
+
+#[test]
+fn a_bare_user_type_named_decimal_needs_nested() {
+    let order = bare::Order::from_json_str(r#"{"price":{"units":5,"scale":1}}"#).unwrap();
+    assert_eq!(order.price.units, 5);
+}

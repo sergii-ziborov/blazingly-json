@@ -481,10 +481,21 @@ fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
         "Cow" => FieldKind::CowStr,
         "RawJson" => FieldKind::RawJson,
         "u8" | "u16" | "u32" | "u128" | "i8" | "i16" | "i32" | "i128" | "f32" | "f64" | "usize"
-        | "isize" | "Value" | "Number" | "Decimal" | "RawValue" | "Vec" | "Map" | "BTreeMap"
-        | "HashMap" => FieldKind::Deserialize,
+        | "isize" | "Value" | "Number" | "RawValue" | "Vec" | "Map" | "BTreeMap" | "HashMap" => {
+            FieldKind::Deserialize
+        }
+        // `Decimal` is the crate's type when written bare (the usual `use`) or
+        // through `blazingly_json::`; a path through another module
+        // (`money::Decimal`) is the user's own type, an object as in 0.2.0.
+        "Decimal" if decimal_is_ours(&path.path) => FieldKind::Deserialize,
         _ => FieldKind::Object,
     })
+}
+
+/// Whether a path ending in `Decimal` can name `blazingly_json::Decimal`: the
+/// bare name, or any path that goes through `blazingly_json`.
+fn decimal_is_ours(path: &syn::Path) -> bool {
+    path.segments.len() == 1 || path.segments.iter().any(|seg| seg.ident == "blazingly_json")
 }
 
 fn exact_capable(field: &ParsedField) -> bool {

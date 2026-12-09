@@ -702,7 +702,12 @@ matters.
 
 `#[derive(JsonObject)]` accepts `Decimal` fields (read through the exact serde
 path, so the struct leaves the canonical fast path, as it does for any serde
-field).
+field). The derive sees only the type name: a bare `Decimal` or a path through
+`blazingly_json` is this crate's type, and a path through another module
+(`money::Decimal`) is your own `JsonObject` type, as in 0.2.0. If your own type
+is imported by the bare name `Decimal`, mark the field `#[blazingly(nested)]`
+(and `#[blazingly(serde)]` forces the serde path for a re-exported `Decimal`
+under another path).
 
 `Decimal` is checked against `bigdecimal` over the whole 38-digit range and
 against `rust_decimal` where it stays exact (at most 28 digits), by `ci/decimal-diff`:
