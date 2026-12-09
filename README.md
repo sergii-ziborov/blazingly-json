@@ -75,7 +75,8 @@ Read these with care:
   `serde_json`'s own `from_slice` it is faster), `from_reader` 1.68x (sonic-rs
   1.83x default, 1.96x native). The remaining `from_reader` and `from_slice` gap to
   sonic-rs is UTF-8 validation, which sonic-rs does with `simdutf8`; closing it needs
-  an `unsafe` unchecked `&str` or a new dependency.- Synthetic data on one laptop. Your payload shape will move the ranking.
+  an `unsafe` unchecked `&str` or a new dependency.
+- Synthetic data on one laptop. Your payload shape will move the ranking.
 
 ### 0.1.9 workload snapshots
 
