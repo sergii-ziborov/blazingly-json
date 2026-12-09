@@ -136,6 +136,23 @@ no trait bound is added.
   struct with an `f64` is another 14.7 KB smaller on `thumbv7em` and 13.3 KB on
   `riscv32imc` (`opt-level = "z"`, LTO), a `Document` 15.2 and 14.4 KB, and no
   `dec2flt` symbol is linked. (`examples/float_hard.rs` times the hard cases against `core`.)
+- Numbers read into `Value` and other untyped targets (untagged enums, flatten) are
+  scanned once: a float token goes straight to the number converter instead of being
+  scanned for its extent first, and the token text is cut from the input instead of
+  re-validated. Same-process A/B against `serde_json` (pinned to one core, medians of
+  5 runs, busy machine): `Vec<Value>` of integers 0.79x to 0.88x, of floats 0.64x to
+  0.92x, `Value::from_str` of a 76 KB document 0.96x to 1.02x. Error texts and
+  positions are unchanged.
+- A wide integer sits behind a thin pointer, so `Number` is 16 bytes again (0.2.1's
+  big-integer text had made it 24; `arbitrary_precision` keeps the single pointer,
+  as floats are text there). `to_string(&Value)` is 1.07x to 1.20x of `serde_json`,
+  `Value::from_str` unchanged within noise.
+- Smaller `Value` and typed builds on embedded targets: the recursive skip functions and
+  the untyped float converter are no longer duplicated at their call sites. `riscv32imc`
+  `opt-level = "z"`, `ci/size-probe`: typed 40,490 to 38,948 bytes, integer-only typed
+  28,572 to 27,042, `Value` 32,778 to 30,864; speed within noise.
+- `tests/stack_depth.rs` pins that the default `max_depth` (128) parses into a `Value`
+  on a 512 KiB thread stack, for arrays and objects.
 
 ## 0.2.0 (2026-12-08)
 
