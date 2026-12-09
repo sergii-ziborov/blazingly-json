@@ -340,9 +340,9 @@ impl Number {
 
     /// Visits the number as `serde_json`'s `Number` deserializer does: an
     /// integer in range natively, a float as `f64`. A number kept as text is
-    /// visited as `f64` when its text is exactly how that `f64` is written (so
-    /// nothing is lost, with `arbitrary_precision`), and through the private
-    /// token map otherwise (every integer outside `i64`/`u64` included).
+    /// visited as `u128` or `i128` when it is an integer that fits one, as
+    /// `f64` when its text is exactly how that `f64` is written (so nothing is
+    /// lost), and through the private token map otherwise.
     pub(crate) fn visit<'de, V: serde::de::Visitor<'de>>(
         self,
         visitor: V,
@@ -362,17 +362,25 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
     text: TextBox,
     visitor: V,
 ) -> crate::Result<V::Value> {
-    // Every integer text goes out as the token map, as the parser hands it
-    // over, in every build: serde's buffer for untagged, internally tagged and
-    // flattened data has no 128-bit variant, so `visit_u128` would fail there
-    // for an integer that fits 128 bits (`from_value` into such a target, with
-    // `arbitrary_precision`, was an error). Typed `u128`/`i128` targets do not
-    // come through here (they read `as_u128`/`as_i128`).
+    // Without `arbitrary_precision` every integer text goes out as the token
+    // map, as the parser hands it over: serde's buffer for untagged,
+    // internally tagged and flattened data has no 128-bit variant, so
+    // `visit_u128` would fail there for an integer that fits 128 bits. Typed
+    // `u128`/`i128` targets do not come through here (they read
+    // `as_u128`/`as_i128`).
+    #[cfg(not(feature = "arbitrary_precision"))]
     if is_integer_text(&text) {
         return visitor.visit_map(NumberTokenMap::new(Cow::Owned(text_into_string(text))));
     }
     #[cfg(feature = "arbitrary_precision")]
-    if let Some(value) = text_f64(&text) {
+    if is_integer_text(&text) {
+        if let Some(value) = text_u128(&text) {
+            return visitor.visit_u128(value);
+        }
+        if let Some(value) = text_i128(&text) {
+            return visitor.visit_i128(value);
+        }
+    } else if let Some(value) = text_f64(&text) {
         // Only the spelling the serializer writes back, so a `Value` built
         // from the visit is equal to this one and prints the same text.
         if *zmij::Buffer::new().format_finite(value) == *text {

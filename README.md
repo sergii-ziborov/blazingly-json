@@ -667,7 +667,7 @@ its digits. Where a number arrives as an `f64` depends on the path:
 | an integer on any path, 38-digit ones included | exact, scale 0 | the same |
 | `#[serde(flatten)]` into a struct with a `Decimal`, `#[serde(tag = "...")]`, `#[serde(untagged)]` (serde buffers the input first) | a fraction or an exponent is an error (inside `untagged`, serde reports only "data did not match any variant") | exact, scale kept |
 | `#[serde(flatten)]` into a map, with the `Decimal` a named field of the outer struct | exact (only the unknown keys are buffered) | the same |
-| `from_value`, `Value::as_decimal`, `Number::as_decimal` | a fraction is an error or `None`: a `Value` holds an `f64` | exact, scale kept |
+| `from_value`, `Value::as_decimal`, `Number::as_decimal` | a fraction is an error or `None`: a `Value` holds an `f64` | exact, scale kept (but `from_value` into a `flatten`, `tag` or `untagged` target fails for an integer above `u64`, as `serde_json` does: `from_value` visits it as a `u128` and serde's buffer refuses that; read it from text, or into a plain field) |
 | `Document`, `DocValue::as_decimal` | a fraction is `None`: the document holds an `f64` | exact |
 | `serde_json` without its `arbitrary_precision` | a fraction is an error (its parser makes an `f64`, and not always a correctly rounded one) | not applicable |
 | `serde_json` with its `arbitrary_precision` | text: exact; from its `Value`, a number whose text is how its `f64` prints (`-0.5`) is an error, the rest is exact | the same |
@@ -758,11 +758,9 @@ a schoolbook big-integer reference.
   and wide integers arrive as the one-entry token map, so an untagged enum
   with an `f64` variant no longer matches a float (an untagged `u64` variant
   still matches in-range integers). From a `Value` (`from_value`), as from
-  `serde_json`'s `Value`, a float whose text is its `f64`'s shortest spelling
-  (`1.5`, not `1.50` or `1e2`) is visited as `f64`; other text numbers, every
-  wide integer included, are the token map (0.2.0 visited a wide integer as
-  `u128`/`i128`, which serde's buffer for `flatten`, `tag` and `untagged`
-  rejects). Because `-0` stays
+  `serde_json`'s `Value`, a wide integer is visited as `u128`/`i128` and a
+  float whose text is its `f64`'s shortest spelling (`1.5`, not `1.50` or
+  `1e2`) as `f64`; other text numbers are the token map. Because `-0` stays
   a float spelled `-0` (where `serde_json`'s parser reads the integer `0`),
   it always reaches `deserialize_any` as the token map: an internally
   tagged or untagged enum with an `f64` or `i64` field rejects `-0` with

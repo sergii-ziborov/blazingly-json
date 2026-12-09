@@ -1457,11 +1457,14 @@ fn lenient_refuses_a_big_integer_that_arrived_as_an_f64() {
     );
 }
 #[test]
-fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
+fn from_value_into_buffered_targets_reads_a_big_integer_exactly_or_errors() {
     // `from_value` into a flattened, internally tagged or untagged target is
-    // read from serde's buffer, which has no 128-bit variant: a big integer
-    // must arrive as the token map (as from text and from `serde_json`), not as
-    // a `u128`, in every build.
+    // read from serde's buffer, which has no 128-bit variant. Without
+    // `arbitrary_precision` a wide integer arrives as the token map and is
+    // exact. With it, `from_value` visits it as a `u128`/`i128`, as
+    // `serde_json`'s `Value` does, and serde's buffer refuses that: an error,
+    // never a changed amount (`tests/ap_differential` pins the same refusal in
+    // `serde_json`).
     for written in [
         "12345678901234567890123",
         "-12345678901234567890123",
@@ -1472,16 +1475,14 @@ fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
             r#"{{"id":1,"type":"Payment","amount":{written}}}"#
         ))
         .unwrap();
-        let flat = from_value::<Flat>(value.clone()).unwrap();
-        assert!(
-            flat.inner.amount.is_identical(dec(written)),
-            "flat {written}"
-        );
-        let Tagged::Payment { amount } = from_value::<Tagged>(value.clone()).unwrap();
-        assert!(amount.is_identical(dec(written)), "tagged {written}");
-        let Untagged::Payment { amount } = from_value::<Untagged>(value.clone()).unwrap();
-        assert!(amount.is_identical(dec(written)), "untagged {written}");
-        // The typed read and the lossy and strict accessors agree.
+        let flat = from_value::<Flat>(value.clone()).map(|flat| flat.inner.amount);
+        let tagged = from_value::<Tagged>(value.clone()).map(|Tagged::Payment { amount }| amount);
+        let untagged =
+            from_value::<Untagged>(value.clone()).map(|Untagged::Payment { amount }| amount);
+        for (label, got) in [("flat", flat), ("tagged", tagged), ("untagged", untagged)] {
+            exact_or_error(label, got, written, !AP);
+        }
+        // The typed read and the strict accessor are exact in every build.
         assert!(from_value::<Typed>(value.clone())
             .unwrap()
             .amount

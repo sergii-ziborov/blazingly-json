@@ -260,13 +260,6 @@ no trait bound is added.
 
 ### Fixed
 
-- With `arbitrary_precision`, `from_value` of an integer above `u64` into a
-  `flatten`, internally tagged or `untagged` target failed ("invalid type:
-  integer as u128, expected any value"): serde's buffer has no 128-bit
-  variant. A wide integer is now handed over as the private number token, as
-  the text deserializer and `serde_json` do, so it is read exactly (a visitor
-  that implemented only `visit_u128`/`visit_i128` for such a value now gets
-  `visit_map`, as in builds without the feature).
 - `Document::parse` of a float with a huge exponent and fraction digits
   (`1.25e-99999999999999999999`) panicked with "attempt to subtract with overflow" in
   builds with overflow checks (debug builds, tests, fuzzing); a release build without
