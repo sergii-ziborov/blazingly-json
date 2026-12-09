@@ -35,6 +35,14 @@ jobs:
       # and without std (the harness is std either way).
       - run: cargo test --locked --features simdutf8 --lib --tests
       - run: cargo test --locked --no-default-features --features alloc,simdutf8 --lib --tests
+      # float-table swaps the float parser's table of powers of five: the suite with
+      # only it on, then a slice of the long float differential against `core`
+      # (the full one is hundreds of millions of tokens; see src/float/slow/tests.rs).
+      - run: cargo test --locked --features float-table --lib --tests
+      - run: cargo test --locked --no-default-features --features alloc,float-table --lib --tests
+      - run: cargo test --locked --release --features float-table --lib float::slow::tests::differential_long -- --ignored
+        env:
+          BJ_FLOAT_SCALE: "2"
       # serde_json's arbitrary_precision is global to a build, so the
       # differential against it is a crate of its own.
       - run: cargo test --locked --manifest-path tests/ap_differential/Cargo.toml
@@ -43,6 +51,8 @@ jobs:
       - run: cargo clippy --locked --no-default-features --features alloc,arbitrary_precision --lib --tests -- -D warnings
       - run: cargo clippy --locked --features simdutf8 --lib --tests -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,simdutf8 --lib --tests -- -D warnings
+      - run: cargo clippy --locked --features float-table --lib --tests -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features alloc,float-table --lib --tests -- -D warnings
       # Compact error messages: a cfg an application sets, so a separate build.
       - run: cargo test --locked --lib --test compact_errors
         env:
@@ -74,6 +84,7 @@ jobs:
       - run: cargo check --locked --no-default-features --features alloc --lib
       - run: cargo check --locked --no-default-features --features alloc,arbitrary_precision --lib
       - run: cargo check --locked --no-default-features --features alloc,simdutf8 --lib
+      - run: cargo check --locked --no-default-features --features alloc,float-table --lib
       - run: cargo check --locked -p blazingly-json-derive
 
   nostd:
@@ -91,6 +102,8 @@ jobs:
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,arbitrary_precision --target riscv32imac-unknown-none-elf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,simdutf8 --target thumbv7em-none-eabihf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,simdutf8 --target riscv32imac-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,float-table --target thumbv7em-none-eabihf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,float-table --target riscv32imac-unknown-none-elf
       - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf -- -D warnings
       - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc,arbitrary_precision --target thumbv7em-none-eabihf -- -D warnings
       # derive and json! expanded in a #![no_std] user crate that imports no alloc items.
@@ -120,6 +133,7 @@ jobs:
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,arbitrary_precision -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,simdutf8 -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,float-table -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
       - run: cargo build --locked --manifest-path ci/nostd-smoke/Cargo.toml -Zbuild-std=core,alloc --target riscv32imc-unknown-none-elf
       # Firmware-shaped probes, linked: what the library costs in flash. The
       # budgets are a little above the sizes measured when they were set; raise
@@ -130,6 +144,7 @@ jobs:
           BUDGET_value_riscv32imc: "35500"
           BUDGET_doc_riscv32imc: "25000"
           BUDGET_ser_riscv32imc: "10000"
+          BUDGET_typed_table_riscv32imc: "48500"
         run: |
           { echo '### Flash size of the probes (bytes, opt-level z, LTO)'; echo; ci/size-report.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
   fuzz:

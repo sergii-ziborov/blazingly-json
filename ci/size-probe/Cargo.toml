@@ -25,6 +25,7 @@ value = []      # parse into Value, read three fields
 doc = []        # parse into Document, read three fields
 ser = []        # serialize a struct only
 empty = []      # allocator and panic handler only
+typed_table = ["typed", "blazingly-json/float-table"] # typed, with the full table of powers of five
 
 [dependencies]
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }

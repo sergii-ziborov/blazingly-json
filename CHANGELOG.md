@@ -9,6 +9,21 @@ no trait bound is added.
 
 ### Added
 
+- Opt-in `float-table` feature (no dependency): the float parser gets `core`'s
+  full table of powers of five (651 entries, 10.4 KB) in place of the 129-entry
+  table and its composition for large exponents, so Eisel-Lemire covers every
+  exponent in one lookup. A number with more than 19 digits is first bracketed
+  by two Eisel-Lemire runs (`w` and `w + 1`), as `core` does, and its leading
+  digits are read eight at a time. Parsed values are unchanged bit for bit: a
+  unit test recomputes the table, and the float differential tests ran 482
+  million tokens against `core` with the feature on. Measured in one process,
+  pinned, against the default build: 17 digits with a decimal exponent of 65 to
+  300 in magnitude 0.57x the time (1.08x `core`'s; the default build 1.9x),
+  20 to 40 digits 0.75x (1.14x `core`'s, from 1.5x), `f64` subnormals 0.8x,
+  ordinary numbers unchanged. Flash: +8.4 KB on `thumbv7em`, +8.5 KB on
+  `riscv32imc` (`typed_table` size probe). The default build is unchanged,
+  flash size included. CI builds, lints and tests it, on the embedded targets
+  too, and runs a slice of the long differential.
 - Opt-in `simdutf8` feature: `from_slice`, `from_reader` (and the JSON Lines and
   reader streams), `Document::parse_slice` and `JsonObject::decode_slice`
   validate UTF-8 with the `simdutf8` crate (optional, `default-features =
