@@ -1334,7 +1334,7 @@ fn assert_split_invariant<T: DeserializeOwned + Debug>(
     }
 }
 
-fn value_step(value: Value, offset: usize) -> Step {
+fn value_step(value: &Value, offset: usize) -> Step {
     Step::Value(format!("{value:?}"), offset)
 }
 
@@ -1367,7 +1367,7 @@ fn a_scalar_followed_by_junk_is_the_same_under_max_input_however_split() {
     assert_eq!(
         steps,
         [
-            value_step(Value::from(1), 2),
+            value_step(&Value::from(1), 2),
             error_step(ErrorCategory::Syntax, 2, "expected `,`"),
         ]
     );
@@ -1398,7 +1398,7 @@ fn an_element_before_invalid_utf8_is_returned_however_split() {
         input,
         Limits::DEFAULT,
         &[
-            value_step(Value::from(1), 2),
+            value_step(&Value::from(1), 2),
             error_step(ErrorCategory::Syntax, 2, "expected `,`"),
         ],
     );
@@ -1407,8 +1407,8 @@ fn an_element_before_invalid_utf8_is_returned_however_split() {
         input,
         Limits::DEFAULT,
         &[
-            value_step(Value::from(true), 5),
-            value_step(Value::Null, 10),
+            value_step(&Value::from(true), 5),
+            value_step(&Value::Null, 10),
             error_step(ErrorCategory::Syntax, 10, "expected `,`"),
         ],
     );
