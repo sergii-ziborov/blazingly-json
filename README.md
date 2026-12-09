@@ -591,7 +591,7 @@ let vat_up = net.checked_mul_round(rate, 2, RoundingMode::HalfAwayFromZero).unwr
 assert_eq!(vat_up.to_string(), "0.13");
 assert_eq!(net.checked_add(vat).unwrap().to_string(), "2.62");
 
-// Division rounds the exact quotient once: 100.00 split three ways.
+// Division rounds the exact quotient once: the 120.00 total split three ways.
 let share = total.checked_div_round("3".parse()?, 2, RoundingMode::HalfEven);
 assert_eq!(share.unwrap().to_string(), "40.00");
 # Ok::<(), blazingly_json::Error>(())
