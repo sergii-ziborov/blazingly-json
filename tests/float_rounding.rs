@@ -377,6 +377,8 @@ fn saturated_exponents_with_fraction_digits_do_not_overflow() {
     }
     for text in ["1.25e99999999999999999999", "1.25e9223372036854775807"] {
         assert!(from_str::<f64>(text).is_err(), "f64 {text}");
+        // With `arbitrary_precision` a Document keeps any number as text.
+        #[cfg(not(feature = "arbitrary_precision"))]
         assert!(Document::parse(text).is_err(), "Document {text}");
     }
 }
