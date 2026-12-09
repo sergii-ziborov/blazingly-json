@@ -129,11 +129,19 @@ impl<'de, T: Deserialize<'de>> FusedIterator for StreamDeserializer<'de, T> {}
 /// `,:]}` is a one-byte frame, so the parser reports it in place. The parser
 /// fails inside a frame or ends exactly at its end, so parsing a complete
 /// frame gives the same result as parsing the whole input.
+///
+/// Inside a string the four bytes after `\u` belong to the escape whatever
+/// they are, as for the parser, which reads four bytes there: a `"` among
+/// them (`"\u12"]`) does not end the string. Were the frame to stop at that
+/// quote, the parser would see too few bytes and report an incomplete escape
+/// where the whole input has an invalid one.
 pub(crate) struct Framer {
     kind: FrameKind,
     depth: usize,
     in_string: bool,
     escaped: bool,
+    /// Bytes of a `\u` escape still to skip.
+    hex: u8,
     /// Bytes of the frame already scanned.
     scanned: usize,
 }
@@ -160,6 +168,7 @@ impl Framer {
             depth: 0,
             in_string: string,
             escaped: false,
+            hex: 0,
             scanned: if string { 1 } else { 0 },
         }
     }
@@ -204,8 +213,20 @@ impl Framer {
                     if index >= frame.len() {
                         break;
                     }
-                    index += 1;
                     self.escaped = false;
+                    if frame[index] == b'u' {
+                        self.hex = 4;
+                    }
+                    index += 1;
+                }
+                if self.hex > 0 {
+                    let skipped = usize::from(self.hex).min(frame.len() - index);
+                    index += skipped;
+                    // At most four, so it fits.
+                    self.hex -= u8::try_from(skipped).unwrap_or(4);
+                    if self.hex > 0 {
+                        break;
+                    }
                 }
                 let Some(found) = memchr::memchr2(b'"', b'\\', &frame[index..]) else {
                     index = frame.len();

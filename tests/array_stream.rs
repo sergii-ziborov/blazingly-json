@@ -1024,7 +1024,15 @@ fn an_endless_element_is_not_buffered() {
         let error = stream
             .find_map(Result::err)
             .expect("an endless element must end in an error");
-        assert_eq!(error.category(), ErrorCategory::Limit, "{head:?}");
+        // A number followed by `x` ends at the `x`: it is an element of a few
+        // bytes, and the junk after it is what the stream fails on.
+        let junk = head.ends_with(b"1") || head.ends_with(b"23456789");
+        let expected = if junk {
+            ErrorCategory::Syntax
+        } else {
+            ErrorCategory::Limit
+        };
+        assert_eq!(error.category(), expected, "{head:?}");
         let read = stream.get_ref().tail.handed_out;
         assert!(read <= 1000 + 2 * 64 * 1024, "{head:?}: {read} bytes read");
     }
@@ -1295,4 +1303,152 @@ fn items_own_their_data() {
             .unwrap();
     let raw: Vec<&str> = raw.iter().map(|value| value.get()).collect();
     assert_eq!(raw, ["1", "{\"a\" : 2}", "\"x\""]);
+}
+
+// ------------------------------------------------ splits of malformed input
+
+/// The steps are the same for every way of cutting `input` into reads, and
+/// equal `expected` (the unsplit run).
+fn assert_split_invariant<T: DeserializeOwned + Debug>(
+    input: &[u8],
+    limits: Limits,
+    expected: &[Step],
+) {
+    let reference = steps_of::<T>(Kind::Chunked(usize::MAX), input, limits);
+    assert_eq!(reference, expected, "{} unsplit", preview(input));
+    for split in 1..input.len() {
+        assert_eq!(
+            steps_of::<T>(Kind::SplitAt(split), input, limits),
+            reference,
+            "{} split at {split}",
+            preview(input)
+        );
+    }
+    for chunk in [1, 2, 3] {
+        assert_eq!(
+            steps_of::<T>(Kind::Chunked(chunk), input, limits),
+            reference,
+            "{} in chunks of {chunk}",
+            preview(input)
+        );
+    }
+}
+
+fn value_step(value: Value, offset: usize) -> Step {
+    Step::Value(format!("{value:?}"), offset)
+}
+
+fn error_step(category: ErrorCategory, offset: usize, message: &str) -> Step {
+    let (line, column) = (1, offset + 1);
+    Step::Error((category, line, column, Some(offset), message.to_owned()))
+}
+
+#[test]
+fn a_scalar_followed_by_junk_is_the_same_under_max_input_however_split() {
+    // The scalar ends at the junk, so it is one byte long however much junk
+    // follows; only the stream's framer sees the junk as part of it.
+    let limits = Limits::DEFAULT.max_input(5);
+    for input in [
+        &b"[1aaaaaaaaaaaaaaaaaaaa]"[..],
+        b"[truexxxxxx]",
+        b"[null?????]",
+        b"[-1.5zzzzzzzzzzzz]",
+        b"[12345zzzzzzzzzzz]",
+    ] {
+        let reference = steps_of::<Value>(Kind::Chunked(usize::MAX), input, limits);
+        assert!(
+            matches!(&reference[0], Step::Value(..)),
+            "{}: {reference:?}",
+            preview(input)
+        );
+        assert_split_invariant::<Value>(input, limits, &reference);
+    }
+    let steps = steps_of::<Value>(Kind::SplitAt(2), b"[1aaaaaaaaaaaaaaaaaaaa]", limits);
+    assert_eq!(
+        steps,
+        [
+            value_step(Value::from(1), 2),
+            error_step(ErrorCategory::Syntax, 2, "expected `,`"),
+        ]
+    );
+    // An element that is longer than the limit still is an error.
+    for input in [&b"[123456aaaa]"[..], b"[1.5e30000]", b"[\"abcdef\"]"] {
+        for split in 1..input.len() {
+            let steps = steps_of::<Value>(Kind::SplitAt(split), input, limits);
+            assert_eq!(
+                steps,
+                [error_step(
+                    ErrorCategory::Limit,
+                    1,
+                    "input exceeds configured limit"
+                )],
+                "{} split at {split}",
+                preview(input)
+            );
+        }
+    }
+}
+
+#[test]
+fn an_element_before_invalid_utf8_is_returned_however_split() {
+    // `1` ends at `x`: the element is returned, and the `,` is the error, as
+    // for the unsplit stream (an earlier error wins over the bad byte).
+    let input = b"[1x\xff]";
+    assert_split_invariant::<Value>(
+        input,
+        Limits::DEFAULT,
+        &[
+            value_step(Value::from(1), 2),
+            error_step(ErrorCategory::Syntax, 2, "expected `,`"),
+        ],
+    );
+    let input = b"[true,null?\xff\xff]";
+    assert_split_invariant::<Value>(
+        input,
+        Limits::DEFAULT,
+        &[
+            value_step(Value::from(true), 5),
+            value_step(Value::Null, 10),
+            error_step(ErrorCategory::Syntax, 10, "expected `,`"),
+        ],
+    );
+    // The bad byte right after the scalar still is the error.
+    assert_split_invariant::<Value>(
+        b"[1\xff]",
+        Limits::DEFAULT,
+        &[error_step(
+            ErrorCategory::Syntax,
+            2,
+            "input is not valid UTF-8",
+        )],
+    );
+}
+
+#[test]
+fn a_quote_inside_a_unicode_escape_is_the_same_however_split() {
+    for input in [
+        &b"[\"\\u12\"]"[..],
+        b"[\"\\u\"0000\"]",
+        b"[\"\\u1\"2\"]",
+        b"[\"a\\u12\"1\"]",
+        b"[\"\\ud800\\u1\"]",
+        b"\"\\u\"0000\"",
+        b"[\"\\u12\"",
+    ] {
+        let expected = steps_of::<Value>(Kind::Chunked(usize::MAX), input, Limits::DEFAULT);
+        let Oracle::Err(error) = oracle::<Value>(input, Limits::DEFAULT) else {
+            panic!("{} parses", preview(input));
+        };
+        assert_eq!(expected, [Step::Error(error)], "{}", preview(input));
+        assert_split_invariant::<Value>(input, Limits::DEFAULT, &expected);
+    }
+    let steps = steps_of::<Value>(Kind::SplitAt(7), b"[\"\\u12\"]", Limits::DEFAULT);
+    assert_eq!(
+        steps,
+        [error_step(
+            ErrorCategory::Syntax,
+            4,
+            "invalid Unicode escape"
+        )]
+    );
 }

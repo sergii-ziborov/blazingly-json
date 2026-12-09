@@ -456,6 +456,21 @@ impl<R, T> ReaderStream<R, T> {
 }
 
 impl<R: Read, T: DeserializeOwned> ReaderStream<R, T> {
+    /// Whether the value at `start` ends before the first `window` bytes of
+    /// the buffered text are over, so that nothing that follows can change
+    /// it: the parser stopped short of the window, as in the fast path.
+    fn ends_before(&self, start: usize, first: u8, window: usize) -> bool {
+        let text = &self.input.text;
+        let mut window = window.min(text.len() - start);
+        while !text.is_char_boundary(start + window) {
+            window -= 1;
+        }
+        matches!(
+            parse_frame::<T>(&text[start..start + window], first, self.frame_limits),
+            Parsed::Value(_, len, _) if len < window
+        )
+    }
+
     fn step(&mut self) -> Result<Option<T>> {
         let Some(first) = self.skip_whitespace()? else {
             return Ok(None);
@@ -497,12 +512,27 @@ impl<R: Read, T: DeserializeOwned> ReaderStream<R, T> {
             let complete = framer.scan(frame, self.input.eof);
             let len = complete.unwrap_or(frame.len());
             if len > self.limits.max_input {
+                // A number or literal is framed up to the next whitespace or
+                // separator, junk included (`1aaaa`), but it is parsed up to
+                // the junk: when that is within the limit it is the value, and
+                // the junk its `trailing characters` error, as when the read
+                // was not cut.
+                let window = self.limits.max_input.saturating_add(1);
+                if self.ends_before(start, first, window) {
+                    break;
+                }
                 return Err(self.limit_error(start));
             }
             if complete.is_some() || self.input.eof {
                 break;
             }
             if self.input.invalid {
+                // Likewise before the bad byte: a value that ends earlier is
+                // returned (or fails on what follows it), and not reported as
+                // invalid input.
+                if self.ends_before(start, first, usize::MAX) {
+                    break;
+                }
                 return Err(self.invalid_utf8(start));
             }
             let want = frame.len();

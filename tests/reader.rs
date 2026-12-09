@@ -1038,3 +1038,100 @@ fn streams_and_document_iterators_are_debug_without_debug_items() {
     let members = document.root().at(1).unwrap().members();
     assert!(format!("{members:?}").starts_with("Members"));
 }
+
+/// Every way of cutting `input` in two reads gives the steps of the unsplit
+/// run, which is also returned.
+fn assert_split_invariant(input: &[u8], limits: Limits) -> Vec<Step> {
+    let reference = reader_steps_with(
+        SplitAt {
+            data: input,
+            split: 0,
+        },
+        limits,
+    );
+    for split in 1..input.len() {
+        let actual = reader_steps_with(SplitAt { data: input, split }, limits);
+        assert_eq!(
+            actual,
+            reference,
+            "{:?} split at {split}",
+            String::from_utf8_lossy(input)
+        );
+    }
+    let actual = reader_steps_with(Chunked::new(input, 1), limits);
+    assert_eq!(
+        actual,
+        reference,
+        "{:?} byte by byte",
+        String::from_utf8_lossy(input)
+    );
+    reference
+}
+
+#[test]
+fn reader_stream_scalar_then_junk_is_the_same_under_max_input_however_split() {
+    // The scalar is one byte long however much junk follows it.
+    let limits = Limits::DEFAULT.max_input(5);
+    for input in [
+        &b"1aaaaaaaaaaaaaaaaaaaa"[..],
+        b"truexxxxxx",
+        b"null?????",
+        b"[0] -1.5zzzzzzzzzzzz",
+        b"12345zzzzzzzzzzz 1",
+    ] {
+        let steps = assert_split_invariant(input, limits);
+        assert!(
+            matches!(steps.last(), Some(Step::Error(ErrorCategory::Syntax, .., message, _)) if message.starts_with("trailing characters")),
+            "{:?}: {steps:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+    // Longer than the limit still is a Limit error.
+    for input in [
+        &b"123456aaaa"[..],
+        b"1.5e30000",
+        b"\"abcdef\"",
+        b"[1,2,3,4]",
+    ] {
+        let steps = assert_split_invariant(input, limits);
+        assert!(
+            matches!(steps.last(), Some(Step::Error(ErrorCategory::Limit, ..))),
+            "{:?}: {steps:?}",
+            String::from_utf8_lossy(input)
+        );
+    }
+}
+
+#[test]
+fn reader_stream_value_before_invalid_utf8_is_the_same_however_split() {
+    for input in [
+        &b"1x\xff"[..],
+        b"[1] true?\xff\xff",
+        b"1\xff",
+        b"[1] \"a\xff\"",
+    ] {
+        assert_split_invariant(input, Limits::DEFAULT);
+    }
+    let steps = assert_split_invariant(b"1x\xff", Limits::DEFAULT);
+    assert!(
+        matches!(steps.last(), Some(Step::Error(ErrorCategory::Syntax, .., message, _)) if message.starts_with("trailing characters")),
+        "{steps:?}"
+    );
+}
+
+#[test]
+fn reader_stream_quote_inside_a_unicode_escape_is_the_same_however_split() {
+    for input in [
+        &b"\"\\u12\" 1"[..],
+        b"\"\\u\"0000\"",
+        b"\"\\u1\"2\"",
+        b"[\"\\u12\"]",
+        b"1 \"a\\u12\"1\"",
+        b"\"\\ud800\\u1\"",
+        b"\"\\u12\"",
+    ] {
+        let steps = assert_split_invariant(input, Limits::DEFAULT);
+        let expected = slice_steps(input);
+        assert_eq!(steps, expected, "{:?}", String::from_utf8_lossy(input));
+    }
+}

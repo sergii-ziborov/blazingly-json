@@ -96,7 +96,9 @@ pub fn array_from_reader_with<R: Read, T: DeserializeOwned>(
 /// - [`Limits::max_input`] bounds the bytes of one element (the whole input is
 ///   not counted), and at most that much plus 64 KiB is buffered. An element
 ///   longer than the limit is an [`ErrorCategory::Limit`] error at its first
-///   byte; whitespace, separators and brackets are not counted. To bound the
+///   byte; whitespace, separators and brackets are not counted, and neither is
+///   junk after a number or literal (`1x`: the element is `1`, and `x` is the
+///   next error). To bound the
 ///   whole input, wrap the reader in `Read::take`: the cut is then an
 ///   [`ErrorCategory::Eof`] error.
 /// - [`Limits::max_depth`] counts the enclosing array: with `max_depth(0)` the
@@ -419,12 +421,25 @@ impl<R: Read, T: DeserializeOwned> ArrayStream<R, T> {
             let frame = &self.input.text.as_bytes()[start..];
             let complete = framer.scan(frame, self.input.eof);
             if complete.unwrap_or(frame.len()) > self.limits.max_input {
+                // A number or literal is framed up to the next whitespace or
+                // separator, junk included (`1aaaa`), but it is parsed up to
+                // the junk: when that is within the limit it is the element,
+                // and the junk the next error, as when the read was not cut.
+                let window = self.limits.max_input.saturating_add(1);
+                if self.ends_before(start, window) {
+                    return Ok(());
+                }
                 return Err(self.limit_error(start));
             }
             if complete.is_some() || self.input.eof {
                 return Ok(());
             }
             if self.input.invalid {
+                // Likewise before the bad byte: an element that ends earlier
+                // is returned, and the error is the one that follows it.
+                if self.ends_before(start, usize::MAX) {
+                    return Ok(());
+                }
                 let frame = &self.input.text.as_bytes()[start..];
                 let error = Error::syntax(INVALID_UTF8, frame, frame.len());
                 return Err(self.fail_at(error, start));
@@ -434,6 +449,21 @@ impl<R: Read, T: DeserializeOwned> ArrayStream<R, T> {
                 return Err(error);
             }
         }
+    }
+
+    /// Whether the element at `start` ends before the first `window` bytes
+    /// of the buffered text are over, so that nothing that follows can change
+    /// it: the parser stopped short of the window, as in the fast path.
+    fn ends_before(&self, start: usize, window: usize) -> bool {
+        let text = &self.input.text;
+        let mut window = window.min(text.len() - start);
+        while !text.is_char_boundary(start + window) {
+            window -= 1;
+        }
+        matches!(
+            parse_element::<T>(&text[start..start + window], self.element_limits),
+            Ok((_, len)) if len < window
+        )
     }
 
     /// Consumes a parsed element of `len` bytes and returns it.
