@@ -1708,6 +1708,70 @@ impl<'de> Deserializer<'de> {
         })
     }
 
+    /// A number token at the cursor that needs no text and no error: an
+    /// integer of 1 to 18 digits (read with no checks per digit) or a float
+    /// whose integer part is that short, and the cursor moved past it.
+    /// Anything else (a leading zero, `-0`, 19 or more integer digits, a token
+    /// over `max_number`, an input over `max_input`, a token the converter
+    /// declines, a float with `arbitrary_precision`) is left for
+    /// [`Self::parse_number`], which keeps every error text and position.
+    #[inline]
+    fn plain_number(&mut self) -> Option<PlainNumber> {
+        let input = self.input;
+        let start = self.index;
+        let mut index = start;
+        let negative = *input.get(index)? == b'-';
+        index += usize::from(negative);
+        let first = *input.get(index)?;
+        let begin = index;
+        let mut value = u64::from(first.wrapping_sub(b'0'));
+        if value > 9 {
+            return None;
+        }
+        index += 1;
+        while let Some(&byte) = input.get(index) {
+            let digit = byte.wrapping_sub(b'0');
+            if digit > 9 {
+                break;
+            }
+            value = value.wrapping_mul(10).wrapping_add(u64::from(digit));
+            index += 1;
+        }
+        let digits = index - begin;
+        if digits > 18 || (first == b'0' && digits > 1) {
+            return None;
+        }
+        if matches!(input.get(index), Some(b'.' | b'e' | b'E')) {
+            #[cfg(feature = "arbitrary_precision")]
+            return None;
+            #[cfg(not(feature = "arbitrary_precision"))]
+            {
+                let (value, consumed) = crate::float::parse_f64_outlined(&input[start..])
+                    .filter(|&(value, _)| value.is_finite())?;
+                if !(self.open_limits
+                    || (input.len() <= self.limits.max_input && consumed <= self.limits.max_number))
+                {
+                    return None;
+                }
+                self.index = start + consumed;
+                return Some(PlainNumber::Float(value));
+            }
+        }
+        if (negative && value == 0)
+            || !(self.open_limits
+                || (input.len() <= self.limits.max_input
+                    && index - start <= self.limits.max_number))
+        {
+            return None;
+        }
+        self.index = index;
+        Some(if negative {
+            PlainNumber::Signed(-i64::try_from(value).ok()?)
+        } else {
+            PlainNumber::Unsigned(value)
+        })
+    }
+
     /// The text of the number token that ends at the cursor. A cursor made
     /// from a string already holds valid UTF-8, so only `from_slice` checks.
     #[inline]
@@ -1890,6 +1954,16 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
+/// What [`Deserializer::plain_number`] read.
+enum PlainNumber {
+    /// A non-negative integer below 10^18.
+    Unsigned(u64),
+    /// A negative integer above -10^18.
+    Signed(i64),
+    #[cfg(not(feature = "arbitrary_precision"))]
+    Float(f64),
+}
+
 #[derive(Clone, Copy)]
 struct ParsedNumber<'de> {
     raw: &'de str,
@@ -2048,6 +2122,20 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
             Some(b'[') => self.deserialize_seq(visitor),
             Some(b'{') => self.deserialize_map(visitor),
             Some(b'-' | b'0'..=b'9') => {
+                match self.plain_number() {
+                    // An integer of up to 18 digits: no text, no wide path.
+                    Some(PlainNumber::Unsigned(value)) => {
+                        return self.located(visitor.visit_u64(value));
+                    }
+                    Some(PlainNumber::Signed(value)) => {
+                        return self.located(visitor.visit_i64(value));
+                    }
+                    #[cfg(not(feature = "arbitrary_precision"))]
+                    Some(PlainNumber::Float(value)) => {
+                        return self.located(visitor.visit_f64(value));
+                    }
+                    None => {}
+                }
                 let number = self.parse_number()?;
                 self.located(number.visit_any(visitor))
             }
