@@ -47,6 +47,7 @@ jobs:
       # differential against it is a crate of its own.
       - run: cargo test --locked --manifest-path tests/ap_differential/Cargo.toml
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
+      - run: cargo clippy --locked --all-features --examples -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,derive --lib --tests -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,arbitrary_precision --lib --tests -- -D warnings
       - run: cargo clippy --locked --features simdutf8 --lib --tests -- -D warnings
