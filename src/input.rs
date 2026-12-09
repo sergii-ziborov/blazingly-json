@@ -20,6 +20,18 @@ pub(crate) const fn is_whitespace(byte: u8) -> bool {
     matches!(byte, b' ' | b'\n' | b'\r' | b'\t')
 }
 
+/// What follows the whitespace after a value, see [`Input::skip_whitespace`].
+pub(crate) enum Next {
+    /// A byte of valid text.
+    Byte(u8),
+    /// The end of the input.
+    End,
+    /// The input ends inside a UTF-8 sequence: a truncated document.
+    CutOff,
+    /// A byte sequence that is not UTF-8.
+    Invalid,
+}
+
 /// The input buffer shared by the reader streams: what has been read, kept
 /// as validated UTF-8 so each value is parsed in `str` mode without a
 /// per-value `from_utf8`.
@@ -98,6 +110,11 @@ impl<R> Input<R> {
         if self.start == 0 || self.start < self.text.len() / 2 {
             return;
         }
+        self.drain_consumed();
+    }
+
+    /// Drops all consumed text, keeping the line bookkeeping up to date.
+    fn drain_consumed(&mut self) {
         if self.track_lines {
             let drained = &self.text.as_bytes()[..self.start];
             self.base_line += memchr::memchr_iter(b'\n', drained).count();
@@ -110,6 +127,49 @@ impl<R> Input<R> {
         self.start = 0;
     }
 
+    /// Called after a value was consumed: when a huge value grew the buffer,
+    /// drops the consumed text and gives the memory back, so one big value
+    /// does not pin its buffer for the rest of the stream. It only runs once
+    /// the buffer has grown past four reads and at most one read is left
+    /// unconsumed, so its cost (moving that last read) is amortised over the
+    /// growth that preceded it.
+    pub(crate) fn release(&mut self) {
+        if self.text.capacity() > 4 * READ_SIZE && self.text.len() - self.start <= READ_SIZE {
+            self.drain_consumed();
+            self.text.shrink_to(2 * READ_SIZE);
+        }
+    }
+
+    /// Skips whitespace, reading as needed, and reports what follows.
+    /// `start` is left on the byte returned. A read that fails with
+    /// `WouldBlock` can be repeated: nothing is lost.
+    pub(crate) fn skip_whitespace(&mut self) -> io::Result<Next>
+    where
+        R: Read,
+    {
+        loop {
+            let bytes = self.text.as_bytes();
+            let mut index = self.start;
+            while bytes.get(index).copied().is_some_and(is_whitespace) {
+                index += 1;
+            }
+            self.start = index;
+            if let Some(&byte) = bytes.get(index) {
+                return Ok(Next::Byte(byte));
+            }
+            if self.invalid {
+                return Ok(if self.eof {
+                    Next::CutOff
+                } else {
+                    Next::Invalid
+                });
+            }
+            if self.eof {
+                return Ok(Next::End);
+            }
+            self.fill(0)?;
+        }
+    }
     /// Reads once (retrying `Interrupted`) and appends the valid UTF-8 part
     /// of what was read. Asks for at least `want` bytes so a growing frame
     /// doubles the buffer instead of growing it by a fixed step.

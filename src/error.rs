@@ -168,6 +168,17 @@ impl Error {
         self
     }
 
+    /// Like [`Self::fix_position`], with the stream position (offset, line and
+    /// one-based column of the byte the consumed input ends at) already known.
+    pub(crate) fn fix_position_at(mut self, offset: usize, line: usize, column: usize) -> Self {
+        let inner = &mut *self.inner;
+        if inner.offset.is_none() && matches!(inner.kind, ErrorKind::Message(_)) {
+            inner.line = line;
+            inner.column = column - 1;
+            inner.offset = Some(offset);
+        }
+        self
+    }
     /// Moves an `Eof` error to the end of `input`. Other errors are kept.
     pub(crate) fn moved_to_end(mut self, input: &[u8]) -> Self {
         let inner = &mut *self.inner;

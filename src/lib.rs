@@ -33,6 +33,7 @@ pub mod __private {
     pub use alloc::vec::Vec;
 }
 
+mod array;
 mod canonical;
 mod codec;
 mod de;
@@ -55,6 +56,7 @@ mod utf8;
 pub mod value;
 mod value_de;
 
+pub use array::{array_from_reader, array_from_reader_with, ArrayStream};
 pub use canonical::{CanonicalBytesScanner, CanonicalScanner};
 pub use codec::{
     duplicate_field, expected_borrowed_string, missing_field, unknown_field, JsonObject,
