@@ -335,8 +335,8 @@ struct Chunked<'a> {
     chunk: usize,
 }
 
-impl std::io::Read for Chunked<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl blazingly_json::io::Read for Chunked<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> blazingly_json::io::Result<usize> {
         let n = self.chunk.min(buf.len()).min(self.data.len());
         buf[..n].copy_from_slice(&self.data[..n]);
         self.data = &self.data[n..];

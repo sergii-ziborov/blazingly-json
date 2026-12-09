@@ -695,7 +695,7 @@ const ARRAY_DOCS: &[&str] = &[
     r#"[1, 2.5, -0.0, 1E+2, 0, 10, "s", [], {}, [[1],[2,[3]]]]"#,
     r#"["plain", "a\"b\\c\/d\b\f\n\r\t", "\u00e9\u20ac\ud83d\ude00", "é€😀 ünï"]"#,
     "  \n\t[ 1 , 2 , { \"k\" : [ 1 , 2 ] } ]  \r\n",
-    r#"[[[[[[1]]]]]] "#,
+    r"[[[[[[1]]]]]] ",
 ];
 
 /// Every proper prefix of a valid array, cut anywhere a character allows and

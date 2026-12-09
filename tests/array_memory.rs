@@ -161,10 +161,10 @@ fn memory_is_bounded_by_the_largest_element() {
     PEAK.store(0, Ordering::SeqCst);
     let mut stream = array_from_reader::<_, Value>(Generator::new(count, None, 0));
     let mut seen = 0;
-    while let Some(item) = stream.next() {
+    for item in stream.by_ref() {
         let value = item.unwrap();
         sample();
-        assert_eq!(value["id"], 1234567);
+        assert_eq!(value["id"], 1_234_567);
         drop(value);
         seen += 1;
     }
@@ -189,7 +189,7 @@ fn memory_is_bounded_by_the_largest_element() {
     let mut big_seen = false;
     let mut peak_with_big = 0;
     let mut settled = None;
-    while let Some(item) = stream.next() {
+    for item in stream.by_ref() {
         let value = item.unwrap();
         peak_with_big = peak_with_big.max(sample());
         if let Value::String(text) = &value {
