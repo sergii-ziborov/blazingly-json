@@ -19,8 +19,13 @@ pub struct Limits {
     /// device are rarely nested deeper, and a deeper one is then a
     /// [`ErrorCategory::Limit`](crate::ErrorCategory::Limit) error instead of a
     /// stack overflow, which on a chip without a stack guard corrupts memory.
-    /// [`Document`](crate::Document) parses without recursion, so its stack use
-    /// does not depend on the depth of the input; the limit still applies.
+    /// [`Document`](crate::Document) parses (and drops) without recursion, so
+    /// parsing's stack use does not depend on the depth of the input; the limit
+    /// still applies. Converting a `Document` with
+    /// [`Document::to_value`](crate::Document::to_value) or serializing its
+    /// [`DocValue`](crate::DocValue) recurses once per level again, so raising
+    /// this limit for a `Document` that will be converted or written out
+    /// brings the stack problem back.
     pub max_depth: usize,
     /// Maximum accepted input length in bytes.
     pub max_input: usize,
