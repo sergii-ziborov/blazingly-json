@@ -225,8 +225,11 @@ impl Number {
     /// Like [`Number::as_decimal`], and an `f64` too when its shortest text has
     /// at most 15 significant digits (so `19.9` is `19.9`, with the scale of
     /// that text). It is exact for any number written with at most 15 digits.
-    /// It cannot see one written with 16 or more digits that rounds to a double
-    /// printing in 15 or fewer: `0.1000000000000000000001` gives `0.1`.
+    /// An `f64` of 2^53 (about 9.007e15) or more is `None`: a big integer that
+    /// was turned into a float (`10000000000000000000001` is `1e22`) is not
+    /// taken for the number it stands for. It cannot see a fraction written with
+    /// 16 or more digits that rounds to a double printing in 15 or fewer:
+    /// `0.1000000000000000000001` gives `0.1`.
     #[must_use]
     pub fn as_decimal_lossy(&self) -> Option<Decimal> {
         match &self.0 {

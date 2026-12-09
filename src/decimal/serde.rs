@@ -20,7 +20,7 @@
 //! | `serde_json`'s `arbitrary_precision` token, or this crate's under `arbitrary_precision` | exact |
 //! | an integer (`i64`, `u64`, `i128`, `u128`) | exact, at scale 0 |
 //! | a string in plain notation (`"19.90"`) | exact |
-//! | a binary float (`f64`) | an error ([`DecimalErrorKind::InexactFloat`]); [`lenient`] accepts it through a 15-digit guard |
+//! | a binary float (`f64`) | an error ([`DecimalErrorKind::InexactFloat`]); [`lenient`] accepts it through a 15-digit guard below 2^53 |
 //!
 //! Where a value is first buffered by serde (`#[serde(flatten)]`,
 //! `#[serde(tag = "...")]`, `#[serde(untagged)]`), by [`from_value`](crate::from_value),
@@ -91,16 +91,28 @@ fn significant_digits(value: Decimal) -> u32 {
     magnitude.ilog10() + 1
 }
 
-/// A `Decimal` from an `f64` that carries at most 15 significant digits.
+/// The first `f64` that is not exact for every integer: from 2^53 on, a double
+/// stands for a run of integers, so one that arrives as a float may have been
+/// any of them (a reader without exact numbers turns `10000000000000000000001`
+/// into `1e22`, which prints with one digit).
+const F64_EXACT_INTEGERS: f64 = 9_007_199_254_740_992.0;
+
+/// A `Decimal` from an `f64` that carries at most 15 significant digits and is
+/// below 2^53 in magnitude.
 ///
 /// With at most 15 digits the shortest text of the double is the number that
 /// was written, so the value is exact (the scale is not recoverable: `19.90`
 /// is `19.9`). With 16 or 17 the double cannot tell which number was written
-/// and the result is [`DecimalErrorKind::InexactFloat`]. A number written with
-/// 16 or more digits whose double happens to print with 15 or fewer (such as
+/// and the result is [`DecimalErrorKind::InexactFloat`]; so is any double of
+/// 2^53 (about 9.007e15) or more, whatever it prints as, since a big integer
+/// that was turned into a float lands there. A fraction written with 16 or more
+/// digits whose double happens to print with 15 or fewer (such as
 /// `0.1000000000000000000001`) cannot be detected: that is why this guard is
 /// only used where the caller asks for it.
 pub(crate) fn from_f64_guarded(value: f64) -> Result<Decimal, DecimalError> {
+    if value.abs() >= F64_EXACT_INTEGERS {
+        return Err(DecimalError::new(DecimalErrorKind::InexactFloat));
+    }
     let decimal =
         Decimal::from_f64_lossy(value).ok_or(DecimalError::new(DecimalErrorKind::OutOfRange))?;
     if significant_digits(decimal) > F64_TRUSTED_DIGITS {
@@ -228,10 +240,12 @@ pub mod number {
 /// This module accepts it when its shortest text has at most 15 significant
 /// digits, which is exact for any number written with at most 15 digits
 /// (`19.9`), but gives the scale `19.9` for what was written `19.90`.
-/// More digits are an error. **It cannot see** a number written with 16 or
-/// more digits whose double prints in 15 or fewer: `0.1000000000000000000001`
-/// becomes `0.1` without an error. Only use it where the data cannot have
-/// that many digits.
+/// More digits are an error, and so is any `f64` of 2^53 (about 9.007e15) or
+/// more: a big integer that a reader turned into a float (`serde_json` without
+/// `arbitrary_precision` does that above `u64`) would otherwise pass as
+/// `1e22`. **It cannot see** a fraction written with 16 or more digits whose
+/// double prints in 15 or fewer: `0.1000000000000000000001` becomes `0.1`
+/// without an error. Only use it where the data cannot have that many digits.
 ///
 /// To write a bare number as well, combine the two with
 /// `serialize_with = "blazingly_json::decimal::serde::number::serialize"` and
@@ -266,12 +280,13 @@ pub mod lenient {
         value.serialize(serializer)
     }
 
-    /// Reads a `Decimal`, accepting an `f64` of at most 15 significant digits.
+    /// Reads a `Decimal`, accepting an `f64` of at most 15 significant digits
+    /// and below 2^53.
     ///
     /// # Errors
     ///
     /// Returns an error for a value that is not a decimal, or an `f64` with
-    /// more than 15 significant digits.
+    /// more than 15 significant digits or of 2^53 or more.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
         deserializer.deserialize_newtype_struct(DECIMAL_TOKEN, DecimalVisitor { lenient: true })
     }

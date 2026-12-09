@@ -53,7 +53,8 @@ no trait bound is added.
   `"19.90"`, scale kept. `decimal::serde::number` (and `::option`) writes a bare
   number through this crate's serializers instead (a string elsewhere), and
   `decimal::serde::lenient` (and `::option`) also reads an `f64` of at most 15
-  significant digits (with the limits documented there). `to_value` and `json!`
+  significant digits and below 2^53 (so a big integer that a reader turned into
+  a float is an error, never `1e22`; the limits are documented there). `to_value` and `json!`
   hold `Value::String` (the number text with `arbitrary_precision`) and never
   fail or panic. `Number`, `Value` and `DocValue` have `as_decimal` (exact, `None`
   for an `f64`) and `as_decimal_lossy` (with the 15-digit guard);

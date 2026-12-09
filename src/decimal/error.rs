@@ -21,7 +21,7 @@ pub enum DecimalErrorKind {
     /// be trusted to hold the digits that were written. This is how the default
     /// `Deserialize` answers any `f64`, whatever the format;
     /// [`decimal::serde::lenient`](crate::decimal::serde::lenient) accepts one
-    /// of at most 15 significant digits.
+    /// of at most 15 significant digits and below 2^53.
     InexactFloat,
 }
 

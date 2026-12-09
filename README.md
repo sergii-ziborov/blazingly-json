@@ -688,11 +688,14 @@ Two ways to accept more, both explicit:
 
 - `#[serde(with = "blazingly_json::decimal::serde::lenient")]` (and
   `...::lenient::option`) also reads an `f64`, when its shortest text has at most
-  15 significant digits: exact for any number written with at most 15 digits,
-  with the scale of that text (`19.90` becomes `19.9`), and an error for 16 or 17
-  digits. It cannot see a number written with 16 or more digits whose double
-  prints in 15 or fewer (`0.1000000000000000000001` becomes `0.1`), so use it
-  only where the data cannot have that many digits.
+  15 significant digits and is below 2^53 (about 9.007e15): exact for any number
+  written with at most 15 digits, with the scale of that text (`19.90` becomes
+  `19.9`), and an error for 16 or 17 digits. A big integer that a reader turned
+  into a float (`serde_json` without `arbitrary_precision` reads
+  `10000000000000000000001` as `1e22`) is an error too, not `1e22`. It cannot see
+  a fraction written with 16 or more digits whose double prints in 15 or fewer
+  (`0.1000000000000000000001` becomes `0.1`), so use it only where the data
+  cannot have that many digits.
 - `Value::as_decimal_lossy`, `Number::as_decimal_lossy` and
   `DocValue::as_decimal_lossy` apply the same guard.
 

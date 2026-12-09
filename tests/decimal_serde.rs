@@ -965,11 +965,13 @@ fn lenient_module_accepts_a_float_through_the_guard() {
         serde::de::value::F64Deserializer::<E>::new(19.5),
     );
     assert_eq!(got.unwrap().to_string(), "19.5");
+    // An f64 from 2^53 up cannot tell which integer was written, so it is
+    // refused whatever its digits; below it an integer is exact.
     let got = blazingly_json::decimal::serde::lenient::deserialize(
-        serde::de::value::F64Deserializer::<E>::new(1e20),
+        serde::de::value::F64Deserializer::<E>::new(123_456_789_012_345.0),
     );
-    assert_eq!(got.unwrap().to_string(), "100000000000000000000");
-    for bad in [0.1 + 0.2, f64::NAN, f64::INFINITY, 1e-50, 1e300] {
+    assert_eq!(got.unwrap().to_string(), "123456789012345");
+    for bad in [0.1 + 0.2, f64::NAN, f64::INFINITY, 1e-50, 1e300, 1e20, 1e22, 9_007_199_254_740_992.0, -1e22] {
         let got = blazingly_json::decimal::serde::lenient::deserialize(
             serde::de::value::F64Deserializer::<E>::new(bad),
         );
@@ -1224,13 +1226,21 @@ fn number_as_decimal() {
     let float = Number::from_f64(19.9).unwrap();
     assert_eq!(float.as_decimal(), None);
     assert_eq!(float.as_decimal_lossy().unwrap().to_string(), "19.9");
+    // From 2^53 an f64 stands for a run of integers: not taken for one.
+    assert_eq!(Number::from_f64(1e20).unwrap().as_decimal_lossy(), None);
     assert_eq!(
-        Number::from_f64(1e20)
+        Number::from_f64(9_007_199_254_740_992.0)
+            .unwrap()
+            .as_decimal_lossy(),
+        None
+    );
+    assert_eq!(
+        Number::from_f64(-123_456_789_012_345.0)
             .unwrap()
             .as_decimal_lossy()
             .unwrap()
             .to_string(),
-        "100000000000000000000"
+        "-123456789012345"
     );
     assert_eq!(
         Number::from_f64(0.1 + 0.2).unwrap().as_decimal_lossy(),
@@ -1389,4 +1399,44 @@ fn nested_containers_stay_exact() {
     let back: Order = from_str(&to_string(&order).unwrap()).unwrap();
     assert!(back.boxed.is_identical(order.boxed.as_ref().to_owned()));
     assert!(back.lines[0].price.is_identical(order.lines[0].price));
+}
+
+#[test]
+fn lenient_refuses_a_big_integer_that_arrived_as_an_f64() {
+    #[derive(Debug, Deserialize)]
+    struct Soft {
+        #[serde(with = "blazingly_json::decimal::serde::lenient")]
+        a: Decimal,
+    }
+    // `10000000000000000000001` does not fit a u64, so a reader without exact
+    // numbers turns it into the double 1e22, whose shortest text is one digit:
+    // the digit guard alone would pass it as 10000000000000000000000.
+    for text in [
+        r#"{"a":10000000000000000000001}"#,
+        r#"{"a":123456789012345678901234567890}"#,
+        r#"{"a":-10000000000000000000001}"#,
+    ] {
+        let written = &text[5..text.len() - 1];
+        // Through serde_json, which turns an integer above u64 into an f64
+        // (unless built with arbitrary_precision): lenient must refuse that,
+        // never read 1e22 as 10000000000000000000000.
+        let via_json = serde_json::from_str::<Soft>(text);
+        let json_value: serde_json::Value = serde_json::from_str(text).unwrap();
+        if json_value["a"].is_f64() {
+            let error = via_json.unwrap_err().to_string();
+            assert!(error.contains("binary float"), "{text}: {error}");
+        } else {
+            assert_eq!(via_json.unwrap().a.to_string(), written, "{text}");
+        }
+        // This crate's `Value` holds the integer exactly in every build.
+        let value: Value = from_str(text).unwrap();
+        assert_eq!(from_value::<Soft>(value.clone()).unwrap().a.to_string(), written);
+        assert_eq!(value["a"].as_decimal_lossy().unwrap().to_string(), written);
+        // This crate's own text reader holds the integer exactly.
+        let own: Soft = from_str(text).unwrap();
+        assert_eq!(own.a.to_string(), written, "{text}");
+    }
+    // An integer below 2^53 and a fraction of up to 15 digits are still read.
+    let value: Value = from_str(r#"{"a":9007199254740}"#).unwrap();
+    assert_eq!(from_value::<Soft>(value).unwrap().a.to_string(), "9007199254740");
 }
