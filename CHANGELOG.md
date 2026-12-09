@@ -11,8 +11,10 @@ no trait bound is added.
 
 - `Decimal`: an exact decimal number for money, with up to 38 significant
   digits and a scale of 0..=38 (like SQL `DECIMAL(38, s)`), in `Copy` 20 bytes
-  with no heap, no new dependency and no allocator needed (it builds for the
-  embedded targets, `riscv32imc` included). The digits and the scale are kept as
+  with no heap use, no new dependency and no allocation in `Decimal` itself (it
+  builds for the embedded targets, `riscv32imc` included; the crate as a whole
+  still needs the `alloc` feature and, in a final `no_std` binary, a
+  `#[global_allocator]`). The digits and the scale are kept as
   written (`19.90` prints back as `19.90`); equality, ordering and hashing are
   by value (`1.50 == 1.5`), `is_identical` also compares the scale, and there is
   no negative zero. `Decimal::from_json_number` and `FromStr` read exactly the

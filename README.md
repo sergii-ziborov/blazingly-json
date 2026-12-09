@@ -535,7 +535,9 @@ Working with `serde_json` (without its own `arbitrary_precision` feature):
 
 `Decimal` holds up to 38 significant digits with a scale of 0..=38, like SQL
 `DECIMAL(38, s)`: 20 bytes, `Copy`, no heap, no dependency, and it works in
-`no_std` builds without an allocator. The value is the digits and the scale
+`no_std` builds. It never allocates (the crate itself still needs the `alloc`
+feature and, in a final `no_std` binary, a `#[global_allocator]`, like the rest
+of it). The value is the digits and the scale
 exactly as written: `19.90` keeps its two fraction digits and prints back as
 `19.90`. Equality, ordering and hashing are by value (`1.50 == 1.5`);
 `is_identical` also compares the scale. Arithmetic is checked (an overflow is
@@ -632,7 +634,7 @@ honours width, fill, alignment, `+`, `0` and a precision: a larger precision
 pads with zeros (`{:.4}` of `1.5` is `1.5000`) and a smaller one rounds half to
 even (`{:.1}` of `1.25` is `1.2`); use `round_dp` for another mode.
 `to_text()` gives the same text in a 41-byte stack buffer, so a firmware prints
-a `Decimal` without an allocator. The sign helpers follow `f64`:
+a `Decimal` without allocating. The sign helpers follow `f64`:
 `is_sign_positive` is true for zero (so does `rust_decimal`'s), and
 `is_positive`, `is_negative` and `signum` have the mathematical meaning.
 

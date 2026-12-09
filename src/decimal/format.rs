@@ -66,7 +66,8 @@ impl Cursor {
 
 impl Decimal {
     /// The plain-notation text with the exact scale (`19.90`, `-0.0150`, `100`),
-    /// in a stack buffer: no allocation, so it works without `alloc`.
+    /// in a stack buffer: this call never allocates. (The crate as a whole still
+    /// needs the `alloc` feature and a global allocator in a `no_std` binary.)
     ///
     /// This is the text [`Display`](fmt::Display) prints without flags and
     /// that [`FromStr`](core::str::FromStr) reads back to an identical value
