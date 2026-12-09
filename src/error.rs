@@ -183,7 +183,6 @@ impl Error {
     /// Moves an `Eof` error located at the end of some text past `extra`
     /// more bytes that end the same line (the cut-off character a reader
     /// stopped in). Other errors are kept.
-    #[cfg(feature = "std")]
     pub(crate) fn eof_past(mut self, extra: usize) -> Self {
         if self.inner.category == ErrorCategory::Eof {
             if let Some(offset) = &mut self.inner.offset {
@@ -262,7 +261,6 @@ impl Error {
     /// out of a longer stream) to the stream: `offset`, `line` and `column`
     /// give the stream position of the frame's first byte. Unlocated errors
     /// are kept as they are.
-    #[cfg(feature = "std")]
     #[cold]
     #[inline(never)]
     pub(crate) fn rebase(mut self, offset: usize, line: usize, column: usize) -> Self {

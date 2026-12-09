@@ -129,7 +129,6 @@ impl<'de, T: Deserialize<'de>> FusedIterator for StreamDeserializer<'de, T> {}
 /// `,:]}` is a one-byte frame, so the parser reports it in place. The parser
 /// fails inside a frame or ends exactly at its end, so parsing a complete
 /// frame gives the same result as parsing the whole input.
-#[cfg(feature = "std")]
 pub(crate) struct Framer {
     kind: FrameKind,
     depth: usize,
@@ -139,7 +138,6 @@ pub(crate) struct Framer {
     scanned: usize,
 }
 
-#[cfg(feature = "std")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
     Container,
@@ -148,7 +146,6 @@ enum FrameKind {
     Single,
 }
 
-#[cfg(feature = "std")]
 impl Framer {
     pub(crate) const fn new(first: u8) -> Self {
         let kind = match first {
