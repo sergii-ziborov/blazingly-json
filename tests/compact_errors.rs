@@ -69,6 +69,9 @@ enum Kind {
 fn compact_messages_drop_the_values_and_keep_the_names() {
     let text = |result: blazingly_json::Result<()>| result.unwrap_err().to_string();
 
+    // With `arbitrary_precision` a float reaches the visitor as the number token
+    // map, as in `serde_json`.
+    #[cfg(not(feature = "arbitrary_precision"))]
     assert_eq!(
         text(from_str::<OnlyStr>("1.5").map(drop)),
         "invalid type: floating point at line 1 column 3"
