@@ -197,14 +197,14 @@ impl<R> Input<R> {
             return Ok(());
         }
         let filled = self.pending + read;
-        match core::str::from_utf8(&self.raw[..filled]) {
+        match crate::utf8::from_utf8(&self.raw[..filled]) {
             Ok(text) => {
                 self.text.push_str(text);
                 self.pending = 0;
             }
             Err(error) => {
                 let valid = error.valid_up_to();
-                if let Ok(text) = core::str::from_utf8(&self.raw[..valid]) {
+                if let Ok(text) = crate::utf8::from_utf8(&self.raw[..valid]) {
                     self.text.push_str(text);
                 }
                 if error.error_len().is_none() {

@@ -164,7 +164,7 @@ impl<'a> Document<'a> {
     ///
     /// As [`Self::parse_slice`], plus limit violations.
     pub fn parse_slice_with(input: &'a [u8], limits: Limits) -> Result<Self> {
-        match str::from_utf8(input) {
+        match crate::utf8::from_utf8(input) {
             Ok(text) => Self::parse_with(text, limits),
             Err(err) => Err(crate::error::invalid_utf8(input, err, |text| {
                 Self::parse_with(text, limits)

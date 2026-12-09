@@ -864,14 +864,14 @@ impl<'de> Deserializer<'de> {
         if let Some(source) = self.source {
             return Ok(source);
         }
-        let source = match str::from_utf8(self.input) {
+        let source = match crate::utf8::from_utf8(self.input) {
             Ok(source) => source,
             // The input ends inside a multi-byte character. Nothing the
             // parser can finish (a string needs its closing quote, a number
             // or literal is ASCII) reaches that tail, so the text before it
             // is enough, and a value that does reach it ends early (`Eof`).
             Err(err) if err.error_len().is_none() => {
-                str::from_utf8(&self.input[..err.valid_up_to()])
+                crate::utf8::from_utf8(&self.input[..err.valid_up_to()])
                     .map_err(|_| self.malformed("input is not valid UTF-8"))?
             }
             Err(_) => return Err(self.malformed("input is not valid UTF-8")),
@@ -1103,7 +1103,7 @@ impl<'de> Deserializer<'de> {
         if let Some(source) = self.source {
             Ok(&source[start..end])
         } else {
-            str::from_utf8(&self.input[start..end]).map_err(|_| self.invalid_utf8())
+            crate::utf8::from_utf8(&self.input[start..end]).map_err(|_| self.invalid_utf8())
         }
     }
 
@@ -1352,7 +1352,7 @@ impl<'de> Deserializer<'de> {
                 b'"' => {
                     self.check_string_len(special.saturating_sub(start))?;
                     if self.source.is_none() {
-                        str::from_utf8(&self.input[start..special])
+                        crate::utf8::from_utf8(&self.input[start..special])
                             .map_err(|_| self.invalid_utf8())?;
                     }
                     self.index = special + 1;
@@ -2071,7 +2071,7 @@ pub fn from_slice<'de, T: Deserialize<'de>>(input: &'de [u8]) -> Result<T> {
 /// Serde type mismatch.
 #[inline]
 pub fn from_slice_with<'de, T: Deserialize<'de>>(input: &'de [u8], limits: Limits) -> Result<T> {
-    match str::from_utf8(input) {
+    match crate::utf8::from_utf8(input) {
         Ok(text) => from_str_with(text, limits),
         Err(err) => Err(crate::error::invalid_utf8(input, err, |text| {
             from_str_with::<T>(text, limits)

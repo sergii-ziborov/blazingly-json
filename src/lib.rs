@@ -50,6 +50,7 @@ mod read;
 mod ser;
 mod stream;
 mod swar;
+mod utf8;
 pub mod value;
 mod value_de;
 
