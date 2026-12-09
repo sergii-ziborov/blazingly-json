@@ -1494,7 +1494,8 @@ impl Parser<'_> {
         }
 
         let significant_digits = (int_end - digits_start) + fraction_digits;
-        let power = exponent - fraction_digits as i64;
+        // The exponent saturates at the i64 range, so this must saturate too.
+        let power = exponent.saturating_sub(fraction_digits as i64);
         // Up to 19 digits the significand is exact: try Clinger, then
         // Eisel-Lemire; anything uncertain goes to the shared slow path.
         let exact = if significant_digits <= 19 {
@@ -1518,7 +1519,7 @@ impl Parser<'_> {
     #[inline(never)]
     fn slow_float(&self, start: usize, end: usize) -> Result<f64> {
         // The token was validated as a JSON number above; `float` rescans it
-        // and, when its fast paths are not certain, defers to `core`.
+        // and, when its fast paths are not certain, runs the exact slow path.
         self.bytes
             .get(start..end)
             .and_then(crate::float::parse_f64)

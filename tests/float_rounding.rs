@@ -1,5 +1,5 @@
-//! The in-crate float path (Clinger, Eisel-Lemire, then `core`'s `FromStr`)
-//! must round exactly like `str::parse`, for `f64`, `f32` and `Value`.
+//! The in-crate float path (Clinger, Eisel-Lemire, then the in-crate exact
+//! slow path) must round exactly like `str::parse`, for `f64`, `f32` and `Value`.
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -346,4 +346,37 @@ fn huge_exponents_cancelled_by_leading_zeros_stay_exact() {
     // Still out of range or zero when the exponent wins.
     assert!(from_str::<f64>(&format!("0.{zeros}5e200000")).is_err());
     assert_eq!(from_str::<f64>(&format!("5{zeros}e-300000")).unwrap(), 0.0);
+}
+
+/// An exponent that saturates the parser's i64 must not overflow once the
+/// fraction digits are subtracted (a panic in builds with overflow checks).
+#[test]
+fn saturated_exponents_with_fraction_digits_do_not_overflow() {
+    let cases: [(&str, f64); 6] = [
+        ("1.25e-99999999999999999999", 0.0),
+        ("1.25e-9223372036854775807", 0.0),
+        ("1.25e-9223372036854775808", 0.0),
+        ("-1.25e-18446744073709551616", -0.0),
+        ("123456789.123456789e-9223372036854775807", 0.0),
+        ("0.0e-9223372036854775807", 0.0),
+    ];
+    for (text, want) in cases {
+        let value: f64 = from_str(text).unwrap();
+        assert_eq!(value.to_bits(), want.to_bits(), "f64 {text}");
+        let document = Document::parse(text).unwrap();
+        assert_eq!(
+            document.root().as_f64().unwrap().to_bits(),
+            want.to_bits(),
+            "Document {text}"
+        );
+        let array = format!("[{text}]");
+        let document = Document::parse(&array).unwrap();
+        assert_eq!(document.root().at(0).unwrap().as_f64(), Some(want));
+        let value: Value = from_str(&array).unwrap();
+        assert_eq!(value[0].as_f64(), Some(want));
+    }
+    for text in ["1.25e99999999999999999999", "1.25e9223372036854775807"] {
+        assert!(from_str::<f64>(text).is_err(), "f64 {text}");
+        assert!(Document::parse(text).is_err(), "Document {text}");
+    }
 }
