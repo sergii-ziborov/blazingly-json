@@ -753,9 +753,11 @@ a schoolbook big-integer reference.
   and wide integers arrive as the one-entry token map, so an untagged enum
   with an `f64` variant no longer matches a float (an untagged `u64` variant
   still matches in-range integers). From a `Value` (`from_value`), as from
-  `serde_json`'s `Value`, a wide integer is visited as `u128`/`i128` and a
-  float whose text is its `f64`'s shortest spelling (`1.5`, not `1.50` or
-  `1e2`) as `f64`; other text numbers are the token map. Because `-0` stays
+  `serde_json`'s `Value`, a float whose text is its `f64`'s shortest spelling
+  (`1.5`, not `1.50` or `1e2`) is visited as `f64`; other text numbers, every
+  wide integer included, are the token map (0.2.0 visited a wide integer as
+  `u128`/`i128`, which serde's buffer for `flatten`, `tag` and `untagged`
+  rejects). Because `-0` stays
   a float spelled `-0` (where `serde_json`'s parser reads the integer `0`),
   it always reaches `deserialize_any` as the token map: an internally
   tagged or untagged enum with an `f64` or `i64` field rejects `-0` with

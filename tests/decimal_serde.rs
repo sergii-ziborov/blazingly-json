@@ -1440,3 +1440,31 @@ fn lenient_refuses_a_big_integer_that_arrived_as_an_f64() {
     let value: Value = from_str(r#"{"a":9007199254740}"#).unwrap();
     assert_eq!(from_value::<Soft>(value).unwrap().a.to_string(), "9007199254740");
 }
+#[test]
+fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
+    // `from_value` into a flattened, internally tagged or untagged target is
+    // read from serde's buffer, which has no 128-bit variant: a big integer
+    // must arrive as the token map (as from text and from `serde_json`), not as
+    // a `u128`, in every build.
+    for written in [
+        "12345678901234567890123",
+        "-12345678901234567890123",
+        "99999999999999999999999999999999999999",
+        "-99999999999999999999999999999999999999",
+    ] {
+        let value: Value = from_str(&format!(r#"{{"id":1,"type":"Payment","amount":{written}}}"#))
+            .unwrap();
+        let flat = from_value::<Flat>(value.clone()).unwrap();
+        assert!(flat.inner.amount.is_identical(dec(written)), "flat {written}");
+        let Tagged::Payment { amount } = from_value::<Tagged>(value.clone()).unwrap();
+        assert!(amount.is_identical(dec(written)), "tagged {written}");
+        let Untagged::Payment { amount } = from_value::<Untagged>(value.clone()).unwrap();
+        assert!(amount.is_identical(dec(written)), "untagged {written}");
+        // The typed read and the lossy and strict accessors agree.
+        assert!(from_value::<Typed>(value.clone())
+            .unwrap()
+            .amount
+            .is_identical(dec(written)));
+        assert!(value["amount"].as_decimal().unwrap().is_identical(dec(written)));
+    }
+}
