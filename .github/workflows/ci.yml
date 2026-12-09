@@ -159,3 +159,4 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       # The reader stream against the slice stream under random read sizes.
       - run: cargo fuzz run stream -- -max_total_time=60
+      - run: cargo fuzz run array_stream -- -max_total_time=60

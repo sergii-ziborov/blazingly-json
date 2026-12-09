@@ -30,3 +30,31 @@ pub fn roundtrip(input: &str) -> Option<alloc::vec::Vec<u8>> {
     blazingly_json::append_to_vec(&mut out, &wide).ok()?;
     Some(out)
 }
+
+/// A byte source of the user's own: the `io::Read` shim is implemented without
+/// `std`.
+pub struct Source<'a> {
+    pub data: &'a [u8],
+}
+
+impl blazingly_json::io::Read for Source<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> blazingly_json::io::Result<usize> {
+        let n = buf.len().min(self.data.len()).min(7);
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
+
+/// Sums the elements of an array streamed from a reader, without `std`.
+pub fn sum_array(data: &[u8]) -> Option<u64> {
+    let mut sum = 0_u64;
+    for item in blazingly_json::array_from_reader::<_, u64>(Source { data }) {
+        sum = sum.checked_add(item.ok()?)?;
+    }
+    // A slice is a reader too.
+    for item in blazingly_json::array_from_reader::<_, u64>(data) {
+        sum = sum.checked_add(item.ok()?)?;
+    }
+    Some(sum)
+}
