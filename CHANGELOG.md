@@ -36,6 +36,34 @@ no trait bound is added.
   `riscv32imc` (size probes `decimal` and `decimal_arith`, budgeted in CI):
   parse and print 5 620 bytes, with add, rounded multiply and divide and compare
   17 420; nothing when `Decimal` is not used. README: "Exact decimals for money".
+- `Decimal` and serde. **Reading is strict:** a `Decimal` is read from a JSON
+  number exactly, with the digits and scale as written and never through an
+  `f64` (this crate's text deserializer hands it the number token; so does
+  `serde_json`'s `arbitrary_precision`), from an integer (`i64`, `u64`, `i128`,
+  `u128`), and from a string in plain notation (`"19.90"`; an exponent in a
+  string is a syntax error). A number that reaches it as an `f64` is an error
+  (`DecimalErrorKind::InexactFloat`, with a message that does not depend on the
+  format), whatever its digits: the paths where that happens are serde's buffers
+  (`flatten`, `tag`, `untagged`), `from_value`, `serde_json` without its
+  `arbitrary_precision`, and float-only formats such as TOML. The README has the
+  table, path by path; every path is exact or an error, and none changes an
+  amount silently. **Writing is a string:** every serializer writes
+  `"19.90"`, scale kept. `decimal::serde::number` (and `::option`) writes a bare
+  number through this crate's serializers instead (a string elsewhere), and
+  `decimal::serde::lenient` (and `::option`) also reads an `f64` of at most 15
+  significant digits (with the limits documented there). `to_value` and `json!`
+  hold `Value::String` (the number text with `arbitrary_precision`) and never
+  fail or panic. `Number`, `Value` and `DocValue` have `as_decimal` (exact, `None`
+  for an `f64`) and `as_decimal_lossy` (with the 15-digit guard);
+  `Number::from_decimal` returns `None` where a `Number` cannot hold the value
+  exactly; `Field::decimal` reads an object member; `From<DecimalError> for
+  Error`; `#[derive(JsonObject)]` accepts `Decimal` fields. A map key is the
+  plain-notation string, and keys equal by value (`1.5`, `1.50`) collide. The
+  deserializer's number scan is not generic, so newtype structs that are not a
+  `Decimal` pay nothing: a new `newtype` size probe is smaller than before
+  (26 114 bytes on `riscv32imc`, from 26 168) and every other probe is
+  unchanged; a struct with a `Decimal` field, parsed and written back, is 32 926
+  bytes (`decimal_serde`), against 38 948 with an `f64`.
 - Opt-in `float-table` feature (no dependency): the float parser gets `core`'s
   full table of powers of five (651 entries, 10.4 KB) in place of the 129-entry
   table and its composition for large exponents, so Eisel-Lemire covers every

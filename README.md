@@ -403,6 +403,9 @@ if let Some((method, limit)) = recognized {
   but not `Copy` since 0.2.0, and has `as_u128`/`as_i128`, `from_i128`,
   `from_u128`, `as_str` and `FromStr` (one JSON number, no surrounding
   whitespace); an integer of any size is kept exactly (see Big integers);
+- `Decimal`: an exact 38-digit decimal for money, read from a JSON number
+  without an `f64`, with checked arithmetic and explicit rounding (see Exact
+  decimals for money); `Number`, `Value` and `DocValue` have `as_decimal`;
 - `Document` and `DocValue` (`dom`): a read-only tape DOM with borrowed
   views, accepting what `Value` accepts and reporting the same errors;
 - `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`,
@@ -541,25 +544,33 @@ there is no default and there are no `+`, `-`, `*`, `/` operators.
 
 ```rust
 use blazingly_json::{Decimal, RoundingMode};
+use serde::{Deserialize, Serialize};
 
-struct Payment {
-    id: &'static str,
-    currency: &'static str,
+#[derive(Serialize, Deserialize)]
+struct Payment<'a> {
+    id: &'a str,
+    currency: &'a str,
     amount: Decimal,
+    #[serde(default)]
     fee: Option<Decimal>,
 }
 
-let payment = Payment {
-    id: "p-1",
-    currency: "EUR",
-    amount: "1999.90".parse()?,
-    fee: Some("0.50".parse()?),
-};
+// A JSON number is read exactly: the digits and the scale as written, never
+// through an `f64`. (A JSON string, "1999.90", is read the same way.)
+let json = r#"{"id":"p-1","currency":"EUR","amount":1999.90,"fee":0.50}"#;
+let payment: Payment = blazingly_json::from_str(json)?;
 assert_eq!(payment.amount.to_string(), "1999.90"); // the scale is kept
 assert_eq!(payment.amount, "1999.9".parse()?); // equal by value
 assert!(!payment.amount.is_identical("1999.9".parse()?)); // not the same scale
 let charged = payment.amount.checked_add(payment.fee.unwrap_or_default());
 assert_eq!(charged.unwrap().to_string(), "2000.40");
+
+// It is written as a JSON string, scale kept, by every serializer (`serde_json`
+// writes the same): a string cannot lose digits in a JavaScript client.
+assert_eq!(
+    blazingly_json::to_string(&payment)?,
+    r#"{"id":"p-1","currency":"EUR","amount":"1999.90","fee":"0.50"}"#
+);
 
 // Summing: exact, order-independent (a wide accumulator), `None` only when the
 // exact total does not fit 38 digits.
@@ -581,7 +592,7 @@ assert_eq!(net.checked_add(vat).unwrap().to_string(), "2.62");
 // Division rounds the exact quotient once: 100.00 split three ways.
 let share = total.checked_div_round("3".parse()?, 2, RoundingMode::HalfEven);
 assert_eq!(share.unwrap().to_string(), "40.00");
-# Ok::<(), blazingly_json::DecimalError>(())
+# Ok::<(), blazingly_json::Error>(())
 ```
 
 `RoundingMode` has seven modes, named for what they do to the value:
@@ -625,6 +636,74 @@ a `Decimal` without an allocator. The sign helpers follow `f64`:
 `is_sign_positive` is true for zero (so does `rust_decimal`'s), and
 `is_positive`, `is_negative` and `signum` have the mathematical meaning.
 
+### Decimals in JSON and serde
+
+**Writing.** A `Decimal` is written as a JSON string with its scale kept
+(`"19.90"`) by every serializer: this crate's, `serde_json`, TOML, CBOR. The
+same struct then has one wire format whatever serializes it, and a string cannot
+lose digits in a JavaScript client (a bare number does past 15 to 17 digits).
+`#[serde(with = "blazingly_json::decimal::serde::number")]` (and
+`...::number::option`) writes a bare number instead, `19.90`, through this
+crate's serializers, which is what an exact echo of a number-typed API needs;
+any other serializer has no way to write an exact bare number and writes the
+string. `to_value` and `json!` hold the string too (`Value::String("19.90")`),
+which is exact and never fails or panics; with `arbitrary_precision` they hold
+the number text. `Number::from_decimal` returns `None` where a `Number` cannot
+hold the value exactly: without that feature, anything with a scale.
+
+**Reading is strict.** A `Decimal` is read from a JSON number token exactly (the
+digits and scale as written, never converted to an `f64`), from an integer, and
+from a string in plain notation (`"19.90"`; an exponent in a string, `"1e5"`, is
+a syntax error). It is never read from a binary float: a number that arrives as
+an `f64` is an error ("a decimal cannot be read from a binary float"), whatever
+its digits. Where a number arrives as an `f64` depends on the path:
+
+| Where the number comes from | Default build | with `arbitrary_precision` |
+|---|---|---|
+| a typed field, `Option<Decimal>`, `Vec<Decimal>`, a bare `Decimal`, through `from_str`, `from_slice`, `from_reader`, `json_lines`, the streams, `Field::decimal` or a `#[derive(JsonObject)]` field | exact: digits and scale as written | the same |
+| a JSON string on any path | exact, plain notation only | the same |
+| an integer on any path, 38-digit ones included | exact, scale 0 | the same |
+| `#[serde(flatten)]` into a struct with a `Decimal`, `#[serde(tag = "...")]`, `#[serde(untagged)]` (serde buffers the input first) | a fraction or an exponent is an error (inside `untagged`, serde reports only "data did not match any variant") | exact, scale kept |
+| `#[serde(flatten)]` into a map, with the `Decimal` a named field of the outer struct | exact (only the unknown keys are buffered) | the same |
+| `from_value`, `Value::as_decimal`, `Number::as_decimal` | a fraction is an error or `None`: a `Value` holds an `f64` | exact, scale kept |
+| `Document`, `DocValue::as_decimal` | a fraction is `None`: the document holds an `f64` | exact |
+| `serde_json` without its `arbitrary_precision` | a fraction is an error (its parser makes an `f64`, and not always a correctly rounded one) | not applicable |
+| `serde_json` with its `arbitrary_precision` | text: exact; from its `Value`, a number whose text is how its `f64` prints (`-0.5`) is an error, the rest is exact | the same |
+| TOML, CSV and other formats that carry a fractional number only as a float | an error; a string is exact | the same |
+| CBOR, bincode, postcard (not human-readable) | the string written is exact; a float or an integer from another producer is an error | the same |
+
+Every row either gives the digits that were written or an error. None changes an
+amount without saying so. (`tests/decimal_serde.rs`, `tests/ap_differential`
+and `ci/decimal-diff` run every row, with amounts such as `1.000000000000000001`
+and `0.1000000000000000000001` that an `f64` cannot tell from `1` and `0.1`.)
+Prefer strings, or keep a `Decimal` out of `flatten`, `tag` and `untagged`
+positions. Turning on `arbitrary_precision` to make the buffered rows exact is
+possible, but a Cargo feature is on for the whole dependency tree: it also
+changes how every `f64` in an `untagged` enum or a `flatten` is read, in code
+that never mentions `Decimal`.
+
+Two ways to accept more, both explicit:
+
+- `#[serde(with = "blazingly_json::decimal::serde::lenient")]` (and
+  `...::lenient::option`) also reads an `f64`, when its shortest text has at most
+  15 significant digits: exact for any number written with at most 15 digits,
+  with the scale of that text (`19.90` becomes `19.9`), and an error for 16 or 17
+  digits. It cannot see a number written with 16 or more digits whose double
+  prints in 15 or fewer (`0.1000000000000000000001` becomes `0.1`), so use it
+  only where the data cannot have that many digits.
+- `Value::as_decimal_lossy`, `Number::as_decimal_lossy` and
+  `DocValue::as_decimal_lossy` apply the same guard.
+
+A `Decimal` as an object key is its string, read in plain notation. Keys that are
+equal by value but spelled differently (`"1.5"`, `"1.50"`) are the same key: in a
+`HashMap<Decimal, _>` or `BTreeMap<Decimal, _>` the last one read wins and the
+others are dropped without an error. Use `String` keys where the text of the key
+matters.
+
+`#[derive(JsonObject)]` accepts `Decimal` fields (read through the exact serde
+path, so the struct leaves the canonical fast path, as it does for any serde
+field).
+
 `Decimal` is checked against `bigdecimal` over the whole 38-digit range and
 against `rust_decimal` where it stays exact (at most 28 digits), by `ci/decimal-diff`:
 a crate of its own, outside the workspace and never published, so neither is a
@@ -632,6 +711,7 @@ dependency of this one. The run behind this release compared about 128 million
 parse, format, add, subtract, multiply, divide, round and compare cases with no
 difference, and the library's own property tests check every operation against
 a schoolbook big-integer reference.
+
 ## Features and `no_std`
 
 - `std` (default): enables `std::io` (the reader functions below) and the
@@ -725,11 +805,19 @@ for a serde-derive struct with an `f64` (typed), the same without the float
 | `Value` | 48 396 | 31 254 | 17 486 | n/a |
 | `Document` | 40 396 | 22 688 | n/a | n/a |
 
-`Decimal` (see "Exact decimals for money") costs nothing until it is used. The
-`decimal` probe parses a JSON number and prints it back through `to_text()`:
-5 620 bytes on `riscv32imc` and 5 662 on `thumbv7em`. The `decimal_arith`
-probe adds a checked add, a rounded multiply, a rounded divide and a
-comparison to that: 17 420 bytes on `riscv32imc` and 14 422 on `thumbv7em`.
+`Decimal` (see "Exact decimals for money") costs nothing until it is used: the
+`newtype` probe, two serde newtype structs (`struct Seq(u64)`,
+`struct Dev<'a>(&'a str)`) and no `Decimal`, is 26 114 bytes on `riscv32imc`
+and 24 762 on `thumbv7em`, 54 and 4 bytes under the same probe before the type
+existed, and every other probe is byte for byte unchanged. (The deserializer's
+number scan is not generic, so a newtype struct that is not a `Decimal` does
+not instantiate it.) The `decimal` probe parses a JSON number and prints it
+back through `to_text()`: 5 620 bytes on `riscv32imc` and 5 662 on `thumbv7em`.
+The `decimal_arith` probe adds a checked add, a rounded multiply, a rounded
+divide and a comparison to that: 17 420 bytes on `riscv32imc` and 14 422 on
+`thumbv7em`. The `decimal_serde` probe is the typed struct with a `Decimal`
+where `typed` has an `f64`, parsed and written back: 32 926 bytes on
+`riscv32imc` and 30 500 on `thumbv7em`, against 38 948 and 34 974 for the `f64`.
 The `float-table` feature (the `typed_table` probe) adds the rest of `core`'s
 power table: typed grows from 38 948 to 47 464 bytes on `riscv32imc` and from
 34 974 to 43 358 on `thumbv7em`.
