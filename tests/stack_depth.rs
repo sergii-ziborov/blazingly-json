@@ -1,4 +1,4 @@
-﻿//! The default depth limit must stay parseable on a small thread stack: a
+//! The default depth limit must stay parseable on a small thread stack: a
 //! frame that grows per nesting level would overflow a firmware or worker
 //! thread long before `Limits::max_depth` says stop.
 
