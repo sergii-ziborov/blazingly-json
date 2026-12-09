@@ -971,7 +971,17 @@ fn lenient_module_accepts_a_float_through_the_guard() {
         serde::de::value::F64Deserializer::<E>::new(123_456_789_012_345.0),
     );
     assert_eq!(got.unwrap().to_string(), "123456789012345");
-    for bad in [0.1 + 0.2, f64::NAN, f64::INFINITY, 1e-50, 1e300, 1e20, 1e22, 9_007_199_254_740_992.0, -1e22] {
+    for bad in [
+        0.1 + 0.2,
+        f64::NAN,
+        f64::INFINITY,
+        1e-50,
+        1e300,
+        1e20,
+        1e22,
+        9_007_199_254_740_992.0,
+        -1e22,
+    ] {
         let got = blazingly_json::decimal::serde::lenient::deserialize(
             serde::de::value::F64Deserializer::<E>::new(bad),
         );
@@ -1430,7 +1440,10 @@ fn lenient_refuses_a_big_integer_that_arrived_as_an_f64() {
         }
         // This crate's `Value` holds the integer exactly in every build.
         let value: Value = from_str(text).unwrap();
-        assert_eq!(from_value::<Soft>(value.clone()).unwrap().a.to_string(), written);
+        assert_eq!(
+            from_value::<Soft>(value.clone()).unwrap().a.to_string(),
+            written
+        );
         assert_eq!(value["a"].as_decimal_lossy().unwrap().to_string(), written);
         // This crate's own text reader holds the integer exactly.
         let own: Soft = from_str(text).unwrap();
@@ -1438,7 +1451,10 @@ fn lenient_refuses_a_big_integer_that_arrived_as_an_f64() {
     }
     // An integer below 2^53 and a fraction of up to 15 digits are still read.
     let value: Value = from_str(r#"{"a":9007199254740}"#).unwrap();
-    assert_eq!(from_value::<Soft>(value).unwrap().a.to_string(), "9007199254740");
+    assert_eq!(
+        from_value::<Soft>(value).unwrap().a.to_string(),
+        "9007199254740"
+    );
 }
 #[test]
 fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
@@ -1452,10 +1468,15 @@ fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
         "99999999999999999999999999999999999999",
         "-99999999999999999999999999999999999999",
     ] {
-        let value: Value = from_str(&format!(r#"{{"id":1,"type":"Payment","amount":{written}}}"#))
-            .unwrap();
+        let value: Value = from_str(&format!(
+            r#"{{"id":1,"type":"Payment","amount":{written}}}"#
+        ))
+        .unwrap();
         let flat = from_value::<Flat>(value.clone()).unwrap();
-        assert!(flat.inner.amount.is_identical(dec(written)), "flat {written}");
+        assert!(
+            flat.inner.amount.is_identical(dec(written)),
+            "flat {written}"
+        );
         let Tagged::Payment { amount } = from_value::<Tagged>(value.clone()).unwrap();
         assert!(amount.is_identical(dec(written)), "tagged {written}");
         let Untagged::Payment { amount } = from_value::<Untagged>(value.clone()).unwrap();
@@ -1465,7 +1486,10 @@ fn from_value_into_buffered_targets_reads_a_big_integer_exactly() {
             .unwrap()
             .amount
             .is_identical(dec(written)));
-        assert!(value["amount"].as_decimal().unwrap().is_identical(dec(written)));
+        assert!(value["amount"]
+            .as_decimal()
+            .unwrap()
+            .is_identical(dec(written)));
     }
 }
 #[test]

@@ -495,7 +495,11 @@ fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
 /// Whether a path ending in `Decimal` can name `blazingly_json::Decimal`: the
 /// bare name, or any path that goes through `blazingly_json`.
 fn decimal_is_ours(path: &syn::Path) -> bool {
-    path.segments.len() == 1 || path.segments.iter().any(|seg| seg.ident == "blazingly_json")
+    path.segments.len() == 1
+        || path
+            .segments
+            .iter()
+            .any(|seg| seg.ident == "blazingly_json")
 }
 
 fn exact_capable(field: &ParsedField) -> bool {

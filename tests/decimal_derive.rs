@@ -142,10 +142,9 @@ mod bare {
 
 #[test]
 fn a_users_own_type_named_decimal_is_still_an_object() {
-    let order = Order::from_json_str(
-        r#"{"price":{"units":1990,"scale":2},"maybe":{"units":1,"scale":0}}"#,
-    )
-    .unwrap();
+    let order =
+        Order::from_json_str(r#"{"price":{"units":1990,"scale":2},"maybe":{"units":1,"scale":0}}"#)
+            .unwrap();
     assert_eq!(order.price.units, 1990);
     assert_eq!(order.price.scale, 2);
     assert_eq!(order.maybe.map(|d| d.units), Some(1));
