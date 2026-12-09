@@ -143,3 +143,7 @@ harness = false
 [[example]]
 name = "parallel_json_lines"
 required-features = ["std"]
+
+[[example]]
+name = "array_stream"
+required-features = ["std"]
