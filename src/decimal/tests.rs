@@ -173,6 +173,14 @@ fn u256_divrem_small_cases() {
     };
     assert_eq!(max.divrem(max), (U256::from_u128(1), U256::ZERO));
     assert_eq!(max.divrem(U256::from_u128(1)), (max, U256::ZERO));
+    // A divisor above 2^255: the running remainder shifts a bit out of 256 bits.
+    let big = U256 {
+        hi: 1 << 127,
+        lo: 1,
+    };
+    let (q, r) = max.divrem(big);
+    assert_eq!(q, U256::from_u128(1));
+    assert_eq!(r, max.sub(big));
 }
 
 #[test]

@@ -63,7 +63,7 @@ pub use codec::{
 pub use de::{
     from_slice, from_slice_with, from_str, from_str_with, Deserializer, Field, JsonCursor, Object,
 };
-pub use decimal::{Decimal, DecimalError, DecimalErrorKind, RoundingMode};
+pub use decimal::{Decimal, DecimalError, DecimalErrorKind, DecimalText, RoundingMode};
 pub use dom::{DocValue, Document};
 pub use error::{Error, ErrorCategory, Result};
 pub use limits::Limits;

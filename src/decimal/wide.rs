@@ -80,44 +80,29 @@ impl U256 {
         self.overflowing_sub(other).0
     }
 
-    /// Number of significant bits (0 for zero).
-    const fn bit_len(self) -> u32 {
-        if self.hi != 0 {
-            256 - self.hi.leading_zeros()
-        } else {
-            128 - self.lo.leading_zeros()
-        }
+    /// The four 64-bit limbs, least significant first.
+    const fn limbs(self) -> [u64; 4] {
+        [
+            self.lo as u64,
+            (self.lo >> 64) as u64,
+            self.hi as u64,
+            (self.hi >> 64) as u64,
+        ]
     }
 
-    /// `self << n` for `n < 256` (bits shifted out are dropped).
-    const fn shl(self, n: u32) -> Self {
-        if n == 0 {
-            self
-        } else if n >= 128 {
-            Self {
-                hi: self.lo << (n - 128),
-                lo: 0,
-            }
-        } else {
-            Self {
-                hi: (self.hi << n) | (self.lo >> (128 - n)),
-                lo: self.lo << n,
-            }
-        }
-    }
-
-    const fn shr1(self) -> Self {
+    const fn from_limbs(limbs: [u64; 4]) -> Self {
         Self {
-            hi: self.hi >> 1,
-            lo: (self.lo >> 1) | (self.hi << 127),
+            hi: ((limbs[3] as u128) << 64) | limbs[2] as u128,
+            lo: ((limbs[1] as u128) << 64) | limbs[0] as u128,
         }
     }
 
     /// Quotient and remainder. `divisor` must not be zero.
     ///
-    /// Restoring shift-subtract division over only the
-    /// `bit_len(self) - bit_len(divisor) + 1` quotient bits, so the usual
-    /// money-sized case is a handful of steps; at most 256 in the worst case.
+    /// A value that fits 128 bits (the usual money-sized case) is a plain
+    /// division. Otherwise a restoring shift-subtract division over 64-bit
+    /// limbs, at most 256 steps: small in flash, and only the rare large
+    /// products and quotients take it.
     pub(super) fn divrem(self, divisor: Self) -> (Self, Self) {
         if self.hi == 0 && divisor.hi == 0 {
             return (
@@ -128,27 +113,46 @@ impl U256 {
         if self < divisor {
             return (Self::ZERO, self);
         }
-        let shift = self.bit_len() - divisor.bit_len();
-        let mut shifted = divisor.shl(shift);
-        let mut rem = self;
-        let mut quotient = Self::ZERO;
-        let mut index = shift + 1;
+        let (num, den) = (self.limbs(), divisor.limbs());
+        let mut quotient = [0_u64; 4];
+        let mut rem = [0_u64; 4];
+        let mut index = if self.hi == 0 {
+            128 - self.lo.leading_zeros()
+        } else {
+            256 - self.hi.leading_zeros()
+        };
         while index > 0 {
             index -= 1;
-            if rem >= shifted {
-                rem = rem.sub(shifted);
-                if index >= 128 {
-                    quotient.hi |= 1 << (index - 128);
-                } else {
-                    quotient.lo |= 1 << index;
+            // rem = rem << 1 | the next bit of the dividend.
+            let mut carry = (num[(index / 64) as usize] >> (index % 64)) & 1;
+            for limb in &mut rem {
+                let next = *limb >> 63;
+                *limb = (*limb << 1) | carry;
+                carry = next;
+            }
+            // rem >= den: a bit shifted out of 256 bits means yes, else compare
+            // from the top limb.
+            let mut at_least = true;
+            for at in (0..4).rev() {
+                if rem[at] != den[at] {
+                    at_least = rem[at] > den[at];
+                    break;
                 }
             }
-            shifted = shifted.shr1();
+            if at_least || carry != 0 {
+                let mut borrow = false;
+                for at in 0..4 {
+                    let (diff, b0) = rem[at].overflowing_sub(den[at]);
+                    let (diff, b1) = diff.overflowing_sub(u64::from(borrow));
+                    rem[at] = diff;
+                    borrow = b0 | b1;
+                }
+                quotient[(index / 64) as usize] |= 1 << (index % 64);
+            }
         }
-        (quotient, rem)
+        (Self::from_limbs(quotient), Self::from_limbs(rem))
     }
 }
-
 /// A signed running total of [`U256`] magnitudes that cannot overflow in any
 /// realistic input: `top * 2^256 + low` with `top` a signed `i128` counter of
 /// the carries and borrows out of `low`.
