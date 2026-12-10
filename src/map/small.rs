@@ -13,6 +13,7 @@
 //! entries; the text is rewritten once they outweigh the live keys.
 //!
 //! An empty map has no header and no allocation.
+use alloc::collections::BTreeMap;
 use core::cmp::Ordering;
 use core::mem;
 
@@ -72,11 +73,10 @@ fn key_bytes<'k>(keys: &'k [u8], slot: &Slot) -> &'k [u8] {
 /// same length exactly when the prefixes are equal.
 #[inline]
 fn prefix(key: &[u8]) -> u64 {
-    if let Some(head) = key.first_chunk::<8>() {
-        return u64::from_be_bytes(*head);
-    }
     let mut word = [0u8; 8];
-    word[..key.len()].copy_from_slice(key);
+    for (to, from) in word.iter_mut().zip(key) {
+        *to = *from;
+    }
     u64::from_be_bytes(word)
 }
 
@@ -111,13 +111,7 @@ fn compare(keys: &[u8], slot: &Slot, key: &[u8], key_prefix: u64) -> Ordering {
 /// Orders the keys of two slots; see [`compare`].
 #[inline]
 fn order(keys: &[u8], a: &Slot, b: &Slot) -> Ordering {
-    a.prefix.cmp(&b.prefix).then_with(|| {
-        if a.len <= 8 || b.len <= 8 {
-            a.len.cmp(&b.len)
-        } else {
-            key_bytes(keys, a).cmp(key_bytes(keys, b))
-        }
-    })
+    compare(keys, a, key_bytes(keys, b), b.prefix)
 }
 
 /// `Ok(index)` of `key` in the sorted `entries`, or `Err(index)` where it
@@ -379,7 +373,8 @@ impl Small {
     /// Rewrites the key text with only the keys of the entries, in place:
     /// the live keys slide down over the garbage in address order, and the
     /// buffer keeps its capacity, so the appends that follow do not
-    /// reallocate.
+    /// reallocate. Each step picks the lowest key not yet moved; with at
+    /// most `SMALL_MAX` entries that is cheap, and it needs no sort.
     fn compact(&mut self) {
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
@@ -387,20 +382,24 @@ impl Small {
         let Value::String(keys) = &mut header.value else {
             return;
         };
-        let mut by_start = [0u8; super::SMALL_MAX + 1];
-        let Some(by_start) = by_start.get_mut(..entries.len()) else {
-            return;
-        };
-        for (index, place) in by_start.iter_mut().enumerate() {
-            // At most SMALL_MAX entries, which fits in a byte.
-            *place = index as u8;
-        }
-        by_start.sort_unstable_by_key(|&index| entries[index as usize].start);
         let mut bytes = mem::take(keys).into_bytes();
         let mut end = 0u32;
-        for &index in by_start.iter() {
-            let slot = &mut entries[index as usize];
+        // Keys at or above `end` that have not moved yet start at or above
+        // `floor`; a moved key lies below `end`.
+        // An empty key can sit anywhere, so it moves to 0 at once; the others
+        // occupy disjoint ranges.
+        let mut floor = 0u32;
+        for slot in entries.iter_mut().filter(|slot| slot.len == 0) {
+            slot.start = 0;
+        }
+        loop {
+            let next = entries
+                .iter_mut()
+                .filter(|slot| slot.len != 0 && slot.start >= floor)
+                .min_by_key(|slot| slot.start);
+            let Some(slot) = next else { break };
             let (start, len) = (slot.start as usize, slot.len as usize);
+            floor = slot.start + slot.len;
             bytes.copy_within(start..start + len, end as usize);
             slot.start = end;
             end += slot.len;
@@ -410,90 +409,73 @@ impl Small {
         *keys = String::from_utf8(bytes).unwrap_or_default();
         header.start = 0;
     }
+
     /// Sorts the entries by key and drops repeated keys: of a repeated key the
     /// value pushed last is kept. The entries are ordered through a stack
     /// array of their indices, so the sort moves bytes, not slots; then each
     /// slot moves once. No allocation.
+    // Entry indices fit in a byte, as asserted.
+    #[allow(clippy::cast_possible_truncation)]
     pub(super) fn sort_dedup(&mut self) {
-        const _: () = assert!(super::SMALL_MAX < 256);
+        const _: () = assert!(super::SMALL_MAX < 255);
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
         };
         let keys = header_keys(header).as_bytes();
-        if entries
-            .windows(2)
-            .all(|pair| order(keys, &pair[0], &pair[1]) == Ordering::Less)
-        {
-            return;
-        }
         let count = entries.len();
-        let mut buffer = [0u8; super::SMALL_MAX + 1];
+        let mut buffer = [0u8; super::SMALL_MAX];
         let Some(sorted) = buffer.get_mut(..count) else {
             // Not reached: the small tier holds at most SMALL_MAX entries.
-            entries.sort_by(|a, b| order(keys, a, b));
             return;
         };
-        for (index, place) in sorted.iter_mut().enumerate() {
-            // `count` fits in a byte: checked above.
-            *place = index as u8;
-        }
-        // Stable insertion sort: of equal keys, source order is kept.
-        for next in 1..count {
-            let item = sorted[next];
+        let mut moves = false;
+        for next in 0..count {
+            let item = next as u8;
             let mut at = next;
+            // Stable insertion sort: of equal keys, source order is kept.
             while at > 0
-                && order(
-                    keys,
-                    &entries[sorted[at - 1] as usize],
-                    &entries[item as usize],
-                ) == Ordering::Greater
+                && order(keys, &entries[sorted[at - 1] as usize], &entries[next])
+                    == Ordering::Greater
             {
                 sorted[at] = sorted[at - 1];
                 at -= 1;
+                moves = true;
             }
             sorted[at] = item;
         }
-        // Of each run of equal keys keep the last, which came last in the
-        // source; the others go to the back.
-        let mut kept = [0u8; super::SMALL_MAX + 1];
-        let mut dropped = [0u8; super::SMALL_MAX + 1];
-        let (mut kept_len, mut dropped_len) = (0, 0);
-        for (position, &item) in sorted.iter().enumerate() {
-            let repeated = sorted.get(position + 1).is_some_and(|&next| {
-                order(keys, &entries[item as usize], &entries[next as usize]) == Ordering::Equal
-            });
-            if repeated {
-                dropped[dropped_len] = item;
-                dropped_len += 1;
-            } else {
-                kept[kept_len] = item;
-                kept_len += 1;
-            }
-        }
-        kept[kept_len..count].copy_from_slice(&dropped[..dropped_len]);
-        let source = &kept[..count];
-        // Gather in place: entry `at` takes entry `source[at]`, one cycle of
-        // the permutation at a time.
-        let mut done = [false; super::SMALL_MAX + 1];
-        for first in 0..count {
-            if done[first] {
-                continue;
-            }
-            let mut at = first;
-            loop {
-                done[at] = true;
-                let from = source[at] as usize;
-                if from == first {
-                    break;
+        if moves {
+            // Gather in place: entry `at` takes entry `sorted[at]`, one cycle
+            // of the permutation at a time; a done position is marked 255.
+            for first in 0..count {
+                let mut at = first;
+                while sorted[at] != u8::MAX {
+                    let from = sorted[at] as usize;
+                    sorted[at] = u8::MAX;
+                    if from == first {
+                        break;
+                    }
+                    entries.swap(at, from);
+                    at = from;
                 }
-                entries.swap(at, from);
-                at = from;
             }
         }
-        if dropped_len > 0 {
-            let garbage: u32 = entries[kept_len..].iter().map(|slot| slot.len).sum();
+        // Of a run of equal keys keep the last value, in the first slot; the
+        // other slots go to the back and their key text becomes garbage.
+        let mut kept = 0;
+        let mut garbage = 0u32;
+        for index in 0..count {
+            if kept > 0 && order(keys, &entries[kept - 1], &entries[index]) == Ordering::Equal {
+                let (before, after) = entries.split_at_mut(index);
+                mem::swap(&mut before[kept - 1].value, &mut after[0].value);
+                garbage = garbage.saturating_add(after[0].len);
+            } else {
+                entries.swap(kept, index);
+                kept += 1;
+            }
+        }
+        if kept < count {
             header.start = header.start.saturating_add(garbage);
-            self.slots.truncate(kept_len + 1);
+            self.slots.truncate(kept + 1);
         }
     }
     /// Gives back slot room a parse grew past the entries, when it is worth a
@@ -537,7 +519,17 @@ impl Small {
         }
     }
 
-    /// The entries as owned `(key, value)` pairs, in key order.
+    /// The entries in a tree, inserted in slot order (so of a repeated key,
+    /// unsorted after a parse, the last value is kept).
+    pub(super) fn into_tree(self) -> BTreeMap<String, Value> {
+        let mut tree = BTreeMap::new();
+        for (key, value) in self.into_pairs() {
+            tree.insert(key, value);
+        }
+        tree
+    }
+
+    /// The entries as owned `(key, value)` pairs, in slot order.
     pub(super) fn into_pairs(self) -> impl Iterator<Item = (String, Value)> {
         let (keys, slots) = self.into_parts();
         slots.map(move |slot| (key_str(&keys, &slot).to_owned(), slot.value))

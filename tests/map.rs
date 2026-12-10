@@ -256,6 +256,8 @@ fn duplicates_keep_the_last_value() {
         (20, 3 * T),
         (T + 1, 2 * T + 2),
         (T - 1, 3 * T),
+        // Crosses the size at which a parse turns its tree into pairs.
+        (700, 1500),
     ] {
         let mut text = String::from("{");
         for i in 0..total {

@@ -7,15 +7,15 @@
 //! It is stored in one of two tiers, chosen by size and invisible through the
 //! API:
 //!
-//! * up to 32 entries: one `Vec` of entries sorted by key, plus one `String`
+//! * up to 64 entries: one `Vec` of entries sorted by key, plus one `String`
 //!   holding the text of every key. Parsing such an object costs two
-//!   allocations, however many keys it has, and a lookup scans or bisects
-//!   contiguous memory.
+//!   allocations, however many keys it has, and a lookup walks contiguous
+//!   memory, comparing the first 8 bytes of each key as one integer.
 //! * above that: a `BTreeMap<String, Value>`, so large objects have the same
 //!   `O(log n)` lookups, inserts and removals as before.
 //!
-//! A map moves to the large tier when an insert takes it past 32 entries, and
-//! back when removals bring it to 16 or fewer.
+//! A map moves to the large tier when an insert takes it past 64 entries, and
+//! back when removals bring it to 32 or fewer.
 use alloc::collections::{btree_map, BTreeMap};
 use core::borrow::Borrow;
 use core::fmt;
@@ -99,6 +99,11 @@ impl Map {
 
     fn from_small(small: Small) -> Self {
         Self::from_repr(Repr::Small(small))
+    }
+
+    /// A map in the large tier, whatever its size.
+    pub(crate) fn from_tree(map: BTreeMap<String, Value>) -> Self {
+        Self::from_repr(Repr::Large(map))
     }
 
     fn from_btree(map: BTreeMap<String, Value>) -> Self {
@@ -252,7 +257,7 @@ impl Map {
     fn large_mut(&mut self) -> &mut BTreeMap<String, Value> {
         if let Repr::Small(small) = &mut self.repr {
             let small = mem::take(small);
-            self.repr = Repr::Large(small.into_pairs().collect());
+            self.repr = Repr::Large(small.into_tree());
         }
         match &mut self.repr {
             Repr::Large(large) => large,
@@ -491,7 +496,7 @@ impl From<Map> for BTreeMap<String, Value> {
     fn from(map: Map) -> Self {
         match map.repr {
             Repr::Large(large) => large,
-            Repr::Small(small) => small.into_pairs().collect(),
+            Repr::Small(small) => small.into_tree(),
         }
     }
 }
