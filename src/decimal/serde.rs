@@ -83,6 +83,10 @@ impl From<DecimalError> for crate::Error {
 
 /// A string in plain notation: the JSON number grammar without an exponent.
 pub(crate) fn parse_plain(text: &str) -> Result<Decimal, DecimalError> {
+    // The common shape has no exponent by construction.
+    if let Some(value) = Decimal::from_plain(text.as_bytes()) {
+        return Ok(value);
+    }
     if text.bytes().any(|byte| matches!(byte, b'e' | b'E')) {
         return Err(DecimalError::new(DecimalErrorKind::Syntax));
     }
@@ -453,7 +457,9 @@ impl Visitor<'_> for TokenKey {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        if value == NUMBER_TOKEN {
+        // This crate hands over its own constant, so the pointer test usually
+        // settles it without comparing the text.
+        if core::ptr::eq(value, NUMBER_TOKEN) || value == NUMBER_TOKEN {
             Ok(())
         } else {
             Err(E::custom("expected a decimal number"))
@@ -482,5 +488,10 @@ impl Visitor<'_> for TokenText {
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Decimal, E> {
         Decimal::from_json_number(value.as_bytes()).map_err(custom)
+    }
+
+    /// A number that this crate's deserializer has read already, packed into a `u128`.
+    fn visit_u128<E: de::Error>(self, value: u128) -> Result<Decimal, E> {
+        Decimal::from_packed(value).ok_or_else(|| E::custom("expected a decimal number"))
     }
 }

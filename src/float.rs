@@ -67,7 +67,7 @@ struct Scanned {
 
 /// Eight digit values (not ASCII), first digit in the lowest byte, as an integer.
 #[inline]
-fn parse_eight_digits(mut value: u64) -> u64 {
+pub(crate) fn parse_eight_digits(mut value: u64) -> u64 {
     const MASK: u64 = 0x0000_00FF_0000_00FF;
     const MUL1: u64 = 0x000F_4240_0000_0064; // 100 + (1_000_000 << 32)
     const MUL2: u64 = 0x0000_2710_0000_0001; // 1 + (10_000 << 32)
