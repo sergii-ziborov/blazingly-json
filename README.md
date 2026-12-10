@@ -408,7 +408,8 @@ if let Some((method, limit)) = recognized {
   `insert`, `remove`, `entry`, `retain`, iterators, `Index`, ...). A parsed
   object is one sorted vector plus one buffer of key text, so its keys are
   not allocated one by one; a map that grows by `insert` past 64 entries,
-  or a large parsed one that is then changed, moves to a `BTreeMap`;
+  or a large parsed one that gets a ninth insert or removal, moves to a
+  `BTreeMap`;
 - `Decimal`: an exact 38-digit decimal for money, read from a JSON number
   without an `f64`, with checked arithmetic and explicit rounding (see Exact
   decimals for money); `Number`, `Value` and `DocValue` have `as_decimal`;

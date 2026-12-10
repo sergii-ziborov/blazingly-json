@@ -1060,3 +1060,44 @@ fn common_head_changes_match_a_btreemap() {
         assert_same(&map, &model, &format!("seed {seed} end"));
     }
 }
+/// A head of 9 to 16 bytes shared by every key (`x-amz-meta-`) is checked as
+/// two overlapping words. A key that differs from it at any one byte, or that
+/// is shorter than it, is a miss and goes before or after the entries; one that
+/// has it is found, in a parsed map and in one built by `insert`.
+#[test]
+fn heads_between_one_and_two_words() {
+    for head_len in 9..=16usize {
+        let head: String = "x-amz-meta-abcdef".chars().take(head_len).collect();
+        let tails = ["id", "name", "email", "zone", "a", "ab", "abcdefghijklmnop"];
+        let keys: Vec<String> = tails.iter().map(|t| format!("{head}{t}")).collect();
+        let order: Vec<usize> = (0..keys.len()).collect();
+        let parsed: Map<String, Value> = from_str(&object_text(&keys, &order)).unwrap();
+        let mut inserted = Map::new();
+        for (i, key) in keys.iter().enumerate() {
+            inserted.insert(key.clone(), Value::from(i as u64));
+        }
+        for (name, map) in [("parsed", &parsed), ("inserted", &inserted)] {
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(
+                    map.get(key.as_str()),
+                    Some(&Value::from(i as u64)),
+                    "{name}: head {head_len}, key {key:?}"
+                );
+                // The same key with one byte of the head changed, or cut short.
+                for at in 0..head_len {
+                    let mut bytes = key.clone().into_bytes();
+                    bytes[at] = b'#';
+                    let other = String::from_utf8(bytes).unwrap();
+                    assert!(
+                        map.get(other.as_str()).is_none(),
+                        "{name}: head {head_len}, key {other:?}"
+                    );
+                    assert!(!map.contains_key(&key[..at]), "{name}: cut at {at}");
+                }
+            }
+            assert!(map.get(format!("{head}zzz").as_str()).is_none());
+            assert!(map.get(head.as_str()).is_none());
+        }
+        assert_eq!(parsed, inserted);
+    }
+}

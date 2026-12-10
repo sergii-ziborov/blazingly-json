@@ -7,52 +7,71 @@ wrapper around `BTreeMap`. Iteration order does not change: keys come out
 sorted by their bytes in every map, as in 0.2 and as in `serde_json` without
 `preserve_order`.
 
-- **Vector tier.** The entries sit in one `Vec`, sorted by key, and the text
-  of every key sits in one shared `String`: a key is never its own
-  allocation. Each entry caches the first bytes of its key as one machine
-  word, so most comparisons are one integer comparison. A lookup scans in
-  order up to 64 entries and binary-searches above that.
+- **Vector tier.** The entries sit in one `Vec`, sorted by key. The keys of a
+  parsed object are copied into one shared `String`, so a parsed object costs
+  two allocations however many keys it has; a key given to `insert`,
+  `collect` or the entry API stays the `String` it came in (no copy, no
+  free). Each entry caches the first bytes of its key, after the head that
+  every key of the map shares (`customer_` in `customer_id`, `customer_name`;
+  `x-amz-meta-`), as one machine word, so most comparisons are one integer
+  comparison; keys that still tie are found by binary search inside the run
+  of equal words. A lookup scans in order up to 64 entries and binary-searches
+  above that.
 - **Parsed objects stay in the vector tier at any size.** `from_str`,
   `from_slice`, `from_reader`, `Value::deserialize`, `Document::to_value`
-  and `collect()` append the entries, then sort once and keep the last value
-  of a repeated key. `Document::to_value` sizes both buffers exactly from the
-  tape.
+  and `collect()` of up to 64 pairs append the entries, then sort once
+  (binary insertion up to 64 entries, then the standard library sort on
+  64-bit targets and a heap sort on 32-bit ones) and keep the last value of a
+  repeated key, whose text is dropped at once. `Document::to_value` sizes both
+  buffers exactly from the tape. A `collect()` of more than 64 pairs builds
+  the tree directly.
 - **Tree tier.** A map grown by `insert` moves to a `BTreeMap<String, Value>`
   past 64 entries, and back to the vector tier when removals bring it to 32
-  or fewer. A parsed map with more than 64 entries moves to the tree, once,
-  on its first insert of a new key, removal of a present key, or `entry()`;
-  reads and in-place value changes never move it.
+  or fewer. A parsed map with more than 64 entries changes in place for its
+  first eight inserts or removals of keys (`Vec::insert`/`remove`) and moves
+  to the tree, once, on the ninth; changing the value of a key that is there
+  (`map[key] = x`, `get_mut`, `entry().or_insert`) never moves it.
 - **No new cost elsewhere:** no `unsafe`, no new dependency. `Value` stays
   32 bytes on 64-bit targets and 16 bytes on 32-bit ones (the tree tier is
   boxed there so that `Map` stays three words).
 
 Measured against 0.2.1 in one LTO binary, pinned to one core at High
-priority, the order of the two versions rotated, 5 runs of 21 samples on a
-busy machine, then 3 more runs on a second core. Each figure is the median
-of the per-run ratios; a range covers both cores.
+priority, the order of the two versions rotated, 21 samples per run, 3 runs
+on each of two cores, on a busy machine. Each figure is the median of the
+per-run ratios; a range covers both cores. Differences under about 5% are
+noise: a cell such as `get` on 5 to 15 keys moves from 0.87x to 1.15x from run
+to run with the heap layout of the process.
 
 | Workload | 0.3.0 vs 0.2.1 |
 |---|---|
-| Parse to `Value` (`from_str`), objects of 12 to 10,000 keys, records | 1.12x to 1.42x faster |
-| `Document::to_value`, same inputs | 1.27x to 1.55x faster |
-| `get`, objects of 5 to 64 keys | 1.02x to 1.8x faster |
-| `get`, 10,000 keys | 1.45x to 1.58x faster |
-| `to_string` / `to_vec` | 1.02x to 1.7x faster |
-| `json!` | 1.15x faster |
-| Repeated insert and remove, 8 keys | 0.97x to 1.04x (noisy: 0.92x to 1.10x) |
-| Repeated insert and remove, 20 to 64 keys | 1.2x to 1.27x faster |
-| Repeated insert and remove, 1,000 to 300,000 keys | 0.96x to 0.99x (1% to 4% slower) |
-| Build by `insert`, 8 keys | 0.89x to 0.91x (about 10% slower) |
-| Build by `insert`, 20 to 300,000 keys | 0.95x to 1.03x |
-| Memory a parsed `Value` holds | 5% to 64% less (36% less for a 10,000-key object) |
-| Peak memory while parsing a 10,000-key object | 4% more (the entries are sorted after the parse) |
-| Allocations per parse | 39% to 78% fewer |
-| Memory a small `json!` object holds | 10% more (the first insert reserves room for 12 entries) |
+| Parse to `Value` (`from_str`): 12 keys, 40 keys, records | 1.21x to 1.35x faster |
+| Parse to `Value`: 10,000 keys | 2.5x to 2.6x faster |
+| Parse to `Value`: `medium.json` (many 5-to-15-key objects) | a tie (0.97x to 1.02x) |
+| `Document::to_value`, same inputs | 1.07x to 2.8x faster |
+| `get`, 20 to 64 keys | 1.02x to 1.22x faster |
+| `get`, 10,000 keys | 1.33x faster |
+| `get`, 5 to 15 keys | a tie (0.94x to 1.01x, noisy) |
+| `get`, keys that share a head (`customer_*`, `x-amz-meta-*`) | 1.14x to 1.34x faster |
+| `to_string` / `to_vec` | a tie on small objects, 1.2x to 1.4x faster on big ones |
+| `json!` | 1.13x faster |
+| `to_value(&struct)` | 1.28x faster |
+| Parse a big object, then change it | 2.2x to 3.9x faster |
+| Repeated insert and remove, 8 to 64 keys | 1.03x to 1.18x faster |
+| Repeated insert and remove, 1,000 keys | 0.99x |
+| Repeated insert and remove, 100,000 and 300,000 keys | 0.95x to 0.97x (3% to 5% slower) |
+| Build by `insert`, 20 keys | 1.08x faster |
+| Build by `insert`, 8 and 64 keys | 0.95x to 0.97x (3% to 5% slower) |
+| Build by `insert`, 1,000 keys | 0.98x |
+| Build by `insert`, 100,000 and 300,000 keys | 1.02x to 1.03x |
+| `collect()`, 64 to 100,000 pairs | 0.99x to 1.07x |
+| Memory a parsed `Value` holds (bytes requested) | 20% to 46% less, except records (11 keys each): 6.6% more |
+| Memory a parsed `Value` holds (private bytes of the process) | 45% less for `medium.json`, 6.5% less for records |
+| Allocations per parse | 39% to 77% fewer |
+| Memory a small `json!` object holds | 23% more (the first insert reserves room for 12 entries) |
 
-Building a small map by `insert` is slower because `insert` takes the key as
-a `String` and copies its text into the shared buffer, so the caller's
-allocation is freed at once; 0.2 kept it.
-
+Building a small map by `insert` is 3% to 5% slower: the first insert
+reserves room for 12 entries and the entries (56 bytes each on 64-bit
+targets) move as the map grows, where a `BTreeMap` leaf is allocated once.
 ### Breaking changes
 
 - **No more `Deref` / `DerefMut` to `BTreeMap<String, Value>`.** The methods
@@ -75,11 +94,19 @@ allocation is freed at once; 0.2 kept it.
   `get_key_value`, `contains_key`, `remove`, `remove_entry` and `Index`.
   `str` and `String` work as before.
 - **`into_iter()`, `remove_entry` and `BTreeMap::from(map)` allocate one
-  `String` per key** for a map in the vector tier, because its keys are not
-  separate `String`s.
-- **The first change to a parsed map of more than 64 entries costs one
+  `String` per key that was parsed** (a key given to `insert` or `collect`
+  is handed back as it is), because the keys of a parsed object are ranges of
+  one shared text, not separate `String`s.
+- **The ninth change to a parsed map of more than 64 entries costs one
   O(n) move to the tree** (one bulk build); later changes cost what a
   `BTreeMap` change costs.
+- **`Map` deserializes from a unit value** (`()`, an empty map), as
+  `serde_json::Map` does; JSON `null` into a `Map` is still an error.
+- **The error for an object key that is not a string** now reads
+  "expected a string key" (it was "expected a string").
+- **Hidden helpers** `__insert_str`, `__is_small` and `__SMALL_MAX` were added
+  to `Map` and the `map` module for `json!` and the tests; they are
+  `#[doc(hidden)]` and not part of the API.
 
 ### Added
 

@@ -71,8 +71,10 @@ const TRIM_TEXT_MIN: usize = 1024;
 pub(super) enum Key {
     /// `keys[start..start + len]` of the header's text.
     Span { start: u32, len: u32 },
-    /// A key that was given as a `String` and is kept as it is.
-    Owned(String),
+    /// A key that was given as a `String` and is kept as it is (as a
+    /// `Box<str>`, which is two words, not three: a slot is 56 bytes on 64-bit
+    /// targets, not 64, and a parsed map of small objects holds that much less).
+    Owned(Box<str>),
 }
 
 #[derive(Clone)]
@@ -126,7 +128,7 @@ impl Slot {
     /// The entry as an owned key and its value; `keys` is the header's text.
     pub(super) fn into_pair(self, keys: &str) -> (String, Value) {
         let key = match self.key {
-            Key::Owned(key) => key,
+            Key::Owned(key) => key.into_string(),
             Key::Span { start, len } => span_str(keys, start, len).to_owned(),
         };
         (key, self.value)
@@ -213,6 +215,55 @@ fn prefix_at(keys: &[u8], start: usize, len: usize) -> usize {
         // The bytes after the key belong to other keys: mask them off.
         Some(head) => usize::from_be_bytes(*head) & !(usize::MAX >> (8 * len)),
         None => prefix(keys.get(start..start + len).unwrap_or_default()),
+    }
+}
+
+/// Sorts `pairs` by `by`, which is a total order. A target with 64-bit
+/// pointers uses the standard library sort, which is quick on input that is
+/// already in order or reversed; one with 32-bit pointers, where flash is
+/// scarce, a heap sort, which is about 3 KB smaller.
+#[cfg(target_pointer_width = "64")]
+#[inline]
+fn sort_pairs(
+    pairs: &mut [(usize, usize)],
+    by: impl Fn(&(usize, usize), &(usize, usize)) -> Ordering,
+) {
+    pairs.sort_unstable_by(by);
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+#[inline]
+fn sort_pairs(
+    pairs: &mut [(usize, usize)],
+    by: impl Fn(&(usize, usize), &(usize, usize)) -> Ordering,
+) {
+    heap_sort(pairs, by);
+}
+
+/// Heap sort: `O(n log n)` in the worst case, no recursion, little code.
+#[cfg(any(test, not(target_pointer_width = "64")))]
+pub(super) fn heap_sort<T>(items: &mut [T], by: impl Fn(&T, &T) -> Ordering) {
+    let sift_down = |items: &mut [T], mut root: usize, end: usize| loop {
+        let mut child = 2 * root + 1;
+        if child >= end {
+            break;
+        }
+        if child + 1 < end && by(&items[child], &items[child + 1]) == Ordering::Less {
+            child += 1;
+        }
+        if by(&items[root], &items[child]) != Ordering::Less {
+            break;
+        }
+        items.swap(root, child);
+        root = child;
+    };
+    let len = items.len();
+    for root in (0..len / 2).rev() {
+        sift_down(items, root, len);
+    }
+    for end in (1..len).rev() {
+        items.swap(0, end);
+        sift_down(items, 0, end);
     }
 }
 
@@ -315,7 +366,8 @@ fn find(
 
 /// Whether `key` starts with the first `common` (at least 1) bytes of `first`,
 /// a key of the map. Up to [`WORD`] bytes this is one comparison of prefix
-/// words, with no call to compare slices.
+/// words, and up to two words (`x-amz-meta-`) two comparisons of words that
+/// overlap, with no call to compare slices.
 #[inline]
 fn shares_head(first: &[u8], key: &[u8], common: usize) -> bool {
     if key.len() < common {
@@ -323,6 +375,17 @@ fn shares_head(first: &[u8], key: &[u8], common: usize) -> bool {
     }
     if common <= WORD {
         (prefix(first) ^ prefix(key)) >> (8 * (WORD - common)) == 0
+    } else if common <= 2 * WORD {
+        let at = common - WORD;
+        match (
+            first.first_chunk::<WORD>(),
+            key.first_chunk::<WORD>(),
+            first.get(at..).and_then(<[u8]>::first_chunk::<WORD>),
+            key.get(at..).and_then(<[u8]>::first_chunk::<WORD>),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => a == b && c == d,
+            _ => false,
+        }
     } else {
         first.get(..common) == key.get(..common)
     }
@@ -649,7 +712,7 @@ impl Small {
         self.ensure_header((INSERT_FIRST.0, 0));
         let slot = Slot {
             prefix: prefix(key.as_bytes().get(common..).unwrap_or_default()),
-            key: Key::Owned(key),
+            key: Key::Owned(key.into_boxed_str()),
             value,
         };
         self.place(index, slot, refresh)
@@ -666,7 +729,7 @@ impl Small {
         for (key, value) in pairs {
             slots.push(Slot {
                 prefix: prefix(key.as_bytes()),
-                key: Key::Owned(key),
+                key: Key::Owned(key.into_boxed_str()),
                 value,
             });
         }
@@ -841,7 +904,8 @@ impl Small {
         };
         let slot = self.unlink(index);
         let key = match (copied, slot.key) {
-            (Some(key), _) | (None, Key::Owned(key)) => key,
+            (Some(key), _) => key,
+            (None, Key::Owned(key)) => key.into_string(),
             (None, Key::Span { .. }) => String::new(),
         };
         (key, slot.value)
@@ -942,7 +1006,7 @@ impl Small {
                 .windows(2)
                 .all(|pair| by(&pair[0], &pair[1]) == Ordering::Less)
             {
-                heap.sort_unstable_by(by);
+                sort_pairs(&mut heap, by);
                 moves = true;
             }
             &mut heap

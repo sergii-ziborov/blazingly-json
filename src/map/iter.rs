@@ -174,7 +174,7 @@ impl IntoIter {
             IntoIterRepr::Small(keys, entries) => {
                 let slot = entries.next()?;
                 Some(match slot.key {
-                    Key::Owned(key) => (TransientKey::Owned(key), slot.value),
+                    Key::Owned(key) => (TransientKey::Owned(key.into_string()), slot.value),
                     Key::Span { start, len } => (
                         TransientKey::Borrowed(span_str(keys, start, len)),
                         slot.value,

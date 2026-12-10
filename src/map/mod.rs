@@ -718,15 +718,47 @@ impl<'de> Deserialize<'de> for Map {
 mod tests {
     use super::*;
 
-    /// A slot is a prefix word, a key (a range or an owned string, sharing the
-    /// string's niche) and a value: 64 bytes on 64-bit targets, 32 on 32-bit.
+    /// A slot is a prefix word, a key (a range or an owned `Box<str>`, which
+    /// share the box's niche: two words) and a value: 56 bytes on 64-bit
+    /// targets, 32 on 32-bit. A parsed map pays for a slot per entry.
     #[test]
     fn slot_size() {
         let word = mem::size_of::<usize>();
+        assert_eq!(mem::size_of::<small::Key>(), 2 * word);
+        let slot = mem::size_of::<small::Slot>();
         assert_eq!(
-            mem::size_of::<small::Slot>(),
-            2 * mem::size_of::<Value>().max(4 * word)
+            slot,
+            (word + 2 * word + mem::size_of::<Value>()).next_multiple_of(mem::align_of::<Value>())
         );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(slot, 56);
+    }
+
+    /// The heap sort that 32-bit targets use for big objects.
+    #[test]
+    fn heap_sort_sorts() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        for len in [0usize, 1, 2, 3, 4, 7, 64, 65, 100, 1000] {
+            for shape in 0..4 {
+                let mut items: Vec<(usize, usize)> = (0..len)
+                    .map(|i| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        match shape {
+                            0 => (i, i),
+                            1 => (len - i, i),
+                            2 => ((state % 8) as usize, i),
+                            _ => ((state % 1000) as usize, i),
+                        }
+                    })
+                    .collect();
+                let mut expected = items.clone();
+                expected.sort_unstable();
+                small::heap_sort(&mut items, Ord::cmp);
+                assert_eq!(items, expected, "len {len}, shape {shape}");
+            }
+        }
     }
 
     #[test]
