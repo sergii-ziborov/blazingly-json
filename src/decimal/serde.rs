@@ -121,7 +121,9 @@ const F64_EXACT_INTEGERS: f64 = 9_007_199_254_740_992.0;
 /// `0.1000000000000000000001`) cannot be detected: that is why this guard is
 /// only used where the caller asks for it.
 pub(crate) fn from_f64_guarded(value: f64) -> Result<Decimal, DecimalError> {
-    if value.abs() >= F64_EXACT_INTEGERS {
+    // Not `value.abs()`: `f64::abs` is in `core` only from Rust 1.85, and the MSRV
+    // is 1.78 without `std`. NaN is false either way.
+    if value >= F64_EXACT_INTEGERS || value <= -F64_EXACT_INTEGERS {
         return Err(DecimalError::new(DecimalErrorKind::InexactFloat));
     }
     let decimal =
