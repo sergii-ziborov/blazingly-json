@@ -1786,6 +1786,33 @@ impl<'de> Deserializer<'de> {
         })
     }
 
+    /// Reads a number token of the common shape (at most 19 digits and no
+    /// exponent, within the limits) in one word-at-a-time pass and returns it
+    /// packed (`Plain::pack`), or `0` and no change at all for anything else:
+    /// every other token, every malformed one and every limit error is left to
+    /// [`scan_decimal_input`](Self::scan_decimal_input), so each error keeps
+    /// its text and position. The number is in the result as bits, not text,
+    /// which is what makes this cheaper than that function.
+    #[inline(never)]
+    fn scan_decimal_plain(&mut self) -> u128 {
+        if !(self.open_limits || self.input.len() <= self.limits.max_input) {
+            return 0;
+        }
+        let bytes = self.input;
+        let mut start = self.index;
+        while let Some(b' ' | b'\n' | b'\r' | b'\t') = bytes.get(start) {
+            start += 1;
+        }
+        let Some(plain) = bytes.get(start..).and_then(crate::decimal::scan_plain) else {
+            return 0;
+        };
+        if !(self.open_limits || plain.len <= self.limits.max_number) {
+            return 0;
+        }
+        self.index = start + plain.len;
+        plain.pack()
+    }
+
     /// Reads the value a `Decimal` asks for: a number token (checked against
     /// the grammar and `max_number`, never converted to a float) or a string.
     /// Anything else, an object shaped like the number token included, is a
@@ -2330,6 +2357,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         } else if name == DECIMAL_TOKEN {
             // The scan is not generic, so a newtype struct that is not a
             // `Decimal` pays only for this branch.
+            let packed = self.scan_decimal_plain();
+            if packed != 0 {
+                let result = visitor.visit_map(crate::number::PackedTokenMap::new(packed));
+                return self.located(result);
+            }
             let result = match self.scan_decimal_input()? {
                 DecimalInput::Token(text) => {
                     visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(text)))

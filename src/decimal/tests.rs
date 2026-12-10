@@ -236,3 +236,169 @@ fn accumulator_is_order_free_and_detects_overflow() {
     assert!(negative);
     assert_eq!(mag, max);
 }
+
+/// A token for the word-at-a-time reader: random digits in random lengths, with
+/// the shapes it must refuse mixed in.
+fn plain_candidate(rng: &mut Rng) -> crate::prelude::String {
+    use crate::prelude::String;
+    let mut text = String::new();
+    if rng.next() % 5 == 0 {
+        text.push('-');
+    }
+    let digits = |rng: &mut Rng, text: &mut String, count: u64| {
+        for _ in 0..count {
+            text.push(char::from(b'0' + (rng.next() % 10) as u8));
+        }
+    };
+    match rng.next() % 12 {
+        0 => text.push('0'),
+        1 => text.push_str("00"),
+        _ => {
+            let first = 1 + rng.next() % 9;
+            text.push(char::from(b'0' + first as u8));
+            let more = rng.next() % 20;
+            digits(rng, &mut text, more);
+        }
+    }
+    if rng.next() % 4 != 0 {
+        text.push('.');
+        let count = rng.next() % 21;
+        digits(rng, &mut text, count);
+    }
+    match rng.next() % 16 {
+        0 => text.push_str("e2"),
+        1 => text.push('.'),
+        2 => text.push('x'),
+        _ => {}
+    }
+    text
+}
+
+#[test]
+fn word_reader_agrees_with_the_digit_reader() {
+    let mut rng = Rng(0x00DE_C1A1);
+    let mut read = 0;
+    for round in 0..200_000_u32 {
+        let text = plain_candidate(&mut rng);
+        let exact = Decimal::from_json_number_exact(text.as_bytes());
+        // As a token that is the whole input, in a short slice.
+        match Decimal::from_plain(text.as_bytes()) {
+            Some(value) => {
+                read += 1;
+                assert_eq!(Ok(value), exact, "{text}");
+                assert_eq!(value.scale(), exact.unwrap().scale(), "{text}");
+            }
+            None => {}
+        }
+        assert_eq!(Decimal::from_json_number(text.as_bytes()), exact, "{text}");
+        // As the start of a long input: the token ends where the digit reader
+        // says, whatever follows.
+        let mut long = text.clone();
+        long.push_str(if round % 2 == 0 { "," } else { " }" });
+        long.push_str("                                        ");
+        if let Some(plain) = super::scan_plain(long.as_bytes()) {
+            let token = &long.as_bytes()[..plain.len];
+            assert_eq!(
+                Decimal::from_json_number_exact(token),
+                Ok(Decimal::from_u64_parts(
+                    plain.negative,
+                    plain.mantissa,
+                    plain.fraction
+                )),
+                "{text}"
+            );
+        }
+    }
+    // Most candidates are of the common shape, so the reader is exercised.
+    assert!(read > 50_000, "{read}");
+}
+
+#[test]
+fn word_reader_refuses_what_it_does_not_read() {
+    for text in [
+        "",
+        "-",
+        ".",
+        "-.5",
+        "1.",
+        "1.e5",
+        "01",
+        "-01",
+        "00",
+        "1e5",
+        "1E5",
+        "1.5e",
+        "+1",
+        "1_0",
+        "12345678901234567890",
+        "1234567890123456.789",
+        "0.12345678901234567890",
+        "1234567890123456789012345678901234567890",
+    ] {
+        assert_eq!(Decimal::from_plain(text.as_bytes()), None, "{text}");
+        assert_eq!(
+            Decimal::from_json_number(text.as_bytes()),
+            Decimal::from_json_number_exact(text.as_bytes()),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn word_reader_reads_the_edges() {
+    for (text, mantissa, scale) in [
+        ("0", 0, 0),
+        ("-0", 0, 0),
+        ("0.0", 0, 1),
+        ("-0.00", 0, 2),
+        ("7", 7, 0),
+        ("-7", -7, 0),
+        ("12345678", 12_345_678, 0),
+        ("123456789", 123_456_789, 0),
+        ("1234567890123456789", 1_234_567_890_123_456_789, 0),
+        ("0.12345678", 12_345_678, 8),
+        ("0.1234567890123456789", 1_234_567_890_123_456_789, 19),
+        ("12345678.12345678", 1_234_567_812_345_678, 8),
+        ("-123456789.12345678", -12_345_678_912_345_678, 8),
+        ("9999999999999999999", 9_999_999_999_999_999_999, 0),
+        ("1.000000000000000000", 1_000_000_000_000_000_000, 18),
+    ] {
+        let value = Decimal::from_json_number(text.as_bytes()).unwrap();
+        assert_eq!(
+            (value.mantissa(), value.scale()),
+            (mantissa, scale),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn packed_numbers_round_trip_and_refuse_strangers() {
+    let mut rng = Rng(7);
+    for _ in 0..10_000 {
+        let text = plain_candidate(&mut rng);
+        let mut long = text.clone();
+        long.push_str("                                        ");
+        let Some(plain) = super::scan_plain(long.as_bytes()) else {
+            continue;
+        };
+        let value = Decimal::from_packed(plain.pack()).unwrap();
+        assert_eq!(
+            Decimal::from_json_number_exact(&long.as_bytes()[..plain.len]),
+            Ok(value),
+            "{text}"
+        );
+    }
+    // Not what `pack` makes: no marker, a stray bit, a scale above 38, a
+    // magnitude above 64 bits.
+    assert_eq!(Decimal::from_packed(0), None);
+    assert_eq!(Decimal::from_packed(12), None);
+    assert_eq!(Decimal::from_packed(u128::MAX), None);
+    assert_eq!(Decimal::from_packed(1 << 127 | 39 << 64), None);
+    assert_eq!(Decimal::from_packed(1 << 127 | 1 << 100), None);
+    assert_eq!(Decimal::from_packed(1 << 127 | 1 << 125), None);
+    assert_eq!(
+        Decimal::from_packed(1 << 127 | 38 << 64 | 5).map(|d| (d.mantissa(), d.scale())),
+        Some((5, 38))
+    );
+}

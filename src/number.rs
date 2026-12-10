@@ -681,6 +681,56 @@ impl<'de> MapAccess<'de> for NumberTokenMap<'de> {
     }
 }
 
+/// The same one-entry map, for a number that was read already and is carried as
+/// a `u128` (`Plain::pack`) instead of as text: what `Decimal` is given for a
+/// number of the common shape, so that it is not read twice. A visitor that
+/// asks for a string gets the `u128` all the same, so only `Decimal`'s token
+/// seed, which knows it, takes this map.
+pub(crate) struct PackedTokenMap {
+    packed: Option<u128>,
+    key_emitted: bool,
+}
+
+impl PackedTokenMap {
+    pub(crate) const fn new(packed: u128) -> Self {
+        Self {
+            packed: Some(packed),
+            key_emitted: false,
+        }
+    }
+}
+
+impl<'de> MapAccess<'de> for PackedTokenMap {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> crate::Result<Option<K::Value>> {
+        if self.key_emitted {
+            return Ok(None);
+        }
+        self.key_emitted = true;
+        seed.deserialize(serde::de::value::BorrowedStrDeserializer::<Error>::new(
+            NUMBER_TOKEN,
+        ))
+        .map(Some)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> crate::Result<V::Value> {
+        match self.packed.take() {
+            Some(packed) => {
+                seed.deserialize(serde::de::value::U128Deserializer::<Error>::new(packed))
+            }
+            None => Err(Error::message("number value was already consumed")),
+        }
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(usize::from(!self.key_emitted))
+    }
+}
+
 macro_rules! from_signed {
     ($($type:ty),+ $(,)?) => {
         $(
