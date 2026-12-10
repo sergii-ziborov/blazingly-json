@@ -1,5 +1,6 @@
-//! The small tier: up to [`SMALL_MAX`](super::SMALL_MAX) entries in one `Vec`,
-//! sorted by key bytes, with every key's text in one shared `String`.
+//! The vector tier: the entries in one `Vec`, sorted by key bytes, with every
+//! key's text in one shared `String`. Inserts keep it to
+//! [`SMALL_MAX`](super::SMALL_MAX) entries; a parse may make it any size.
 //!
 //! Slot 0 is a header whose value is a `Value::String` holding the text of all
 //! keys back to back. Every other slot is one entry: its key is
@@ -139,6 +140,33 @@ fn find(keys: &[u8], entries: &[Slot], key: &[u8], key_prefix: u64) -> Result<us
     Err(entries.len())
 }
 
+/// Sorts `items` so that no item is `before` an earlier one: a heap sort, in
+/// place, `O(n log n)` with no allocation and little code.
+fn heap_sort(items: &mut [usize], before: impl Fn(usize, usize) -> bool) {
+    let sift_down = |items: &mut [usize], mut root: usize, end: usize| loop {
+        let mut child = 2 * root + 1;
+        if child >= end {
+            break;
+        }
+        if child + 1 < end && before(items[child], items[child + 1]) {
+            child += 1;
+        }
+        if !before(items[root], items[child]) {
+            break;
+        }
+        items.swap(root, child);
+        root = child;
+    };
+    let len = items.len();
+    for root in (0..len / 2).rev() {
+        sift_down(items, root, len);
+    }
+    for end in (1..len).rev() {
+        items.swap(0, end);
+        sift_down(items, 0, end);
+    }
+}
+
 #[inline]
 fn header_keys(header: &Slot) -> &str {
     match &header.value {
@@ -148,11 +176,23 @@ fn header_keys(header: &Slot) -> &str {
 }
 
 /// Whether `key` can be appended to `keys` with offsets that fit in `u32`.
+#[cfg(target_pointer_width = "64")]
 #[inline]
 pub(super) fn fits(text_len: usize, key_len: usize) -> bool {
     text_len
         .checked_add(key_len)
         .is_some_and(|end| u32::try_from(end).is_ok())
+}
+
+/// Whether `key` can be appended to `keys` with offsets that fit in `u32`:
+/// always, on a target whose addresses are 32 bits or less. The key text and
+/// the key are each at most `isize::MAX` bytes, so the sum fits in `usize`,
+/// and `usize` fits in `u32`. The tree fallback of a parse
+/// ([`ObjectBuilder`](super::ObjectBuilder)) then compiles to nothing.
+#[cfg(not(target_pointer_width = "64"))]
+#[inline]
+pub(super) const fn fits(_text_len: usize, _key_len: usize) -> bool {
+    true
 }
 
 fn header(key_bytes: usize) -> Slot {
@@ -309,12 +349,12 @@ impl Small {
     }
 
     /// Appends an entry whose key is already at `keys[start..start + len]`
-    /// (a key seed put it there).
+    /// (a key seed put it there). A parse has no size limit: the slots grow
+    /// by doubling, and [`Small::trim`] gives back the spare room.
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn push_span(&mut self, start: usize, len: usize, value: Value) {
         let word = prefix_at(self.parts().0.as_bytes(), start, len);
         // Offsets were checked by `fits` when the key text was appended.
-        self.reserve_one();
         self.slots.push(Slot {
             prefix: word,
             start: start as u32,
@@ -396,46 +436,49 @@ impl Small {
     }
 
     /// Sorts the entries by key and drops repeated keys: of a repeated key the
-    /// value pushed last is kept. The entries are ordered through a stack
-    /// array of their indices, so the sort moves bytes, not slots; then each
-    /// slot moves once. No allocation.
-    // Entry indices fit in a byte, as asserted.
-    #[allow(clippy::cast_possible_truncation)]
+    /// value pushed last is kept. The entries are ordered through an array of
+    /// their indices, so the sort moves words, not slots; then each slot moves
+    /// once. Up to [`SMALL_MAX`](super::SMALL_MAX) entries the array is on the
+    /// stack and the sort is an insertion sort; a larger object (only a parse
+    /// builds one) allocates the array and heap-sorts it, `O(n log n)`.
     pub(super) fn sort_dedup(&mut self) {
-        const _: () = assert!(super::SMALL_MAX < 255);
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
         };
         let keys = header_keys(header).as_bytes();
         let count = entries.len();
-        let mut buffer = [0u8; super::SMALL_MAX];
-        let Some(sorted) = buffer.get_mut(..count) else {
-            // Not reached: the small tier holds at most SMALL_MAX entries.
-            return;
+        // Of two equal keys the one pushed first sorts first.
+        let before = |a: usize, b: usize| {
+            order(keys, &entries[a], &entries[b]).then(a.cmp(&b)) == Ordering::Less
         };
+        let mut stack = [0usize; super::SMALL_MAX];
+        let mut heap = Vec::new();
         let mut moves = false;
-        for next in 0..count {
-            let item = next as u8;
-            let mut at = next;
-            // Stable insertion sort: of equal keys, source order is kept.
-            while at > 0
-                && order(keys, &entries[sorted[at - 1] as usize], &entries[next])
-                    == Ordering::Greater
-            {
-                sorted[at] = sorted[at - 1];
-                at -= 1;
-                moves = true;
+        let sorted: &mut [usize] = if let Some(sorted) = stack.get_mut(..count) {
+            for next in 0..count {
+                let mut at = next;
+                while at > 0 && before(next, sorted[at - 1]) {
+                    sorted[at] = sorted[at - 1];
+                    at -= 1;
+                    moves = true;
+                }
+                sorted[at] = next;
             }
-            sorted[at] = item;
-        }
+            sorted
+        } else {
+            heap.extend(0..count);
+            heap_sort(&mut heap, before);
+            moves = true;
+            &mut heap
+        };
         if moves {
             // Gather in place: entry `at` takes entry `sorted[at]`, one cycle
-            // of the permutation at a time; a done position is marked 255.
+            // of the permutation at a time; a done position is marked MAX.
             for first in 0..count {
                 let mut at = first;
-                while sorted[at] != u8::MAX {
-                    let from = sorted[at] as usize;
-                    sorted[at] = u8::MAX;
+                while sorted[at] != usize::MAX {
+                    let from = sorted[at];
+                    sorted[at] = usize::MAX;
                     if from == first {
                         break;
                     }

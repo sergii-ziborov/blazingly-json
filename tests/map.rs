@@ -53,9 +53,23 @@ fn assert_same(map: &Map<String, Value>, model: &BTreeMap<String, i64>, context:
     let mut forward: Vec<String> = want.into_iter().map(|(k, _)| k).collect();
     forward.reverse();
     assert_eq!(back, forward, "{context}: reverse iteration");
-    if map.__is_small() {
-        assert!(map.len() <= T, "{context}: small tier holds {}", map.len());
+}
+
+/// An object in JSON text with `count` random keys (repeats included) in
+/// source order, and the model of what it parses to (the last value wins).
+fn random_object(rng: &mut Rng, space: u64, count: usize) -> (String, BTreeMap<String, i64>) {
+    let mut text = String::from("{");
+    let mut model = BTreeMap::new();
+    for i in 0..count {
+        let k = key(rng, space);
+        if i > 0 {
+            text.push(',');
+        }
+        write!(text, "\"{k}\":{i}").unwrap();
+        model.insert(k, i64::try_from(i).unwrap());
     }
+    text.push('}');
+    (text, model)
 }
 
 #[test]
@@ -65,7 +79,26 @@ fn model_check() {
         let space = 4 + rng.below(150);
         let mut map: Map<String, Value> = Map::new();
         let mut model: BTreeMap<String, i64> = BTreeMap::new();
-        for step in 0..1500u16 {
+        // Every third run starts from a parsed object, which stays in the
+        // vector tier at any size until a remove or a new key moves it.
+        if seed % 3 == 0 {
+            let count = usize::try_from(rng.below(3 * T as u64)).unwrap();
+            let (text, parsed) = random_object(&mut rng, space, count);
+            map = if seed % 2 == 0 {
+                from_str(&text).unwrap()
+            } else {
+                Document::parse(&text)
+                    .unwrap()
+                    .to_value()
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
+            assert!(map.__is_small());
+            model = parsed;
+            assert_same(&map, &model, &format!("seed {seed} parsed"));
+        }
+        for step in 1500..3000u16 {
             let k = key(&mut rng, space);
             let v = i64::from(step);
             match rng.below(11) {
@@ -194,15 +227,34 @@ fn threshold_edges_on_parse() {
         let value: Value = from_str(&text).unwrap();
         let map = value.as_object().unwrap();
         assert_eq!(map.len(), n);
-        assert_eq!(map.__is_small(), n <= T, "n = {n}");
+        // A parse keeps every object in the vector tier.
+        assert!(map.__is_small(), "n = {n}");
         let keys: Vec<&str> = map.keys().collect();
         let mut sorted = keys.clone();
         sorted.sort_unstable();
         assert_eq!(keys, sorted);
+        for i in 0..n {
+            assert_eq!(map[format!("k{i:03}").as_str()], i);
+        }
+        assert!(map.get("k").is_none() && map.get("zz").is_none());
         let doc = Document::parse(&text).unwrap().to_value();
         assert_eq!(doc, value);
-        assert_eq!(doc.as_object().unwrap().__is_small(), n <= T);
+        assert!(doc.as_object().unwrap().__is_small());
         assert_eq!(to_string(&value).unwrap(), to_string(&doc).unwrap());
+        // Replacing a value keeps the tier; a missing key changes nothing.
+        let mut map = map.clone();
+        if n > 0 {
+            map.insert("k000".to_owned(), Value::Null);
+        }
+        assert!(map.remove("missing").is_none());
+        assert!(map.__is_small());
+        // A remove on more than T entries moves the map to the tree, at T or
+        // fewer it stays.
+        if n > 0 {
+            assert_eq!(map.remove("k001").is_some(), n > 1);
+            assert_eq!(map.__is_small(), n <= T, "n = {n} after a remove");
+            assert_eq!(map.len(), if n > 1 { n - 1 } else { n });
+        }
     }
 }
 
@@ -316,6 +368,19 @@ fn entry_api() {
     }
     assert!(!map.__is_small());
     assert_eq!(map["zzz"], 2);
+    // A collected map of more than T entries is in the vector tier; an
+    // entry moves it to the tree first.
+    let mut big: Map<String, Value> = numbered(2 * T)
+        .into_iter()
+        .map(|k| (k, Value::Null))
+        .collect();
+    assert!(big.__is_small());
+    match big.entry("key0003") {
+        Entry::Occupied(entry) => assert_eq!(entry.remove(), Value::Null),
+        Entry::Vacant(_) => panic!("key0003 is present"),
+    }
+    assert!(!big.__is_small());
+    assert_eq!(big.len(), 2 * T - 1);
     match map.entry("key0005") {
         Entry::Occupied(entry) => {
             assert_eq!(entry.key(), "key0005");

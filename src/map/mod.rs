@@ -4,18 +4,22 @@
 //! keys), as `BTreeMap` and `serde_json`'s default map do, whatever its size and
 //! however it was built.
 //!
-//! It is stored in one of two tiers, chosen by size and invisible through the
-//! API:
+//! It is stored in one of two tiers, invisible through the API:
 //!
-//! * up to 64 entries: one `Vec` of entries sorted by key, plus one `String`
-//!   holding the text of every key. Parsing such an object costs two
-//!   allocations, however many keys it has, and a lookup walks contiguous
-//!   memory, comparing the first 8 bytes of each key as one integer.
-//! * above that: a `BTreeMap<String, Value>`, so large objects have the same
-//!   `O(log n)` lookups, inserts and removals as before.
+//! * the vector tier: one `Vec` of entries sorted by key, plus one `String`
+//!   holding the text of every key. Parsing an object costs two allocations,
+//!   however many keys it has, and a lookup walks contiguous memory, comparing
+//!   the first 8 bytes of each key as one integer (a binary search above 64
+//!   entries). Every parsed or collected map starts here, whatever its size,
+//!   and so does a map grown by `insert` up to 64 entries.
+//! * the tree tier: a `BTreeMap<String, Value>`, with `O(log n)` inserts and
+//!   removals at any size, as in 0.2.
 //!
-//! A map moves to the large tier when an insert takes it past 64 entries, and
-//! back when removals bring it to 32 or fewer.
+//! A map in the vector tier moves to the tree when it would change shape
+//! there with more than 64 entries: an insert of a new key past 64, or a
+//! `remove` or `entry` on a parsed map of more than 64 entries. That one move
+//! is `O(n)`; every later change is `O(log n)`. A tree that removals bring to
+//! 32 entries or fewer moves back to the vector tier.
 use alloc::collections::{btree_map, BTreeMap};
 use core::borrow::Borrow;
 use core::fmt;
@@ -102,6 +106,7 @@ impl Map {
     }
 
     /// A map in the large tier, whatever its size.
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(crate) fn from_tree(map: BTreeMap<String, Value>) -> Self {
         Self::from_repr(Repr::Large(map))
     }
@@ -117,7 +122,7 @@ impl Map {
     /// is kept.
     pub(crate) fn from_pairs(pairs: Vec<(String, Value)>) -> Self {
         let key_bytes: usize = pairs.iter().map(|(key, _)| key.len()).sum();
-        if pairs.len() > SMALL_MAX || !small::fits(0, key_bytes) {
+        if !small::fits(0, key_bytes) {
             return Self::from_repr(Repr::Large(pairs.into_iter().collect()));
         }
         let mut small = Small::with_capacity(pairs.len(), key_bytes);
@@ -283,17 +288,15 @@ impl Map {
         String: Borrow<Q>,
         Q: ?Sized + Ord + AsRef<str>,
     {
-        match &mut self.repr {
-            Repr::Small(small) => {
-                let index = small.index_of(key.as_ref().as_bytes())?;
-                Some(small.remove_value(index))
-            }
-            Repr::Large(large) => {
-                let removed = large.remove(key)?;
-                self.shrink_if_small();
-                Some(removed)
+        if let Repr::Small(small) = &mut self.repr {
+            let index = small.index_of(key.as_ref().as_bytes())?;
+            if small.len() <= SMALL_MAX {
+                return Some(small.remove_value(index));
             }
         }
+        let removed = self.large_mut().remove(key)?;
+        self.shrink_if_small();
+        Some(removed)
     }
 
     /// Removes `key`, returning the stored key and its value.
@@ -302,25 +305,23 @@ impl Map {
         String: Borrow<Q>,
         Q: ?Sized + Ord + AsRef<str>,
     {
-        match &mut self.repr {
-            Repr::Small(small) => {
-                let index = small.index_of(key.as_ref().as_bytes())?;
-                Some(small.remove_entry(index))
-            }
-            Repr::Large(large) => {
-                let removed = large.remove_entry(key)?;
-                self.shrink_if_small();
-                Some(removed)
+        if let Repr::Small(small) = &mut self.repr {
+            let index = small.index_of(key.as_ref().as_bytes())?;
+            if small.len() <= SMALL_MAX {
+                return Some(small.remove_entry(index));
             }
         }
+        let removed = self.large_mut().remove_entry(key)?;
+        self.shrink_if_small();
+        Some(removed)
     }
 
     /// The entry of `key`, for in-place insertion or update.
     pub fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_> {
         let key = key.into();
         let found = match &self.repr {
-            Repr::Small(small) => Some(small.search(key.as_bytes())),
-            Repr::Large(_) => None,
+            Repr::Small(small) if small.len() <= SMALL_MAX => Some(small.search(key.as_bytes())),
+            _ => None,
         };
         match found {
             Some(Ok(index)) => Entry::Occupied(OccupiedEntry::small(self, index)),

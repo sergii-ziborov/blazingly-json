@@ -1,11 +1,11 @@
-//! Building a [`Map`] from a parse: keys are appended straight into the small
-//! tier's key text, so no key is allocated on its own.
-use alloc::collections::BTreeMap;
+//! Building a [`Map`] from a parse: keys are appended straight into the vector
+//! tier's key text, so no key is allocated on its own, and a parsed object
+//! of any size stays in the vector tier (sorted once at the end).
 use core::fmt;
 use serde::de::{DeserializeSeed, Visitor};
 
 use super::small::{fits, Small};
-use super::{Map, SMALL_MAX};
+use super::Map;
 use crate::prelude::*;
 use crate::Value;
 
@@ -13,12 +13,13 @@ use crate::Value;
 /// sorts them and keeps the last value of a repeated key.
 pub(crate) struct ObjectBuilder {
     small: Small,
-    /// Set once the object has more entries than the small tier holds: the
-    /// entries then go into the tree as they come, as they did in 0.2.
-    large: Option<BTreeMap<String, Value>>,
+    /// Set once the key text would outgrow `u32` offsets (4 GiB of keys in
+    /// one object, 64-bit targets only): the entries then go into a tree.
+    spill: Option<spill::Spill>,
 }
-/// A parsed key: its range in the builder's key text, or (in the large tier,
-/// or when the text would outgrow `u32` offsets) an owned string.
+
+/// A parsed key: its range in the builder's key text, or (once the builder
+/// has spilled into a tree) an owned string.
 pub(crate) enum ParsedKey {
     Span(usize, usize),
     Owned(String),
@@ -35,7 +36,7 @@ impl ObjectBuilder {
     pub(crate) fn new() -> Self {
         Self {
             small: Small::new(),
-            large: None,
+            spill: None,
         }
     }
 
@@ -43,23 +44,19 @@ impl ObjectBuilder {
     /// `key_bytes` bytes in all.
     #[inline]
     pub(crate) fn with_capacity(len: usize, key_bytes: usize) -> Self {
-        if len > SMALL_MAX {
-            Self {
-                small: Small::new(),
-                large: Some(BTreeMap::new()),
-            }
+        let mut builder = Self::new();
+        if fits(0, key_bytes) {
+            builder.small = Small::with_capacity(len, key_bytes);
         } else {
-            Self {
-                small: Small::with_capacity(len, key_bytes),
-                large: None,
-            }
+            builder.go_spill();
         }
+        builder
     }
 
     /// The seed for the next key.
     #[inline]
     pub(crate) fn key_seed(&mut self) -> KeySeed<'_> {
-        if self.large.is_some() {
+        if self.spill.is_some() {
             KeySeed::Owned
         } else {
             KeySeed::Append(self.small.key_text())
@@ -83,73 +80,104 @@ impl ObjectBuilder {
     #[inline]
     pub(crate) fn push(&mut self, key: ParsedKey, value: Value) {
         match key {
-            ParsedKey::Span(start, len) if self.small.len() < SMALL_MAX => {
-                self.small.push_span(start, len, value);
-            }
-            ParsedKey::Span(start, len) => {
-                let key = self
-                    .small
-                    .key_text()
-                    .get(start..start + len)
-                    .unwrap_or_default()
-                    .to_owned();
-                self.go_large();
-                if let Some(large) = &mut self.large {
-                    large.insert(key, value);
-                }
-            }
-            ParsedKey::Owned(key) => {
-                if self.large.is_none() {
-                    self.go_large();
-                }
-                if let Some(large) = &mut self.large {
-                    large.insert(key, value);
-                }
-            }
+            ParsedKey::Span(start, len) => self.small.push_span(start, len, value),
+            ParsedKey::Owned(key) => self.spilled().insert(key, value),
         }
     }
 
     /// Adds an entry from a key that is already text (a document's tape).
     #[inline]
-    pub(crate) fn push_str(&mut self, key: &str, mut value: Value) {
-        if self.large.is_none() {
-            if self.small.len() == SMALL_MAX {
-                self.go_large();
-            } else {
-                match self.small.push_unsorted(key, value) {
-                    Ok(()) => return,
-                    Err(back) => {
-                        self.go_large();
-                        value = back;
-                    }
-                }
-            }
+    pub(crate) fn push_str(&mut self, key: &str, value: Value) {
+        let value = match &mut self.spill {
+            Some(tree) => return tree.insert(key.to_owned(), value),
+            None => match self.small.push_unsorted(key, value) {
+                Ok(()) => return,
+                Err(back) => back,
+            },
+        };
+        self.spilled().insert(key.to_owned(), value);
+    }
+
+    /// The tree, moving the entries so far into it first.
+    fn spilled(&mut self) -> &mut spill::Spill {
+        if self.spill.is_none() {
+            self.go_spill();
         }
-        if let Some(large) = &mut self.large {
-            large.insert(key.to_owned(), value);
+        match &mut self.spill {
+            Some(tree) => tree,
+            None => unreachable!("the builder has just spilled"),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn go_large(&mut self) {
-        // The small tier was filled in source order; inserting in that order
+    fn go_spill(&mut self) {
+        // The vector was filled in source order; inserting in that order
         // keeps the last value of a repeated key.
-        self.large = Some(core::mem::take(&mut self.small).into_tree());
+        #[cfg(target_pointer_width = "64")]
+        {
+            self.spill = Some(spill::Spill::from_small(core::mem::take(&mut self.small)));
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        unreachable!("key text always fits u32 offsets on this target");
     }
 
     /// The map, sorted, with the last value of each repeated key.
     #[inline]
     pub(crate) fn finish(mut self) -> Map {
-        if let Some(large) = self.large {
-            // Repeated keys may have brought it back to the small tier's
-            // size; it stays a tree all the same (the tiers are invisible),
-            // which keeps the conversion out of every parse.
-            return Map::from_tree(large);
+        if let Some(tree) = self.spill {
+            return tree.finish();
         }
         self.small.sort_dedup();
         self.small.trim();
         Map::from_small(self.small)
+    }
+}
+
+/// The tree a parse falls back to when the key text would outgrow `u32`
+/// offsets. That needs more than 4 GiB of keys in one object, so only 64-bit
+/// targets have it; elsewhere [`fits`] is always true and the type is empty.
+#[cfg(target_pointer_width = "64")]
+mod spill {
+    use alloc::collections::BTreeMap;
+
+    use super::{Map, Small};
+    use crate::prelude::*;
+    use crate::Value;
+
+    pub(crate) struct Spill(BTreeMap<String, Value>);
+
+    impl Spill {
+        pub(super) fn from_small(small: Small) -> Self {
+            Self(small.into_tree())
+        }
+
+        pub(super) fn insert(&mut self, key: String, value: Value) {
+            self.0.insert(key, value);
+        }
+
+        pub(super) fn finish(self) -> Map {
+            Map::from_tree(self.0)
+        }
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+mod spill {
+    use super::Map;
+    use crate::prelude::*;
+    use crate::Value;
+
+    pub(crate) enum Spill {}
+
+    impl Spill {
+        pub(super) fn insert(&mut self, _: String, _: Value) {
+            match *self {}
+        }
+
+        pub(super) fn finish(self) -> Map {
+            match self {}
+        }
     }
 }
 
