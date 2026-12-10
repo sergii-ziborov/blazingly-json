@@ -378,6 +378,36 @@ fn an_object_that_looks_like_the_token_is_read_as_it_always_was() {
     }
 }
 
+// The digits of a wide integer that turn out to belong to a larger object are
+// kept as the string they were, whatever their length: short ones come back
+// from the parser's stack copy, the longest from the number's own text.
+#[cfg(not(feature = "arbitrary_precision"))]
+#[test]
+fn the_text_of_a_token_that_is_not_alone_comes_back_as_it_was() {
+    const KEY: &str = "$serde_json::private::Number";
+    for length in 19..=50 {
+        for text in [
+            digits(length, 7),
+            format!("-{}", digits(length, 8)),
+            format!("1{}", "0".repeat(length - 1)),
+            "9".repeat(length),
+        ] {
+            for json in [
+                format!(r#"{{"{KEY}":"{text}","a":1}}"#),
+                format!(r#"{{"{KEY}":"{text}","{KEY}":"2"}}"#),
+            ] {
+                let value: Value = from_str(&json).unwrap();
+                let Value::Object(object) = &value else {
+                    panic!("{json} should be an object");
+                };
+                let expected = if json.contains(r#""2""#) { "2" } else { &text };
+                assert_eq!(object[KEY].as_str(), Some(expected), "{json}");
+                assert_eq!(Document::parse(&json).unwrap().to_value(), value, "{json}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_wide_integer_has_no_hidden_precision_loss_through_text_or_value() {
     // Written and read again, a whole array of them is the same bytes.

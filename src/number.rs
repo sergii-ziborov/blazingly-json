@@ -121,6 +121,19 @@ fn wide_i128(negative: bool, magnitude: u128) -> i128 {
     }
 }
 
+/// `magnitude` (below 2^120) as the nearest `f64`, ties to even, without a
+/// 128-bit to float conversion (a routine of its own on a small target): the
+/// top 64 bits, with every lower bit folded into a sticky bit that sits far
+/// below the rounding position, are rounded once by the 64-bit conversion, then
+/// scaled by an exact power of two.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn wide_f64(magnitude: u128) -> f64 {
+    let shift = (128 - magnitude.leading_zeros()).saturating_sub(64);
+    let sticky = u64::from(magnitude & ((1_u128 << shift) - 1) != 0);
+    let top = (magnitude >> shift) as u64 | sticky;
+    top as f64 * f64::from_bits(u64::from(1023 + shift) << 52)
+}
+
 impl fmt::Debug for Repr {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -333,7 +346,7 @@ impl Number {
             // Rounded to nearest, ties to even, as the text parser does.
             Repr::WidePos { .. } | Repr::WideNeg { .. } => {
                 self.0.wide_parts().map(|(negative, magnitude)| {
-                    let value = magnitude as f64;
+                    let value = wide_f64(magnitude);
                     if negative {
                         -value
                     } else {
@@ -435,26 +448,32 @@ impl Number {
     /// of 2^120 or more), formatted otherwise (as [`fmt::Display`] does).
     #[must_use]
     pub fn as_str(&self) -> Cow<'_, str> {
-        match &self.0 {
-            Repr::Text(text) => Cow::Borrowed(digits(text)),
-            // One exactly sized string, with no formatter in between.
-            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
-                let (negative, magnitude) = self.0.wide_parts().unwrap_or_default();
-                Cow::Owned(String::from(
-                    itoa::Buffer::new().format(wide_i128(negative, magnitude)),
-                ))
-            }
-            _ => Cow::Owned(self.to_string()),
-        }
+        self.text().unwrap_or_else(|| Cow::Owned(self.to_string()))
     }
 
     /// The text of a number kept as text, an integer outside the 64-bit range
-    /// included: borrowed when it is stored as text, formatted when it is
-    /// stored as an integer.
+    /// included: borrowed when it is stored as text, formatted (into one
+    /// exactly sized string, with no formatter in between) when it is stored
+    /// as an integer. Nothing here reaches float formatting, so a program that
+    /// only reads a `Value` does not link it.
     pub(crate) fn text(&self) -> Option<Cow<'_, str>> {
         match &self.0 {
             Repr::Text(text) => Some(Cow::Borrowed(digits(text))),
-            Repr::WidePos { .. } | Repr::WideNeg { .. } => Some(self.as_str()),
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                let (negative, magnitude) = self.0.wide_parts().unwrap_or_default();
+                Some(Cow::Owned(String::from(
+                    itoa::Buffer::new().format(wide_i128(negative, magnitude)),
+                )))
+            }
+            _ => None,
+        }
+    }
+
+    /// The text of a number that owns its text: an integer of 2^120 or more.
+    #[cfg(not(feature = "arbitrary_precision"))]
+    pub(crate) fn stored_text(&self) -> Option<&str> {
+        match &self.0 {
+            Repr::Text(text) => Some(digits(text)),
             _ => None,
         }
     }
@@ -639,17 +658,23 @@ fn digits_magnitude(digits: &[u8]) -> Option<u128> {
 }
 
 /// The integer written by `digits`, a run of at most 19 ASCII digits (below
-/// `10^19`, so a `u64`), or `None` if a byte is not a digit. Eight digits are
-/// read at a time, in one multiplication chain each, then the last seven or
-/// fewer one by one.
+/// `10^19`, so a `u64`), or `None` if a byte is not a digit. On a 64-bit target
+/// eight digits are read at a time, then the last seven or fewer one by one;
+/// a smaller target keeps its code small and reads them one by one.
 fn digits_u64(digits: &[u8]) -> Option<u64> {
-    let mut chunks = digits.chunks_exact(8);
     let mut value = 0_u64;
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().ok()?);
-        value = value * 100_000_000 + u64::from(eight_digits(word)?);
-    }
-    for &byte in chunks.remainder() {
+    #[cfg(target_pointer_width = "64")]
+    let rest = {
+        let mut chunks = digits.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().ok()?);
+            value = value * 100_000_000 + u64::from(eight_digits(word)?);
+        }
+        chunks.remainder()
+    };
+    #[cfg(not(target_pointer_width = "64"))]
+    let rest = digits;
+    for &byte in rest {
         let digit = byte.wrapping_sub(b'0');
         if digit > 9 {
             return None;
@@ -661,6 +686,7 @@ fn digits_u64(digits: &[u8]) -> Option<u64> {
 
 /// The value of eight ASCII digits loaded as a little-endian word (the first
 /// digit is the lowest byte), or `None` if one is not a digit.
+#[cfg(target_pointer_width = "64")]
 #[allow(clippy::cast_possible_truncation)]
 fn eight_digits(word: u64) -> Option<u32> {
     const LOW_NIBBLES: u64 = 0x0F0F_0F0F_0F0F_0F0F;
@@ -1076,9 +1102,12 @@ impl From<u128> for Number {
 
 #[cfg(test)]
 mod tests {
-    use super::{digits_magnitude, digits_u64, eight_digits};
+    #[cfg(target_pointer_width = "64")]
+    use super::eight_digits;
+    use super::{digits_magnitude, digits_u64, wide_f64};
     use alloc::string::String;
 
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn eight_digits_reads_every_digit_in_every_place_and_refuses_any_other_byte() {
         for place in 0..8 {
@@ -1137,6 +1166,52 @@ mod tests {
             digits_u64(b"9999999999999999999"),
             Some(9_999_999_999_999_999_999)
         );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_wide_magnitude_rounds_to_a_float_as_the_hardware_does() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let check = |magnitude: u128| {
+            assert_eq!(
+                wide_f64(magnitude).to_bits(),
+                (magnitude as f64).to_bits(),
+                "{magnitude}"
+            );
+        };
+        for bits in 1..120_u32 {
+            let base = 1_u128 << bits;
+            // Around every power of two, and the ties and near-ties of the
+            // 53-bit significand: halfway, a hair under, and a hair over.
+            for around in [base - 1, base, base + 1] {
+                check(around);
+            }
+            if bits > 53 {
+                let half = 1_u128 << (bits - 54);
+                for tie in [
+                    base + half,
+                    base + half - 1,
+                    base + half + 1,
+                    base + 3 * half,
+                ] {
+                    check(tie);
+                }
+                // The same with a lower bit set far below the rounding position.
+                check(base + half + 1 + (u128::from(next()) & ((1 << (bits - 54)) - 1)));
+            }
+            for _ in 0..50 {
+                let wide = (u128::from(next()) << 64) | u128::from(next());
+                check(wide & (base | (base - 1)));
+            }
+        }
+        check(u128::from(u64::MAX));
+        check((1_u128 << 120) - 1);
     }
 
     #[test]

@@ -389,7 +389,37 @@ struct ValueVisitor<'a> {
     /// number directly, and the flag tells the caller that it did. Never set
     /// with `arbitrary_precision`, whose token reads its digits by itself.
     #[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
-    wide: Option<&'a mut bool>,
+    wide: Option<&'a mut WideRead>,
+}
+
+/// What reading the value of a number token map as a wide integer left behind:
+/// whether it was one, and its digits when they are short enough to keep on the
+/// stack (the longest integer a `Number` holds without a text of its own is 38
+/// characters), so that the rare object that turns out not to be a number
+/// after all gets its text back without formatting the integer again.
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+struct WideRead {
+    converted: bool,
+    len: usize,
+    short: [u8; 40],
+}
+
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+impl WideRead {
+    const fn new() -> Self {
+        Self {
+            converted: false,
+            len: 0,
+            short: [0; 40],
+        }
+    }
+
+    /// The digits seen, when they were kept.
+    fn text(&self) -> Option<&str> {
+        core::str::from_utf8(&self.short[..self.len])
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
 }
 
 impl<'de> Visitor<'de> for ValueVisitor<'_> {
@@ -488,16 +518,16 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         match map.next_key_seed(FirstKeySeed)? {
             None => return Ok(Value::Object(values)),
             Some(FirstKey::Token) => {
-                let mut converted = false;
-                let value = map.next_value_seed(WideValueSeed(&mut converted))?;
-                if converted {
+                let mut read = WideRead::new();
+                let value = map.next_value_seed(WideValueSeed(&mut read))?;
+                if read.converted {
                     let Some(key) = map.next_key::<String>()? else {
                         return Ok(value);
                     };
                     // More entries follow: an ordinary object after all.
                     values.insert(
                         String::from(crate::number::NUMBER_TOKEN),
-                        Value::String(value_text(&value)),
+                        Value::String(value_text(&read, &value)),
                     );
                     values.insert(key, map.next_value()?);
                 } else {
@@ -526,20 +556,26 @@ impl ValueVisitor<'_> {
     /// The number for the text of a number token map's value, when the text
     /// is the digits of a wide integer. Marks the read as converted.
     fn wide_number(self, text: &str) -> Option<Value> {
-        let flag = self.wide?;
+        let read = self.wide?;
         let number = Number::wide_integer(text)?;
-        *flag = true;
+        read.converted = true;
+        if text.len() <= read.short.len() {
+            read.short[..text.len()].copy_from_slice(text.as_bytes());
+            read.len = text.len();
+        }
         Some(Value::Number(number))
     }
 }
 
-/// The text of the number a [`ValueVisitor`] made from a token's digits.
+/// The text of the number a [`ValueVisitor`] made from a token's digits: the
+/// digits it kept, or else the text the number holds (a long one always does).
 #[cfg(not(feature = "arbitrary_precision"))]
-fn value_text(value: &Value) -> String {
-    match value {
-        Value::Number(number) => number.as_str().into_owned(),
-        _ => String::new(),
-    }
+fn value_text(read: &WideRead, value: &Value) -> String {
+    let text = read.text().or_else(|| match value {
+        Value::Number(number) => number.stored_text(),
+        _ => None,
+    });
+    String::from(text.unwrap_or_default())
 }
 
 /// The first key of a map being read as a `Value`: the number token, or any
@@ -589,7 +625,7 @@ impl Visitor<'_> for FirstKeySeed {
 /// Reads the value of a number token map as a `Value`, telling whether it was
 /// a string of the digits of a wide integer, which is then the number.
 #[cfg(not(feature = "arbitrary_precision"))]
-struct WideValueSeed<'a>(&'a mut bool);
+struct WideValueSeed<'a>(&'a mut WideRead);
 
 #[cfg(not(feature = "arbitrary_precision"))]
 impl<'de> serde::de::DeserializeSeed<'de> for WideValueSeed<'_> {
