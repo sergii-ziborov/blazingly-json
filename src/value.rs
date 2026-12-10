@@ -435,7 +435,7 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
         #[cfg(not(feature = "arbitrary_precision"))]
-        if let Some(number) = self.wide_number(Cow::Borrowed(value)) {
+        if let Some(number) = self.wide_number(value) {
             return Ok(number);
         }
         Ok(Value::String(value.to_owned()))
@@ -447,8 +447,8 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
     fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
         #[cfg(not(feature = "arbitrary_precision"))]
-        if self.wide.is_some() && crate::number::is_wide_integer_text(&value) {
-            return Ok(self.wide_number(Cow::Owned(value)).expect("checked"));
+        if let Some(number) = self.wide_number(&value) {
+            return Ok(number);
         }
         Ok(Value::String(value))
     }
@@ -525,13 +525,11 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 impl ValueVisitor<'_> {
     /// The number for the text of a number token map's value, when the text
     /// is the digits of a wide integer. Marks the read as converted.
-    fn wide_number(self, text: Cow<'_, str>) -> Option<Value> {
+    fn wide_number(self, text: &str) -> Option<Value> {
         let flag = self.wide?;
-        if !crate::number::is_wide_integer_text(&text) {
-            return None;
-        }
+        let number = Number::wide_integer(text)?;
         *flag = true;
-        Some(Value::Number(Number::from_wide_text(text)))
+        Some(Value::Number(number))
     }
 }
 
@@ -629,7 +627,7 @@ pub(crate) fn token_object_number(values: &Map<String, Value>) -> Option<Number>
 #[cold]
 #[inline(never)]
 fn token_number(key: &str, text: &str) -> Option<Number> {
-    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(Cow::Borrowed(text)))?
+    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(text))?
 }
 
 impl fmt::Display for Value {

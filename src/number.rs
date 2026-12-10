@@ -26,7 +26,11 @@ const MAX_128_LEN: usize = 40;
 /// `max_number` bounds the length of untrusted input). [`Number::as_u128`] and
 /// [`Number::as_i128`] read one that fits 128 bits, [`Number::as_str`] returns
 /// its digits, and [`Number::as_f64`] rounds it on request. A `Number` field
-/// of a typed struct therefore holds any JSON integer exactly.
+/// of a typed struct therefore holds any JSON integer exactly. Such an integer
+/// below 2^120 (about 1.3e36, up to 36 digits and some of 37) is held in the
+/// `Number` itself with no allocation, so `as_str` formats it into a new
+/// string; a larger one owns one allocation of its digits, which `as_str`
+/// borrows.
 ///
 /// `Number` is `Clone` but not `Copy` (since 0.2.0), because it may own those
 /// digits.
@@ -40,17 +44,101 @@ const MAX_128_LEN: usize = 40;
 #[derive(Clone, Debug)]
 pub struct Number(Repr);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum Repr {
     I64(i64),
     U64(u64),
     F64(f64),
-    /// A valid JSON number token not stored natively. In every build that is
-    /// an integer outside the `i64`/`u64` range, as its canonical decimal
-    /// digits (JSON has one spelling per integer). With `arbitrary_precision`
+    /// An integer of 2^64 or more and below 2^120, held in the padding after
+    /// the tag and one word, so it costs no allocation. The 120 bits are
+    /// `high` (7 bytes, little-endian) above `low`.
+    WidePos {
+        high: [u8; 7],
+        low: u64,
+    },
+    /// An integer below `i64::MIN` and above -2^120, as its magnitude.
+    WideNeg {
+        high: [u8; 7],
+        low: u64,
+    },
+    /// A valid JSON number token not stored in any of those. In every build
+    /// that is an integer of 2^120 or more (37 digits or more), as its
+    /// canonical decimal digits (JSON has one spelling per integer). With
+    /// `arbitrary_precision`
     /// it is also a number with a fraction or an exponent, and `-0`, as
     /// written.
     Text(TextBox),
+}
+
+/// The widest integer kept without an allocation, in bits. An integer is kept
+/// as one exactly when it is below `2^WIDE_BITS`, however it was built, so
+/// there is one representation per integer.
+const WIDE_BITS: u32 = 120;
+
+/// The most digits of an integer that can be below `2^WIDE_BITS` (about
+/// 1.3e36): 37.
+const WIDE_DIGITS: usize = 37;
+
+impl Repr {
+    /// A wide integer from its sign and magnitude; `None` when `magnitude`
+    /// needs more than [`WIDE_BITS`].
+    #[allow(clippy::cast_possible_truncation)]
+    fn wide(negative: bool, magnitude: u128) -> Option<Self> {
+        if magnitude >> WIDE_BITS != 0 {
+            return None;
+        }
+        let mut high = [0; 7];
+        high.copy_from_slice(&((magnitude >> 64) as u64).to_le_bytes()[..7]);
+        let low = magnitude as u64;
+        Some(if negative {
+            Self::WideNeg { high, low }
+        } else {
+            Self::WidePos { high, low }
+        })
+    }
+
+    /// The sign and magnitude of a wide integer.
+    fn wide_parts(&self) -> Option<(bool, u128)> {
+        let (negative, high, low) = match *self {
+            Self::WidePos { high, low } => (false, high, low),
+            Self::WideNeg { high, low } => (true, high, low),
+            _ => return None,
+        };
+        let mut word = [0; 8];
+        word[..7].copy_from_slice(&high);
+        let magnitude = (u128::from(u64::from_le_bytes(word)) << 64) | u128::from(low);
+        Some((negative, magnitude))
+    }
+}
+
+/// A wide integer as an `i128`: its magnitude is below `2^120`.
+#[allow(clippy::cast_possible_wrap)]
+fn wide_i128(negative: bool, magnitude: u128) -> i128 {
+    if negative {
+        -(magnitude as i128)
+    } else {
+        magnitude as i128
+    }
+}
+
+impl fmt::Debug for Repr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::I64(value) => formatter.debug_tuple("I64").field(value).finish(),
+            Self::U64(value) => formatter.debug_tuple("U64").field(value).finish(),
+            Self::F64(value) => formatter.debug_tuple("F64").field(value).finish(),
+            Self::Text(text) => formatter.debug_tuple("Text").field(&digits(text)).finish(),
+            // Shown as the digits it stands for, as a number kept as text was.
+            Self::WidePos { .. } | Self::WideNeg { .. } => {
+                let (negative, magnitude) = self.wide_parts().unwrap_or_default();
+                let mut buffer = itoa::Buffer::new();
+                formatter
+                    .debug_tuple("Text")
+                    .field(&buffer.format(wide_i128(negative, magnitude)))
+                    .finish()
+            }
+        }
+    }
 }
 
 /// How a number kept as text is stored. Without `arbitrary_precision` that is
@@ -62,9 +150,9 @@ type TextBox = Box<WideText>;
 #[cfg(feature = "arbitrary_precision")]
 type TextBox = Box<str>;
 
-/// The digits of a wide integer, in one allocation: a 128-bit integer is at
-/// most 40 characters, so the text is kept inside the box. Only a longer one
-/// owns a second allocation.
+/// The digits of an integer of 2^120 or more, in one allocation: a 128-bit
+/// integer is at most 40 characters, so the text is kept inside the box. Only
+/// a longer one owns a second allocation.
 #[cfg(not(feature = "arbitrary_precision"))]
 #[derive(Clone)]
 enum WideText {
@@ -115,6 +203,7 @@ fn text_box(text: Cow<'_, str>) -> TextBox {
 }
 
 #[cfg(not(feature = "arbitrary_precision"))]
+#[allow(clippy::boxed_local)]
 fn text_into_string(text: TextBox) -> String {
     match *text {
         WideText::Heap(text) => String::from(text),
@@ -141,7 +230,8 @@ impl Number {
     /// Creates a JSON number from an `i128`.
     ///
     /// Always `Some` since 0.2.1: an integer outside the `i64`/`u64` range is
-    /// kept as its decimal digits (one allocation). The `Option` is kept for
+    /// kept exactly, as the integer itself below 2^120 and as its decimal
+    /// digits (one allocation) beyond. The `Option` is kept for
     /// compatibility with 0.2.0, where it was `None` for such a value unless
     /// the `arbitrary_precision` feature was on.
     #[must_use]
@@ -151,8 +241,9 @@ impl Number {
 
     /// Creates a JSON number from a `u128`.
     ///
-    /// Always `Some` since 0.2.1: an integer outside the `u64` range is kept as
-    /// its decimal digits (one allocation). The `Option` is kept for
+    /// Always `Some` since 0.2.1: an integer outside the `u64` range is kept
+    /// exactly, as the integer itself below 2^120 and as its decimal digits
+    /// (one allocation) beyond. The `Option` is kept for
     /// compatibility with 0.2.0, where it was `None` for such a value unless
     /// the `arbitrary_precision` feature was on.
     #[must_use]
@@ -178,7 +269,7 @@ impl Number {
         match &self.0 {
             Repr::F64(_) => true,
             Repr::Text(text) => !is_integer_text(text) && self.as_f64().is_some(),
-            Repr::I64(_) | Repr::U64(_) => false,
+            Repr::I64(_) | Repr::U64(_) | Repr::WidePos { .. } | Repr::WideNeg { .. } => false,
         }
     }
 
@@ -187,7 +278,7 @@ impl Number {
         match self.0 {
             Repr::I64(value) => Some(value),
             Repr::U64(value) => i64::try_from(value).ok(),
-            Repr::F64(_) | Repr::Text(_) => None,
+            Repr::F64(_) | Repr::Text(_) | Repr::WidePos { .. } | Repr::WideNeg { .. } => None,
         }
     }
 
@@ -199,6 +290,10 @@ impl Number {
             Repr::I64(value) => Some(i128::from(*value)),
             Repr::U64(value) => Some(i128::from(*value)),
             Repr::F64(_) => None,
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => self
+                .0
+                .wide_parts()
+                .map(|(negative, magnitude)| wide_i128(negative, magnitude)),
             Repr::Text(text) => text_i128(text),
         }
     }
@@ -208,7 +303,7 @@ impl Number {
         match self.0 {
             Repr::I64(value) => u64::try_from(value).ok(),
             Repr::U64(value) => Some(value),
-            Repr::F64(_) | Repr::Text(_) => None,
+            Repr::F64(_) | Repr::Text(_) | Repr::WidePos { .. } | Repr::WideNeg { .. } => None,
         }
     }
 
@@ -219,7 +314,8 @@ impl Number {
         match &self.0 {
             Repr::I64(value) => u128::try_from(*value).ok(),
             Repr::U64(value) => Some(u128::from(*value)),
-            Repr::F64(_) => None,
+            Repr::F64(_) | Repr::WideNeg { .. } => None,
+            Repr::WidePos { .. } => self.0.wide_parts().map(|(_, magnitude)| magnitude),
             Repr::Text(text) => text_u128(text),
         }
     }
@@ -234,6 +330,17 @@ impl Number {
             Repr::I64(value) => Some(*value as f64),
             Repr::U64(value) => Some(*value as f64),
             Repr::F64(value) => Some(*value),
+            // Rounded to nearest, ties to even, as the text parser does.
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                self.0.wide_parts().map(|(negative, magnitude)| {
+                    let value = magnitude as f64;
+                    if negative {
+                        -value
+                    } else {
+                        value
+                    }
+                })
+            }
             Repr::Text(text) => text_f64(text),
         }
     }
@@ -268,6 +375,12 @@ impl Number {
             Repr::I64(value) => Some(Decimal::from(*value)),
             Repr::U64(value) => Some(Decimal::from(*value)),
             Repr::F64(_) => None,
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                let (negative, magnitude) = self.0.wide_parts()?;
+                let mut buffer = itoa::Buffer::new();
+                Decimal::from_json_number(buffer.format(wide_i128(negative, magnitude)).as_bytes())
+                    .ok()
+            }
             Repr::Text(text) => Decimal::from_json_number(text.as_bytes()).ok(),
         }
     }
@@ -318,21 +431,30 @@ impl Number {
         }
     }
 
-    /// The number's JSON text: borrowed when it is kept as text (the digits
-    /// of an integer outside the 64-bit range), formatted otherwise (as
-    /// [`fmt::Display`] does).
+    /// The number's JSON text: borrowed when it is kept as text (an integer
+    /// of 2^120 or more), formatted otherwise (as [`fmt::Display`] does).
     #[must_use]
     pub fn as_str(&self) -> Cow<'_, str> {
         match &self.0 {
-            Repr::Text(text) => Cow::Borrowed(text),
+            Repr::Text(text) => Cow::Borrowed(digits(text)),
+            // One exactly sized string, with no formatter in between.
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                let (negative, magnitude) = self.0.wide_parts().unwrap_or_default();
+                Cow::Owned(String::from(
+                    itoa::Buffer::new().format(wide_i128(negative, magnitude)),
+                ))
+            }
             _ => Cow::Owned(self.to_string()),
         }
     }
 
-    /// The text of a number kept as text.
-    pub(crate) fn text(&self) -> Option<&str> {
+    /// The text of a number kept as text, an integer outside the 64-bit range
+    /// included: borrowed when it is stored as text, formatted when it is
+    /// stored as an integer.
+    pub(crate) fn text(&self) -> Option<Cow<'_, str>> {
         match &self.0 {
-            Repr::Text(text) => Some(text),
+            Repr::Text(text) => Some(Cow::Borrowed(digits(text))),
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => Some(self.as_str()),
             _ => None,
         }
     }
@@ -345,12 +467,18 @@ impl Number {
     pub(crate) fn from_valid_text(text: Cow<'_, str>) -> Self {
         debug_assert!(cfg!(feature = "arbitrary_precision") || is_integer_text(&text));
         if let Some(integer) = integer_text(&text) {
-            if integer.starts_with('-') {
-                if let Ok(value) = integer.parse::<i64>() {
-                    return Self::from(value);
+            // The longest `i64` or `u64` is 20 characters.
+            if integer.len() <= 20 {
+                if integer.starts_with('-') {
+                    if let Ok(value) = integer.parse::<i64>() {
+                        return Self::from(value);
+                    }
+                } else if let Ok(value) = integer.parse::<u64>() {
+                    return Self(Repr::U64(value));
                 }
-            } else if let Ok(value) = integer.parse::<u64>() {
-                return Self(Repr::U64(value));
+            }
+            if let Some(number) = Self::wide_integer(integer) {
+                return number;
             }
         }
         Self(Repr::Text(text_box(text)))
@@ -379,21 +507,48 @@ impl Number {
     /// written by `to_string` reads back as it was, and `Value` and
     /// `Document` agree on it). With the feature the token is strict and any
     /// valid number text is accepted, as in 0.2.0.
-    pub(crate) fn from_token_text(text: Cow<'_, str>) -> Option<Self> {
+    pub(crate) fn from_token_text(text: &str) -> Option<Self> {
         #[cfg(not(feature = "arbitrary_precision"))]
         {
-            is_wide_integer_text(&text).then(|| Self::from_wide_text(text))
+            Self::wide_integer(text)
         }
         #[cfg(feature = "arbitrary_precision")]
-        Self::from_text(text)
+        Self::from_text(Cow::Borrowed(text))
     }
 
-    /// Keeps `text` as the digits of a number, which the caller has checked
-    /// with [`is_wide_integer_text`]: no second validation, one allocation.
-    #[cfg(not(feature = "arbitrary_precision"))]
-    pub(crate) fn from_wide_text(text: Cow<'_, str>) -> Self {
-        debug_assert!(is_wide_integer_text(&text));
-        Self(Repr::Text(text_box(text)))
+    /// The number for `text` when it is a JSON integer token that fits neither
+    /// `i64` nor `u64`, which is the one kind of text a `Number` keeps
+    /// without `arbitrary_precision`. One validation: the digits are read once,
+    /// into the integer or, from 2^120, into one allocation. `None` for
+    /// anything else.
+    pub(crate) fn wide_integer(text: &str) -> Option<Self> {
+        let (negative, digits) = match text.as_bytes() {
+            [b'-', digits @ ..] => (true, digits),
+            digits => (false, digits),
+        };
+        // 18 digits always fit `i64`, and a JSON integer has no leading zero.
+        if digits.len() < 19 || !matches!(digits[0], b'1'..=b'9') {
+            return None;
+        }
+        if digits.len() > WIDE_DIGITS {
+            return (crate::swar::digit_run(digits) == digits.len())
+                .then(|| Self(Repr::Text(text_box(Cow::Borrowed(text)))));
+        }
+        let magnitude = digits_magnitude(digits)?;
+        // 21 digits or more exceed `u64` and `i64::MIN`; 19 or 20 may fit.
+        let fits = if negative {
+            magnitude <= 1 << 63
+        } else {
+            magnitude <= u128::from(u64::MAX)
+        };
+        if fits {
+            return None;
+        }
+        // From 2^120 up (a 37-digit integer may be) it is kept as its digits.
+        Some(
+            Repr::wide(negative, magnitude)
+                .map_or_else(|| Self(Repr::Text(text_box(Cow::Borrowed(text)))), Self),
+        )
     }
 
     /// Visits the number as `serde_json`'s `Number` deserializer does: an
@@ -409,9 +564,36 @@ impl Number {
             Repr::U64(value) => visitor.visit_u64(value),
             Repr::I64(value) => visitor.visit_i64(value),
             Repr::F64(value) => visitor.visit_f64(value),
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                let (negative, magnitude) = self.0.wide_parts().unwrap_or_default();
+                visit_wide(negative, magnitude, visitor)
+            }
             Repr::Text(text) => visit_text(text, visitor),
         }
     }
+}
+
+/// Visits an integer kept as sign and magnitude, as [`visit_text`] visits its
+/// digits: as the token map without `arbitrary_precision`, as `u128` or
+/// `i128` with it.
+#[cold]
+#[inline(never)]
+fn visit_wide<'de, V: serde::de::Visitor<'de>>(
+    negative: bool,
+    magnitude: u128,
+    visitor: V,
+) -> crate::Result<V::Value> {
+    let value = wide_i128(negative, magnitude);
+    #[cfg(feature = "arbitrary_precision")]
+    if negative {
+        visitor.visit_i128(value)
+    } else {
+        visitor.visit_u128(magnitude)
+    }
+    #[cfg(not(feature = "arbitrary_precision"))]
+    visitor.visit_map(NumberTokenMap::new(Cow::Owned(String::from(
+        itoa::Buffer::new().format(value),
+    ))))
 }
 
 #[cold]
@@ -448,30 +630,54 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
     visitor.visit_map(NumberTokenMap::new(Cow::Owned(text_into_string(text))))
 }
 
-/// Whether `text` is a JSON integer token that fits neither `i64` nor `u64`,
-/// which is the one kind of text a `Number` keeps without
-/// `arbitrary_precision`. One pass over the digits.
-#[cfg(not(feature = "arbitrary_precision"))]
-pub(crate) fn is_wide_integer_text(text: &str) -> bool {
-    let negative = text.starts_with('-');
-    let digits = text.as_bytes();
-    let digits = if negative { &digits[1..] } else { digits };
-    // 18 digits always fit `i64`; and a JSON integer has no leading zero.
-    if digits.len() < 19
-        || !matches!(digits[0], b'1'..=b'9')
-        || !digits.iter().all(u8::is_ascii_digit)
-    {
-        return false;
-    }
-    // 21 digits or more exceed `u64` (and `-i64::MIN`); 19 or 20 may still fit.
-    digits.len() > 20
-        || if negative {
-            text.parse::<i64>().is_err()
-        } else {
-            text.parse::<u64>().is_err()
-        }
+/// The integer written by `digits`, a run of at most 37 ASCII digits, or
+/// `None` if a byte is not a digit. Two independent chains of at most 19
+/// digits each (below `10^19`, so a `u64`), joined once.
+fn digits_magnitude(digits: &[u8]) -> Option<u128> {
+    let (head, tail) = digits.split_at(digits.len().saturating_sub(19));
+    Some(u128::from(digits_u64(head)?) * 10_000_000_000_000_000_000 + u128::from(digits_u64(tail)?))
 }
 
+/// The integer written by `digits`, a run of at most 19 ASCII digits (below
+/// `10^19`, so a `u64`), or `None` if a byte is not a digit. Eight digits are
+/// read at a time, in one multiplication chain each, then the last seven or
+/// fewer one by one.
+fn digits_u64(digits: &[u8]) -> Option<u64> {
+    let mut chunks = digits.chunks_exact(8);
+    let mut value = 0_u64;
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().ok()?);
+        value = value * 100_000_000 + u64::from(eight_digits(word)?);
+    }
+    for &byte in chunks.remainder() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    Some(value)
+}
+
+/// The value of eight ASCII digits loaded as a little-endian word (the first
+/// digit is the lowest byte), or `None` if one is not a digit.
+#[allow(clippy::cast_possible_truncation)]
+fn eight_digits(word: u64) -> Option<u32> {
+    const LOW_NIBBLES: u64 = 0x0F0F_0F0F_0F0F_0F0F;
+    const HIGH_NIBBLES: u64 = !LOW_NIBBLES;
+    // Every byte is `0x30..=0x39`: the high nibble is 3, and adding 6 keeps it
+    // 3 (a low nibble of ten or more carries into it).
+    if (word & HIGH_NIBBLES) | ((word.wrapping_add(0x0606_0606_0606_0606) & HIGH_NIBBLES) >> 4)
+        != 0x3333_3333_3333_3333
+    {
+        return None;
+    }
+    // Digits to pairs, pairs to quads, quads to the eight.
+    let word = (word & LOW_NIBBLES).wrapping_mul(2561) >> 8;
+    let word = (word & 0x00FF_00FF_00FF_00FF).wrapping_mul(6_553_601) >> 16;
+    let word = (word & 0x0000_FFFF_0000_FFFF).wrapping_mul(42_949_672_960_001) >> 32;
+    Some(word as u32)
+}
 /// `text` without a fraction, an exponent, or the `-0` that the parser
 /// reads as a float.
 fn integer_text(text: &str) -> Option<&str> {
@@ -523,6 +729,10 @@ impl PartialEq for Number {
             (Repr::U64(left), Repr::U64(right)) => left == right,
             (Repr::F64(left), Repr::F64(right)) => left == right,
             (Repr::Text(left), Repr::Text(right)) => digits(left) == digits(right),
+            (Repr::WidePos { .. }, Repr::WidePos { .. })
+            | (Repr::WideNeg { .. }, Repr::WideNeg { .. }) => {
+                self.0.wide_parts() == other.0.wide_parts()
+            }
             #[cfg(feature = "arbitrary_precision")]
             (Repr::Text(text), Repr::F64(value)) | (Repr::F64(value), Repr::Text(text)) => {
                 **text == *zmij::Buffer::new().format_finite(*value)
@@ -540,7 +750,11 @@ impl fmt::Display for Number {
             Repr::I64(value) => value.fmt(formatter),
             Repr::U64(value) => value.fmt(formatter),
             Repr::F64(value) => formatter.write_str(zmij::Buffer::new().format_finite(*value)),
-            Repr::Text(text) => formatter.write_str(text),
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                let (negative, magnitude) = self.0.wide_parts().unwrap_or_default();
+                formatter.write_str(itoa::Buffer::new().format(wide_i128(negative, magnitude)))
+            }
+            Repr::Text(text) => formatter.write_str(digits(text)),
         }
     }
 }
@@ -566,8 +780,37 @@ impl Serialize for Number {
             Repr::I64(value) => serializer.serialize_i64(*value),
             Repr::U64(value) => serializer.serialize_u64(*value),
             Repr::F64(value) => serializer.serialize_f64(*value),
-            Repr::Text(text) => serialize_text(text, serializer),
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                let (negative, magnitude) = self.0.wide_parts().unwrap_or_default();
+                serialize_wide(negative, magnitude, serializer)
+            }
+            Repr::Text(text) => serialize_text(digits(text), serializer),
         }
+    }
+}
+
+/// Serializes an integer kept as sign and magnitude. Without
+/// `arbitrary_precision` it goes out as a native `u128`/`i128`, which serde's
+/// data model carries and `serde_json`, CBOR, `postcard` and `bincode` write
+/// exactly. With the feature it goes out as the token struct, as every text
+/// number does, so the output does not depend on how the integer is stored.
+#[cold]
+#[inline(never)]
+fn serialize_wide<S: serde::Serializer>(
+    negative: bool,
+    magnitude: u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let value = wide_i128(negative, magnitude);
+    #[cfg(feature = "arbitrary_precision")]
+    {
+        serialize_token(itoa::Buffer::new().format(value), serializer)
+    }
+    #[cfg(not(feature = "arbitrary_precision"))]
+    if negative {
+        serializer.serialize_i128(value)
+    } else {
+        serializer.serialize_u128(magnitude)
     }
 }
 
@@ -704,12 +947,11 @@ impl serde::de::Visitor<'_> for NumberTextSeed {
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Number, E> {
-        Number::from_token_text(Cow::Borrowed(value))
-            .ok_or_else(|| E::custom("invalid JSON number"))
+        Number::from_token_text(value).ok_or_else(|| E::custom("invalid JSON number"))
     }
 
     fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Number, E> {
-        Number::from_token_text(Cow::Owned(value)).ok_or_else(|| E::custom("invalid JSON number"))
+        Number::from_token_text(&value).ok_or_else(|| E::custom("invalid JSON number"))
     }
 }
 
@@ -798,13 +1040,16 @@ from_signed!(i8, i16, i32, i64, isize);
 from_unsigned!(u8, u16, u32, u64, usize);
 
 /// Every 128-bit integer is a JSON integer: outside the `i64`/`u64` range it
-/// is kept as its decimal digits.
+/// is kept as the integer itself up to 120 bits, and as its decimal digits
+/// beyond.
 impl From<i128> for Number {
     fn from(value: i128) -> Self {
         if let Ok(value) = u64::try_from(value) {
             Self(Repr::U64(value))
         } else if let Ok(value) = i64::try_from(value) {
             Self(Repr::I64(value))
+        } else if let Some(repr) = Repr::wide(value < 0, value.unsigned_abs()) {
+            Self(repr)
         } else {
             Self(Repr::Text(text_box(Cow::Borrowed(
                 itoa::Buffer::new().format(value),
@@ -814,14 +1059,101 @@ impl From<i128> for Number {
 }
 
 /// Every 128-bit integer is a JSON integer: outside the `u64` range it is kept
-/// as its decimal digits.
+/// as the integer itself up to 120 bits, and as its decimal digits beyond.
 impl From<u128> for Number {
     fn from(value: u128) -> Self {
-        match u64::try_from(value) {
-            Ok(value) => Self(Repr::U64(value)),
-            Err(_) => Self(Repr::Text(text_box(Cow::Borrowed(
+        if let Ok(value) = u64::try_from(value) {
+            Self(Repr::U64(value))
+        } else if let Some(repr) = Repr::wide(false, value) {
+            Self(repr)
+        } else {
+            Self(Repr::Text(text_box(Cow::Borrowed(
                 itoa::Buffer::new().format(value),
-            )))),
+            ))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{digits_magnitude, digits_u64, eight_digits};
+    use alloc::string::String;
+
+    #[test]
+    fn eight_digits_reads_every_digit_in_every_place_and_refuses_any_other_byte() {
+        for place in 0..8 {
+            for digit in 0..=9_u8 {
+                let mut bytes = *b"00000000";
+                bytes[place] = b'0' + digit;
+                let expected = u32::from(digit) * 10_u32.pow(7 - u32::try_from(place).unwrap());
+                assert_eq!(eight_digits(u64::from_le_bytes(bytes)), Some(expected));
+            }
+            for byte in 0..=u8::MAX {
+                if byte.is_ascii_digit() {
+                    continue;
+                }
+                let mut bytes = *b"12345678";
+                bytes[place] = byte;
+                assert_eq!(eight_digits(u64::from_le_bytes(bytes)), None, "{byte:#04x}");
+            }
+        }
+        assert_eq!(
+            eight_digits(u64::from_le_bytes(*b"99999999")),
+            Some(99_999_999)
+        );
+    }
+
+    #[test]
+    fn a_run_of_digits_reads_as_std_reads_it() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for length in 0..=19_usize {
+            for _ in 0..200 {
+                let text: String = (0..length)
+                    .map(|_| {
+                        state = state
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        char::from(b'0' + u8::try_from((state >> 33) % 10).unwrap())
+                    })
+                    .collect();
+                let expected = if length == 0 {
+                    0
+                } else {
+                    text.parse::<u64>().unwrap()
+                };
+                assert_eq!(digits_u64(text.as_bytes()), Some(expected), "{text}");
+                if length > 0 {
+                    for place in 0..length {
+                        let mut bytes = text.clone().into_bytes();
+                        bytes[place] = b'/';
+                        assert_eq!(digits_u64(&bytes), None);
+                        bytes[place] = b':';
+                        assert_eq!(digits_u64(&bytes), None);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            digits_u64(b"9999999999999999999"),
+            Some(9_999_999_999_999_999_999)
+        );
+    }
+
+    #[test]
+    fn a_wide_magnitude_reads_as_std_reads_it() {
+        for text in [
+            "1",
+            "18446744073709551616",
+            "99999999999999999999999999999999999",
+            "123456789012345678901234567890123456",
+            "1329227995784915872903807060280344575",
+            "9999999999999999999999999999999999999",
+        ] {
+            assert_eq!(digits_magnitude(text.as_bytes()), text.parse::<u128>().ok());
+            let mut bytes = text.as_bytes().to_vec();
+            let last = bytes.len() - 1;
+            bytes[last] = b'x';
+            assert_eq!(digits_magnitude(&bytes), None);
         }
     }
 }

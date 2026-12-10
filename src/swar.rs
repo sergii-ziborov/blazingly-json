@@ -46,6 +46,39 @@ macro_rules! word_scanner {
                 <$word>::from_le_bytes(bytes[..BYTES].try_into().unwrap_or([0; BYTES]))
             }
 
+            /// High bit set in each lane that is not an ASCII digit. Only the
+            /// lowest set lane is exact, as for [`special_lanes`].
+            #[inline(always)]
+            #[allow(clippy::inline_always)]
+            pub(crate) const fn non_digit_lanes(word: $word) -> $word {
+                // A digit is `0x30..=0x39`: below ten once `0x30` is gone, and
+                // the sum with `0x76` reaches the high bit exactly from ten up.
+                let word = word ^ (ONE_BYTES * 0x30);
+                (word.wrapping_add(ONE_BYTES * 0x76) | word) & HIGH_BYTES
+            }
+
+            /// The length of the run of ASCII digits at the start of `bytes`.
+            #[inline]
+            pub(crate) fn digit_run(bytes: &[u8]) -> usize {
+                let mut offset = 0;
+                let mut chunks = bytes.chunks_exact(BYTES);
+
+                for chunk in &mut chunks {
+                    let other = non_digit_lanes(load(chunk));
+                    if other != 0 {
+                        return offset + other.trailing_zeros() as usize / 8;
+                    }
+                    offset += BYTES;
+                }
+
+                let rest = chunks.remainder();
+                offset
+                    + rest
+                        .iter()
+                        .position(|byte| !byte.is_ascii_digit())
+                        .unwrap_or(rest.len())
+            }
+
             /// The offset of the first byte a JSON string cannot carry literally.
             #[inline]
             pub(crate) fn find_special(bytes: &[u8]) -> Option<usize> {
@@ -99,6 +132,12 @@ pub(crate) fn find_string_special(bytes: &[u8]) -> Option<usize> {
     native::find_special(bytes)
 }
 
+/// The length of the run of ASCII digits at the start of `bytes`.
+#[inline]
+pub(crate) fn digit_run(bytes: &[u8]) -> usize {
+    native::digit_run(bytes)
+}
+
 #[inline]
 fn scalar_scan(bytes: &[u8]) -> Option<usize> {
     bytes
@@ -146,6 +185,47 @@ mod tests {
                     }
                 }
                 assert_eq!(find(&vec![b'a'; length]), None, "{name}");
+            }
+        }
+    }
+
+    /// The scalar definition of a digit run.
+    fn scalar_digits(bytes: &[u8]) -> usize {
+        bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .unwrap_or(bytes.len())
+    }
+
+    #[test]
+    fn the_digit_run_agrees_with_the_scalar_scan_for_every_byte_and_position() {
+        type Run = fn(&[u8]) -> usize;
+        let runs: [(&str, Run); 3] = [
+            ("native", super::digit_run),
+            ("u32", word32::digit_run),
+            ("u64", word64::digit_run),
+        ];
+        for (name, run) in runs {
+            for length in 0..24_usize {
+                assert_eq!(run(&vec![b'7'; length]), length, "{name}: all digits");
+                for position in 0..length {
+                    for byte in 0..=u8::MAX {
+                        let mut bytes = vec![b'3'; length];
+                        bytes[position] = byte;
+                        assert_eq!(
+                            run(&bytes),
+                            scalar_digits(&bytes),
+                            "{name}: len {length} pos {position} byte {byte:#04x}"
+                        );
+                        // A later non-digit and a digit after it change nothing.
+                        let mut bytes = vec![b'9'; length];
+                        bytes[position] = byte;
+                        if position + 1 < length {
+                            bytes[position + 1] = b'/';
+                        }
+                        assert_eq!(run(&bytes), scalar_digits(&bytes), "{name}: second");
+                    }
+                }
             }
         }
     }

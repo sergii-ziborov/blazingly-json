@@ -1649,16 +1649,22 @@ impl<'de> Deserializer<'de> {
                 }
             }
             Some(first @ b'1'..=b'9') => {
-                magnitude = Some(u64::from(first - b'0'));
                 self.index += 1;
-                while let Some(digit @ b'0'..=b'9') = self.input.get(self.index).copied() {
-                    magnitude = magnitude.and_then(|value| {
-                        value
-                            .checked_mul(10)
-                            .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-                    });
-                    self.index += 1;
-                }
+                // The run of digits is found first, a word at a time, then read
+                // only when it can fit a `u64` (20 digits at most): a wide
+                // integer is skipped rather than checked at each digit.
+                let rest = self.input.get(self.index..).unwrap_or_default();
+                let run = crate::swar::digit_run(rest);
+                magnitude = if run < 20 {
+                    rest[..run]
+                        .iter()
+                        .try_fold(u64::from(first - b'0'), |value, &digit| {
+                            value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+                        })
+                } else {
+                    None
+                };
+                self.index += run;
             }
             _ if !negative => return Err(self.type_mismatch("expected a number")),
             _ => return Err(self.error("invalid number")),
@@ -1743,8 +1749,11 @@ impl<'de> Deserializer<'de> {
             return None;
         }
         index += 1;
-        while let Some(&byte) = input.get(index) {
-            let digit = byte.wrapping_sub(b'0');
+        // At most 19 digits are looked at: a longer integer is not this
+        // token's to read, so it is not walked to its end only to be handed on.
+        let limit = input.len().min(begin + 19);
+        while index < limit {
+            let digit = input[index].wrapping_sub(b'0');
             if digit > 9 {
                 break;
             }
