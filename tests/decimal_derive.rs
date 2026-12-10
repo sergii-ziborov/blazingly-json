@@ -132,11 +132,15 @@ mod bare {
     use super::money::Decimal;
     use blazingly_json::JsonObject;
 
-    // A bare `Decimal` is the crate's type unless the field says otherwise.
+    // A bare `Decimal` imported from a user module: no attribute needed, the
+    // compiler picks the user's object type (tests/decimal_bare_name.rs has
+    // the full matrix). `#[blazingly(nested)]` is still accepted.
     #[derive(Debug, PartialEq, JsonObject)]
     pub struct Order {
-        #[blazingly(nested)]
         pub price: Decimal,
+        pub maybe: Option<Decimal>,
+        #[blazingly(nested)]
+        pub explicit: Decimal,
     }
 }
 
@@ -161,7 +165,11 @@ fn a_path_through_blazingly_json_is_the_crates_decimal() {
 }
 
 #[test]
-fn a_bare_user_type_named_decimal_needs_nested() {
-    let order = bare::Order::from_json_str(r#"{"price":{"units":5,"scale":1}}"#).unwrap();
+fn a_bare_user_type_named_decimal_needs_no_attribute() {
+    let text = r#"{"price":{"units":5,"scale":1},"maybe":null,"explicit":{"units":6,"scale":0}}"#;
+    let order = bare::Order::from_json_str(text).unwrap();
     assert_eq!(order.price.units, 5);
+    assert_eq!(order.maybe, None);
+    assert_eq!(order.explicit.units, 6);
+    assert_eq!(order.encode_string().unwrap(), text);
 }

@@ -31,6 +31,8 @@ pub mod __private {
     pub use alloc::borrow::{Cow, ToOwned};
     pub use alloc::string::String;
     pub use alloc::vec::Vec;
+
+    pub use crate::codec::DecimalOrObject;
 }
 
 mod array;

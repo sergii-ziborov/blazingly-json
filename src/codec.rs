@@ -1,6 +1,6 @@
 #![allow(clippy::inline_always)]
 
-use crate::de::{JsonCursor, Object};
+use crate::de::{Field, JsonCursor, Object};
 use crate::error::ErrorCategory;
 use crate::prelude::*;
 use crate::{CanonicalBytesScanner, CanonicalScanner, Error, Limits, Result};
@@ -220,6 +220,84 @@ pub trait JsonObject<'de>: Sized {
     fn encode_string(&self) -> Result<String> {
         String::from_utf8(self.encode_vec()?)
             .map_err(|_| Error::message("encoder produced invalid UTF-8"))
+    }
+}
+
+/// How a `#[derive(JsonObject)]` field typed by the bare name `Decimal` is read
+/// and written. Hidden support for the derive, not a public API.
+///
+/// The derive sees only the written type name and cannot tell this crate's
+/// [`Decimal`](crate::Decimal) from a user's own `#[derive(JsonObject)]` type
+/// that is also called `Decimal` (imported by that bare name), so it names this
+/// trait and lets the type checker pick. It is implemented for the crate's
+/// `Decimal` (read and written through serde, strictly) and, by the blanket
+/// impl, for every [`JsonObject`] (a nested object, exactly as in 0.2.0). The
+/// two impls cannot overlap: `Decimal` has no `JsonObject` impl, and no
+/// downstream crate can add one for a type it does not own.
+#[doc(hidden)]
+pub trait DecimalOrObject<'de>: Sized {
+    /// Whether the exact-layout recognizer can read this type: `false` for
+    /// the crate's `Decimal`, which goes through serde.
+    const EXACT: bool;
+
+    /// Reads one object member.
+    fn read_field(field: Field<'_, 'de>) -> Result<Self>;
+
+    /// Consumes one value from a string scanner (the nested-object form).
+    fn scan_str(scanner: &mut CanonicalScanner<'de>) -> Option<Self>;
+
+    /// Consumes one value from a byte scanner (the nested-object form).
+    fn scan_slice(scanner: &mut CanonicalBytesScanner<'de>) -> Option<Self>;
+
+    /// Writes this value as JSON.
+    fn write_value(&self, writer: &mut Vec<u8>) -> Result<()>;
+}
+
+impl<'de> DecimalOrObject<'de> for crate::Decimal {
+    const EXACT: bool = false;
+
+    #[inline(always)]
+    fn read_field(field: Field<'_, 'de>) -> Result<Self> {
+        field.deserialize::<Self>()
+    }
+
+    #[inline(always)]
+    fn scan_str(_scanner: &mut CanonicalScanner<'de>) -> Option<Self> {
+        None
+    }
+
+    #[inline(always)]
+    fn scan_slice(_scanner: &mut CanonicalBytesScanner<'de>) -> Option<Self> {
+        None
+    }
+
+    #[inline(always)]
+    fn write_value(&self, writer: &mut Vec<u8>) -> Result<()> {
+        crate::to_writer(writer, self)
+    }
+}
+
+impl<'de, T: JsonObject<'de>> DecimalOrObject<'de> for T {
+    const EXACT: bool = true;
+
+    #[inline(always)]
+    fn read_field(field: Field<'_, 'de>) -> Result<Self> {
+        field.object(T::decode_object)
+    }
+
+    #[inline(always)]
+    fn scan_str(scanner: &mut CanonicalScanner<'de>) -> Option<Self> {
+        T::recognize_value_str(scanner)
+    }
+
+    #[inline(always)]
+    fn scan_slice(scanner: &mut CanonicalBytesScanner<'de>) -> Option<Self> {
+        T::recognize_value_slice(scanner)
+    }
+
+    #[inline(always)]
+    fn write_value(&self, writer: &mut Vec<u8>) -> Result<()> {
+        self.encode_to(writer)
     }
 }
 

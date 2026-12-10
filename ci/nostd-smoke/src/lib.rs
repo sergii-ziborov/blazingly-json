@@ -69,3 +69,43 @@ pub fn decimal_total(a: &str, b: &str) -> Option<blazingly_json::DecimalText> {
     let vat = sum.checked_mul_round("0.05".parse().ok()?, 2, RoundingMode::HalfEven)?;
     Some(vat.to_text())
 }
+
+/// A field typed by the bare name `Decimal`, with no attribute: the crate's
+/// type here, read strictly and written as a string.
+pub mod bare_decimal {
+    use blazingly_json::{Decimal, JsonObject};
+
+    #[derive(JsonObject)]
+    pub struct Price {
+        pub amount: Decimal,
+        pub fee: Option<Decimal>,
+    }
+}
+
+/// The same bare name for a user's own `JsonObject` type: a nested object, as
+/// in 0.2.0, with no attribute.
+pub mod own_decimal {
+    use blazingly_json::JsonObject;
+
+    #[derive(JsonObject)]
+    pub struct Decimal {
+        pub units: u64,
+    }
+
+    #[derive(JsonObject)]
+    pub struct Price {
+        pub amount: Decimal,
+        pub fee: Option<Decimal>,
+    }
+}
+
+/// Round-trips both kinds of bare `Decimal` field in a `#![no_std]` crate.
+pub fn price_roundtrip(input: &str) -> Option<alloc::vec::Vec<u8>> {
+    use blazingly_json::JsonObject;
+    let ours = bare_decimal::Price::from_json_str(input).ok()?;
+    let mut out = alloc::vec::Vec::new();
+    ours.encode_to(&mut out).ok()?;
+    let own = own_decimal::Price::from_json_str(input).ok()?;
+    own.encode_to(&mut out).ok()?;
+    Some(out)
+}

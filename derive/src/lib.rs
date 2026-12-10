@@ -8,6 +8,10 @@
 //! `JsonObject`) and `serde` (force the Serde fallback).
 //!
 //! Any other `serde` or `blazingly` attribute is a compile error.
+//!
+//! A field typed by the bare name `Decimal` is either `blazingly_json::Decimal`
+//! or a user's own `JsonObject` type; the derive cannot tell, so the generated
+//! code resolves it through `blazingly_json::__private::DecimalOrObject`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -271,6 +275,10 @@ enum FieldKind {
     RawJson,
     Object,
     Deserialize,
+    /// A field typed by the bare name `Decimal`: the crate's `Decimal` or a
+    /// user's own `JsonObject` type of that name, told apart by the type
+    /// checker through `__private::DecimalOrObject`.
+    BareDecimal,
 }
 
 fn parse_container_attrs(attrs: &[Attribute]) -> Result<ContainerAttrs> {
@@ -484,22 +492,44 @@ fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
         | "isize" | "Value" | "Number" | "RawValue" | "Vec" | "Map" | "BTreeMap" | "HashMap" => {
             FieldKind::Deserialize
         }
-        // `Decimal` is the crate's type when written bare (the usual `use`) or
-        // through `blazingly_json::`; a path through another module
-        // (`money::Decimal`) is the user's own type, an object as in 0.2.0.
-        "Decimal" if decimal_is_ours(&path.path) => FieldKind::Deserialize,
+        // A path through `blazingly_json` is the crate's `Decimal`; a path
+        // through any other module (`money::Decimal`) or a name with generic
+        // arguments (`Decimal<'a>`) is the user's own object, as in 0.2.0. The
+        // bare name is either (the usual `use blazingly_json::Decimal`, or a
+        // user type imported by that name): the type checker decides.
+        "Decimal" => match decimal_name(&path.path) {
+            DecimalName::Ours => FieldKind::Deserialize,
+            DecimalName::Bare => FieldKind::BareDecimal,
+            DecimalName::Theirs => FieldKind::Object,
+        },
         _ => FieldKind::Object,
     })
 }
 
-/// Whether a path ending in `Decimal` can name `blazingly_json::Decimal`: the
-/// bare name, or any path that goes through `blazingly_json`.
-fn decimal_is_ours(path: &syn::Path) -> bool {
-    path.segments.len() == 1
-        || path
-            .segments
-            .iter()
-            .any(|seg| seg.ident == "blazingly_json")
+enum DecimalName {
+    /// A path through `blazingly_json`.
+    Ours,
+    /// Just `Decimal`: resolved by the compiler, not by the derive.
+    Bare,
+    /// Any other path, or a name with generic arguments.
+    Theirs,
+}
+
+fn decimal_name(path: &syn::Path) -> DecimalName {
+    if path
+        .segments
+        .iter()
+        .any(|seg| seg.ident == "blazingly_json")
+    {
+        DecimalName::Ours
+    } else if path.segments.len() == 1
+        && path.leading_colon.is_none()
+        && path.segments[0].arguments.is_empty()
+    {
+        DecimalName::Bare
+    } else {
+        DecimalName::Theirs
+    }
 }
 
 fn exact_capable(field: &ParsedField) -> bool {
@@ -512,6 +542,7 @@ fn exact_capable(field: &ParsedField) -> bool {
             | FieldKind::String
             | FieldKind::CowStr
             | FieldKind::Object
+            | FieldKind::BareDecimal
     )
 }
 
@@ -607,6 +638,10 @@ fn read_required(field: &ParsedField) -> TokenStream2 {
             let ty = inner_type(field);
             quote!(field.deserialize::<#ty>())
         }
+        FieldKind::BareDecimal => {
+            let ty = inner_type(field);
+            quote!(<#ty as blazingly_json::__private::DecimalOrObject>::read_field(field))
+        }
     }
 }
 
@@ -642,6 +677,14 @@ fn recognize_extract(field: &ParsedField, string_scanner: bool) -> TokenStream2 
                 quote!(<#ty as blazingly_json::JsonObject>::recognize_value_str(scanner)?)
             } else {
                 quote!(<#ty as blazingly_json::JsonObject>::recognize_value_slice(scanner)?)
+            }
+        }
+        FieldKind::BareDecimal => {
+            let ty = inner_type(field);
+            if string_scanner {
+                quote!(<#ty as blazingly_json::__private::DecimalOrObject>::scan_str(scanner)?)
+            } else {
+                quote!(<#ty as blazingly_json::__private::DecimalOrObject>::scan_slice(scanner)?)
             }
         }
         FieldKind::RawJson | FieldKind::Deserialize => quote!({
@@ -721,6 +764,22 @@ fn recognize_try(
     let key_limits = key_payloads
         .iter()
         .map(|len| quote!(scanner.check_string(#len)?;));
+    // A required bare `Decimal` that is the crate's type (not exact-layout)
+    // ends the recognizer before it scans anything: the compiler folds the
+    // constant, so only the user's own object types keep the fast path.
+    let exact_guards = fields
+        .iter()
+        .filter(|field| {
+            !field.skip_de && !field.optional && matches!(field.kind, FieldKind::BareDecimal)
+        })
+        .map(|field| {
+            let ty = inner_type(field);
+            quote! {
+                if !<#ty as blazingly_json::__private::DecimalOrObject>::EXACT {
+                    return None;
+                }
+            }
+        });
 
     for field in fields {
         let ident = &field.ident;
@@ -870,6 +929,7 @@ fn recognize_try(
     };
 
     quote! {
+        #(#exact_guards)*
         #(#key_limits)*
         #skip_ws
         scanner.literal("{")?;
@@ -901,6 +961,18 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
             (true, FieldKind::Object) => quote! {
                 blazingly_json::JsonObject::encode_to(value, writer)?;
             },
+            (false, FieldKind::BareDecimal) => {
+                let ty = inner_type(field);
+                quote! {
+                    <#ty as blazingly_json::__private::DecimalOrObject>::write_value(&self.#ident, writer)?;
+                }
+            }
+            (true, FieldKind::BareDecimal) => {
+                let ty = inner_type(field);
+                quote! {
+                    <#ty as blazingly_json::__private::DecimalOrObject>::write_value(value, writer)?;
+                }
+            }
             (false, _) => quote! {
                 blazingly_json::to_writer(&mut *writer, &self.#ident)?;
             },

@@ -710,14 +710,18 @@ equal by value but spelled differently (`"1.5"`, `"1.50"`) are the same key: in 
 others are dropped without an error. Use `String` keys where the text of the key
 matters.
 
-`#[derive(JsonObject)]` accepts `Decimal` fields (read through the exact serde
-path, so the struct leaves the canonical fast path, as it does for any serde
-field). The derive sees only the type name: a bare `Decimal` or a path through
-`blazingly_json` is this crate's type, and a path through another module
-(`money::Decimal`) is your own `JsonObject` type, as in 0.2.0. If your own type
-is imported by the bare name `Decimal`, mark the field `#[blazingly(nested)]`
-(and `#[blazingly(serde)]` forces the serde path for a re-exported `Decimal`
-under another path).
+`#[derive(JsonObject)]` accepts `Decimal` fields, bare or in an `Option` or a
+`Vec`, with no attribute. This crate's `Decimal` is read through the exact serde
+path (so the struct leaves the canonical fast path, as it does for any serde
+field) and written as a string. A type of your own called `Decimal`, itself a
+`#[derive(JsonObject)]` type, still works as a nested object exactly as in
+0.2.0, whether you import it by the bare name or write `money::Decimal`: for the
+bare name the derive does not guess, it generates code that the compiler
+resolves to whichever type the name is in scope, so neither needs
+`#[blazingly(nested)]` (still accepted, as is `#[blazingly(serde)]`). A path
+through `blazingly_json` is always this crate's type, a path through any other
+module is always your own object, and a `Vec<Decimal>` is read and written
+through serde for either type, as in 0.2.0.
 
 `Decimal` is checked against `bigdecimal` over the whole 38-digit range and
 against `rust_decimal` where it stays exact (at most 28 digits), by `ci/decimal-diff`:

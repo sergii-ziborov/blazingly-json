@@ -86,10 +86,15 @@ no trait bound is added.
   for an `f64`) and `as_decimal_lossy` (with the 15-digit guard);
   `Number::from_decimal` returns `None` where a `Number` cannot hold the value
   exactly; `Field::decimal` reads an object member; `From<DecimalError> for
-  Error`; `#[derive(JsonObject)]` accepts `Decimal` fields (a bare `Decimal` or a path
-  through `blazingly_json`; a field typed `money::Decimal` through any other
-  module is still your own object type, as in 0.2.0, and a user type imported
-  by the bare name `Decimal` needs `#[blazingly(nested)]` on the field). A map key is the
+  Error`; `#[derive(JsonObject)]` accepts `Decimal` fields (bare, in an `Option` or a
+  `Vec`, with no attribute). A field typed with the bare name `Decimal` is
+  either this crate's type (strict, through serde) or your own
+  `#[derive(JsonObject)]` type of that name, a nested object with exactly the
+  0.2.0 behaviour and output: the derive cannot resolve types, so it generates
+  code that dispatches through a hidden trait and the compiler picks, and no
+  `#[blazingly(nested)]` is needed (a path through `blazingly_json` is always
+  this crate's type, `money::Decimal` through any other module always your own
+  object). A map key is the
   plain-notation string, and keys equal by value (`1.5`, `1.50`) collide. The
   deserializer's number scan is not generic, so newtype structs that are not a
   `Decimal` pay nothing: a new `newtype` size probe is smaller than before
