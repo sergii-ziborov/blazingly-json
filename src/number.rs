@@ -58,29 +58,79 @@ enum Repr {
 /// `Number` stays 16 bytes (a `Box<str>` would make it 24). With the feature
 /// a float is stored this way too, and the extra hop would cost every one.
 #[cfg(not(feature = "arbitrary_precision"))]
-type TextBox = Box<Box<str>>;
+type TextBox = Box<WideText>;
 #[cfg(feature = "arbitrary_precision")]
 type TextBox = Box<str>;
 
+/// The digits of a wide integer, in one allocation: a 128-bit integer is at
+/// most 40 characters, so the text is kept inside the box. Only a longer one
+/// owns a second allocation.
 #[cfg(not(feature = "arbitrary_precision"))]
-fn text_box(text: String) -> TextBox {
-    Box::new(text.into_boxed_str())
+#[derive(Clone)]
+enum WideText {
+    Inline { len: u8, bytes: [u8; INLINE_TEXT] },
+    Heap(Box<str>),
 }
-#[cfg(feature = "arbitrary_precision")]
-fn text_box(text: String) -> TextBox {
-    text.into_boxed_str()
+
+/// Sized so that a `WideText` is 48 bytes.
+#[cfg(not(feature = "arbitrary_precision"))]
+const INLINE_TEXT: usize = 46;
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl core::ops::Deref for WideText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            // The bytes are the ASCII text that was copied in.
+            Self::Inline { len, bytes } => {
+                core::str::from_utf8(&bytes[..usize::from(*len)]).unwrap_or_default()
+            }
+            Self::Heap(text) => text,
+        }
+    }
 }
 
 #[cfg(not(feature = "arbitrary_precision"))]
-#[allow(clippy::boxed_local)]
+impl fmt::Debug for WideText {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, formatter)
+    }
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+fn text_box(text: Cow<'_, str>) -> TextBox {
+    if text.len() <= INLINE_TEXT {
+        let mut bytes = [0; INLINE_TEXT];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        // At most `INLINE_TEXT`, which fits a `u8`.
+        let len = u8::try_from(text.len()).unwrap_or(0);
+        return Box::new(WideText::Inline { len, bytes });
+    }
+    Box::new(WideText::Heap(text.into_owned().into_boxed_str()))
+}
+#[cfg(feature = "arbitrary_precision")]
+fn text_box(text: Cow<'_, str>) -> TextBox {
+    text.into_owned().into_boxed_str()
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
 fn text_into_string(text: TextBox) -> String {
-    String::from(*text)
+    match *text {
+        WideText::Heap(text) => String::from(text),
+        WideText::Inline { len, bytes } => {
+            String::from(core::str::from_utf8(&bytes[..usize::from(len)]).unwrap_or_default())
+        }
+    }
 }
 #[cfg(feature = "arbitrary_precision")]
 fn text_into_string(text: TextBox) -> String {
     String::from(text)
 }
 
+fn digits(text: &TextBox) -> &str {
+    text
+}
 impl Number {
     /// Creates a JSON number from a finite float.
     #[must_use]
@@ -303,7 +353,7 @@ impl Number {
                 return Self(Repr::U64(value));
             }
         }
-        Self(Repr::Text(text_box(text.into_owned())))
+        Self(Repr::Text(text_box(text)))
     }
 
     /// Like [`Self::from_valid_text`], after checking that `text` is one JSON
@@ -330,12 +380,20 @@ impl Number {
     /// `Document` agree on it). With the feature the token is strict and any
     /// valid number text is accepted, as in 0.2.0.
     pub(crate) fn from_token_text(text: Cow<'_, str>) -> Option<Self> {
-        let number = Self::from_text(text)?;
         #[cfg(not(feature = "arbitrary_precision"))]
-        if !matches!(number.0, Repr::Text(_)) {
-            return None;
+        {
+            is_wide_integer_text(&text).then(|| Self::from_wide_text(text))
         }
-        Some(number)
+        #[cfg(feature = "arbitrary_precision")]
+        Self::from_text(text)
+    }
+
+    /// Keeps `text` as the digits of a number, which the caller has checked
+    /// with [`is_wide_integer_text`]: no second validation, one allocation.
+    #[cfg(not(feature = "arbitrary_precision"))]
+    pub(crate) fn from_wide_text(text: Cow<'_, str>) -> Self {
+        debug_assert!(is_wide_integer_text(&text));
+        Self(Repr::Text(text_box(text)))
     }
 
     /// Visits the number as `serde_json`'s `Number` deserializer does: an
@@ -390,6 +448,30 @@ fn visit_text<'de, V: serde::de::Visitor<'de>>(
     visitor.visit_map(NumberTokenMap::new(Cow::Owned(text_into_string(text))))
 }
 
+/// Whether `text` is a JSON integer token that fits neither `i64` nor `u64`,
+/// which is the one kind of text a `Number` keeps without
+/// `arbitrary_precision`. One pass over the digits.
+#[cfg(not(feature = "arbitrary_precision"))]
+pub(crate) fn is_wide_integer_text(text: &str) -> bool {
+    let negative = text.starts_with('-');
+    let digits = text.as_bytes();
+    let digits = if negative { &digits[1..] } else { digits };
+    // 18 digits always fit `i64`; and a JSON integer has no leading zero.
+    if digits.len() < 19
+        || !matches!(digits[0], b'1'..=b'9')
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    // 21 digits or more exceed `u64` (and `-i64::MIN`); 19 or 20 may still fit.
+    digits.len() > 20
+        || if negative {
+            text.parse::<i64>().is_err()
+        } else {
+            text.parse::<u64>().is_err()
+        }
+}
+
 /// `text` without a fraction, an exponent, or the `-0` that the parser
 /// reads as a float.
 fn integer_text(text: &str) -> Option<&str> {
@@ -440,7 +522,7 @@ impl PartialEq for Number {
             (Repr::I64(left), Repr::I64(right)) => left == right,
             (Repr::U64(left), Repr::U64(right)) => left == right,
             (Repr::F64(left), Repr::F64(right)) => left == right,
-            (Repr::Text(left), Repr::Text(right)) => left == right,
+            (Repr::Text(left), Repr::Text(right)) => digits(left) == digits(right),
             #[cfg(feature = "arbitrary_precision")]
             (Repr::Text(text), Repr::F64(value)) | (Repr::F64(value), Repr::Text(text)) => {
                 **text == *zmij::Buffer::new().format_finite(*value)
@@ -724,7 +806,7 @@ impl From<i128> for Number {
         } else if let Ok(value) = i64::try_from(value) {
             Self(Repr::I64(value))
         } else {
-            Self(Repr::Text(text_box(String::from(
+            Self(Repr::Text(text_box(Cow::Borrowed(
                 itoa::Buffer::new().format(value),
             ))))
         }
@@ -737,7 +819,7 @@ impl From<u128> for Number {
     fn from(value: u128) -> Self {
         match u64::try_from(value) {
             Ok(value) => Self(Repr::U64(value)),
-            Err(_) => Self(Repr::Text(text_box(String::from(
+            Err(_) => Self(Repr::Text(text_box(Cow::Borrowed(
                 itoa::Buffer::new().format(value),
             )))),
         }
