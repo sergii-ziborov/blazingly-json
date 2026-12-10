@@ -9,7 +9,7 @@
 //! * the vector tier: one `Vec` of entries sorted by key, plus one `String`
 //!   holding the text of every key. Parsing an object costs two allocations,
 //!   however many keys it has, and a lookup walks contiguous memory, comparing
-//!   the first 8 bytes of each key as one integer (a binary search above 64
+//!   the first bytes of each key as one machine word (a binary search above 64
 //!   entries). Every parsed or collected map starts here, whatever its size,
 //!   and so does a map grown by `insert` up to 64 entries.
 //! * the tree tier: a `BTreeMap<String, Value>`, with `O(log n)` inserts and
@@ -69,13 +69,50 @@ pub struct Map<K = String, V = Value> {
 
 enum Repr {
     Small(Small),
-    Large(BTreeMap<String, Value>),
+    Large(Tree),
 }
 
-// A map is four words with its tag, and `Value` puts its own tag in the spare
-// values of that one, so `Value` stays four words: 32 bytes, as in 0.2.
+/// The tree tier. On 64-bit targets the tree sits in the map: the map is four
+/// words with its tag, and `Value` puts its own tag in the spare values of
+/// that one, so `Value` stays 32 bytes, as in 0.2. On smaller targets a tree
+/// inline would make `Value` grow from 16 to 24 bytes, so the tree is boxed
+/// there: the map is three words, as in 0.2, and `Value` stays 16 bytes.
+#[cfg(target_pointer_width = "64")]
+type Tree = BTreeMap<String, Value>;
+#[cfg(not(target_pointer_width = "64"))]
+type Tree = alloc::boxed::Box<BTreeMap<String, Value>>;
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+fn tree(map: BTreeMap<String, Value>) -> Tree {
+    map
+}
+
+// The box is the point: it keeps `Map` three words on these targets.
+#[cfg(not(target_pointer_width = "64"))]
+#[allow(clippy::unnecessary_box_returns)]
+#[inline]
+fn tree(map: BTreeMap<String, Value>) -> Tree {
+    alloc::boxed::Box::new(map)
+}
+
+#[cfg(target_pointer_width = "64")]
+#[inline]
+fn untree(tree: Tree) -> BTreeMap<String, Value> {
+    tree
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+#[allow(clippy::boxed_local)]
+#[inline]
+fn untree(tree: Tree) -> BTreeMap<String, Value> {
+    *tree
+}
+
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(mem::size_of::<Value>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(mem::size_of::<Value>() == 16 && mem::size_of::<Map>() == 12);
 
 impl Map {
     /// An empty map; does not allocate.
@@ -88,7 +125,7 @@ impl Map {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         if capacity > SMALL_MAX {
-            Self::from_repr(Repr::Large(BTreeMap::new()))
+            Self::from_repr(Repr::Large(tree(BTreeMap::new())))
         } else {
             Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
         }
@@ -108,13 +145,13 @@ impl Map {
     /// A map in the large tier, whatever its size.
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(crate) fn from_tree(map: BTreeMap<String, Value>) -> Self {
-        Self::from_repr(Repr::Large(map))
+        Self::from_repr(Repr::Large(tree(map)))
     }
 
     fn from_btree(map: BTreeMap<String, Value>) -> Self {
         match small_from_sorted(map) {
             Ok(small) => Self::from_small(small),
-            Err(large) => Self::from_repr(Repr::Large(large)),
+            Err(large) => Self::from_repr(Repr::Large(tree(large))),
         }
     }
 
@@ -123,7 +160,7 @@ impl Map {
     pub(crate) fn from_pairs(pairs: Vec<(String, Value)>) -> Self {
         let key_bytes: usize = pairs.iter().map(|(key, _)| key.len()).sum();
         if !small::fits(0, key_bytes) {
-            return Self::from_repr(Repr::Large(pairs.into_iter().collect()));
+            return Self::from_repr(Repr::Large(tree(pairs.into_iter().collect())));
         }
         let mut small = Small::with_capacity(pairs.len(), key_bytes);
         for (key, value) in pairs {
@@ -217,10 +254,11 @@ impl Map {
             Repr::Large(large) => large.insert(key, value),
             Repr::Small(small) => match small.search(key.as_bytes()) {
                 Ok(index) => Some(mem::replace(small.value_mut(index), value)),
-                Err(index) => {
-                    self.insert_new(index, key, value);
+                Err(index) if small.has_room(key.len()) => {
+                    small.insert_at(index, &key, value);
                     None
                 }
+                Err(_) => self.large_mut().insert(key, value),
             },
         }
     }
@@ -260,9 +298,8 @@ impl Map {
 
     /// The large tier, moving the map into it first if needed.
     fn large_mut(&mut self) -> &mut BTreeMap<String, Value> {
-        if let Repr::Small(small) = &mut self.repr {
-            let small = mem::take(small);
-            self.repr = Repr::Large(small.into_tree());
+        if let Repr::Small(_) = self.repr {
+            self.move_to_tree();
         }
         match &mut self.repr {
             Repr::Large(large) => large,
@@ -270,14 +307,32 @@ impl Map {
         }
     }
 
+    /// Moves a map in the vector tier to the tree. Out of line, so the hot
+    /// paths of both tiers stay small.
+    #[cold]
+    #[inline(never)]
+    fn move_to_tree(&mut self) {
+        if let Repr::Small(small) = &mut self.repr {
+            let small = mem::take(small);
+            self.repr = Repr::Large(tree(small.into_sorted_tree()));
+        }
+    }
+
     /// Moves a large map that has become small back to the small tier.
+    #[inline]
     fn shrink_if_small(&mut self) {
+        if matches!(&self.repr, Repr::Large(large) if large.len() <= SHRINK_AT) {
+            self.move_to_vector();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn move_to_vector(&mut self) {
         if let Repr::Large(large) = &mut self.repr {
-            if large.len() <= SHRINK_AT {
-                match small_from_sorted(mem::take(large)) {
-                    Ok(small) => self.repr = Repr::Small(small),
-                    Err(back) => *large = back,
-                }
+            match small_from_sorted(untree(mem::take(large))) {
+                Ok(small) => self.repr = Repr::Small(small),
+                Err(back) => *large = tree(back),
             }
         }
     }
@@ -288,15 +343,23 @@ impl Map {
         String: Borrow<Q>,
         Q: ?Sized + Ord + AsRef<str>,
     {
-        if let Repr::Small(small) = &mut self.repr {
-            let index = small.index_of(key.as_ref().as_bytes())?;
-            if small.len() <= SMALL_MAX {
-                return Some(small.remove_value(index));
+        match &mut self.repr {
+            Repr::Large(large) => {
+                let removed = large.remove(key)?;
+                self.shrink_if_small();
+                Some(removed)
+            }
+            Repr::Small(small) => {
+                let index = small.index_of(key.as_ref().as_bytes())?;
+                if small.len() <= SMALL_MAX {
+                    return Some(small.remove_value(index));
+                }
+                // A parsed map of more than SMALL_MAX entries: to the tree.
+                let removed = self.large_mut().remove(key);
+                self.shrink_if_small();
+                removed
             }
         }
-        let removed = self.large_mut().remove(key)?;
-        self.shrink_if_small();
-        Some(removed)
     }
 
     /// Removes `key`, returning the stored key and its value.
@@ -305,15 +368,22 @@ impl Map {
         String: Borrow<Q>,
         Q: ?Sized + Ord + AsRef<str>,
     {
-        if let Repr::Small(small) = &mut self.repr {
-            let index = small.index_of(key.as_ref().as_bytes())?;
-            if small.len() <= SMALL_MAX {
-                return Some(small.remove_entry(index));
+        match &mut self.repr {
+            Repr::Large(large) => {
+                let removed = large.remove_entry(key)?;
+                self.shrink_if_small();
+                Some(removed)
+            }
+            Repr::Small(small) => {
+                let index = small.index_of(key.as_ref().as_bytes())?;
+                if small.len() <= SMALL_MAX {
+                    return Some(small.remove_entry(index));
+                }
+                let removed = self.large_mut().remove_entry(key);
+                self.shrink_if_small();
+                removed
             }
         }
-        let removed = self.large_mut().remove_entry(key)?;
-        self.shrink_if_small();
-        Some(removed)
     }
 
     /// The entry of `key`, for in-place insertion or update.
@@ -496,8 +566,8 @@ impl From<BTreeMap<String, Value>> for Map {
 impl From<Map> for BTreeMap<String, Value> {
     fn from(map: Map) -> Self {
         match map.repr {
-            Repr::Large(large) => large,
-            Repr::Small(small) => small.into_tree(),
+            Repr::Large(large) => untree(large),
+            Repr::Small(small) => small.into_sorted_tree(),
         }
     }
 }
@@ -541,9 +611,9 @@ impl Serialize for Map {
                 }
             }
             Repr::Large(large) => {
-                for (key, value) in large {
-                    map.serialize_entry(key.as_str(), value)?;
-                }
+                large
+                    .iter()
+                    .try_for_each(|(key, value)| map.serialize_entry(key.as_str(), value))?;
             }
         }
         map.end()

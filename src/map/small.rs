@@ -4,8 +4,9 @@
 //!
 //! Slot 0 is a header whose value is a `Value::String` holding the text of all
 //! keys back to back. Every other slot is one entry: its key is
-//! `keys[start..start + len]`, `prefix` caches the key's first 8 bytes as a
-//! big-endian word, and `value` is the entry's value. A key is therefore never
+//! `keys[start..start + len]`, `prefix` caches the key's first bytes as one
+//! big-endian machine word (8 bytes on 64-bit targets, 4 on 32-bit), and
+//! `value` is the entry's value. A key is therefore never
 //! its own allocation, and reading it back as `&str` is a slice of a `String`
 //! (two char-boundary checks), not a UTF-8 validation. Most comparisons are
 //! one integer comparison of the cached prefixes.
@@ -21,9 +22,6 @@ use core::mem;
 use crate::prelude::*;
 use crate::Value;
 
-/// Up to this many entries a lookup tests each entry for equality on its
-/// length and prefix, a pass the branch predictor learns.
-const EQUALITY_SCAN_MAX: usize = 8;
 /// Up to this many entries a lookup or insert walks the sorted entries from
 /// the front, stopping at the first key not smaller; above it, a binary
 /// search. The walk reads the slots in address order, which the hardware
@@ -44,7 +42,7 @@ const COMPACT_MIN: usize = 256;
 
 #[derive(Clone)]
 pub(super) struct Slot {
-    prefix: u64,
+    prefix: usize,
     start: u32,
     len: u32,
     pub(super) value: Value,
@@ -70,40 +68,47 @@ fn key_bytes<'k>(keys: &'k [u8], slot: &Slot) -> &'k [u8] {
         .unwrap_or_default()
 }
 
-/// The first 8 bytes of a key as a big-endian word, zero-padded. Two keys
-/// whose prefixes differ compare as their prefixes do; equal prefixes need
-/// the full comparison. A key of at most 8 bytes is equal to another of the
-/// same length exactly when the prefixes are equal.
+/// Bytes in a key prefix: one machine word, so that comparing two prefixes
+/// is one instruction on every target.
+const WORD: usize = mem::size_of::<usize>();
+
+/// The first [`WORD`] bytes of a key as a big-endian word, zero-padded. Two
+/// keys whose prefixes differ compare as their prefixes do; equal prefixes
+/// need the full comparison. A key of at most [`WORD`] bytes is equal to
+/// another of the same length exactly when the prefixes are equal.
 #[inline]
-fn prefix(key: &[u8]) -> u64 {
-    let mut word = [0u8; 8];
+fn prefix(key: &[u8]) -> usize {
+    if let Some(head) = key.first_chunk::<WORD>() {
+        return usize::from_be_bytes(*head);
+    }
+    let mut word = [0u8; WORD];
     for (to, from) in word.iter_mut().zip(key) {
         *to = *from;
     }
-    u64::from_be_bytes(word)
+    usize::from_be_bytes(word)
 }
 
 /// [`prefix`] of `keys[start..start + len]`, read as one word when the text
-/// has 8 bytes from `start`.
+/// has [`WORD`] bytes from `start`.
 #[inline]
-fn prefix_at(keys: &[u8], start: usize, len: usize) -> u64 {
-    match keys.get(start..).and_then(<[u8]>::first_chunk::<8>) {
-        Some(head) if len >= 8 => u64::from_be_bytes(*head),
+fn prefix_at(keys: &[u8], start: usize, len: usize) -> usize {
+    match keys.get(start..).and_then(<[u8]>::first_chunk::<WORD>) {
+        Some(head) if len >= WORD => usize::from_be_bytes(*head),
         // The bytes after the key belong to other keys: mask them off.
-        Some(head) => u64::from_be_bytes(*head) & !(u64::MAX >> (8 * len)),
+        Some(head) => usize::from_be_bytes(*head) & !(usize::MAX >> (8 * len)),
         None => prefix(keys.get(start..start + len).unwrap_or_default()),
     }
 }
 
 /// Orders the key of `slot` against `key`, whose prefix is `key_prefix`.
 ///
-/// Of two keys with equal prefixes, one of at most 8 bytes is a prefix of
+/// Of two keys with equal prefixes, one of at most [`WORD`] bytes is a prefix of
 /// the other (the zero padding matched real zero bytes), so their lengths
 /// order them; only two longer keys need their bytes compared.
 #[inline]
-fn compare(keys: &[u8], slot: &Slot, key: &[u8], key_prefix: u64) -> Ordering {
+fn compare(keys: &[u8], slot: &Slot, key: &[u8], key_prefix: usize) -> Ordering {
     slot.prefix.cmp(&key_prefix).then_with(|| {
-        if slot.len as usize <= 8 || key.len() <= 8 {
+        if slot.len as usize <= WORD || key.len() <= WORD {
             (slot.len as usize).cmp(&key.len())
         } else {
             key_bytes(keys, slot).cmp(key)
@@ -120,7 +125,7 @@ fn order(keys: &[u8], a: &Slot, b: &Slot) -> Ordering {
 /// `Ok(index)` of `key` in the sorted `entries`, or `Err(index)` where it
 /// would be inserted.
 #[inline]
-fn find(keys: &[u8], entries: &[Slot], key: &[u8], key_prefix: u64) -> Result<usize, usize> {
+fn find(keys: &[u8], entries: &[Slot], key: &[u8], key_prefix: usize) -> Result<usize, usize> {
     if entries.len() > ORDERED_SCAN_MAX {
         return entries.binary_search_by(|slot| compare(keys, slot, key, key_prefix));
     }
@@ -272,20 +277,7 @@ impl Small {
     /// Index of the entry whose key is `key`.
     #[inline]
     pub(super) fn index_of(&self, key: &[u8]) -> Option<usize> {
-        let (keys, entries) = self.parts();
-        let keys = keys.as_bytes();
-        let key_prefix = prefix(key);
-        if entries.len() <= EQUALITY_SCAN_MAX {
-            // Prefix and length first: a key of at most 8 bytes needs nothing
-            // more, a longer one compares its bytes only on a prefix match.
-            entries.iter().position(|slot| {
-                slot.prefix == key_prefix
-                    && slot.len as usize == key.len()
-                    && (key.len() <= 8 || key_bytes(keys, slot) == key)
-            })
-        } else {
-            find(keys, entries, key, key_prefix).ok()
-        }
+        self.search(key).ok()
     }
 
     /// `Ok(index)` of the entry whose key is `key`, or `Err(index)` where it
@@ -547,8 +539,15 @@ impl Small {
         }
     }
 
+    /// The entries of a sorted map with no repeated key in a tree, built in
+    /// one pass (`BTreeMap`'s bulk build: sorted input, no search per key).
+    pub(super) fn into_sorted_tree(self) -> BTreeMap<String, Value> {
+        self.into_pairs().collect()
+    }
+
     /// The entries in a tree, inserted in slot order (so of a repeated key,
     /// unsorted after a parse, the last value is kept).
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(super) fn into_tree(self) -> BTreeMap<String, Value> {
         let mut tree = BTreeMap::new();
         for (key, value) in self.into_pairs() {

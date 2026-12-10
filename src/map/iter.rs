@@ -164,7 +164,7 @@ impl IntoIter {
                 let (keys, entries) = small.into_parts();
                 IntoIterRepr::Small(keys, entries)
             }
-            Repr::Large(large) => IntoIterRepr::Large(large.into_iter()),
+            Repr::Large(large) => IntoIterRepr::Large(super::untree(large).into_iter()),
         })
     }
 

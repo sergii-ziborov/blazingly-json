@@ -111,6 +111,7 @@ impl ObjectBuilder {
 
     #[cold]
     #[inline(never)]
+    #[cfg_attr(not(target_pointer_width = "64"), allow(clippy::unused_self))]
     fn go_spill(&mut self) {
         // The vector was filled in source order; inserting in that order
         // keeps the last value of a repeated key.

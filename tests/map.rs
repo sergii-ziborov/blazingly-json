@@ -452,14 +452,20 @@ fn deserialize_from_a_map_value() {
     assert_eq!(large["key0049"], 49);
 }
 
-/// `Value` keeps its 0.2 size: the map's tier tag lives in a byte that
-/// `Value`'s own tag shares.
+/// `Value` keeps its 0.2 size: 32 bytes on 64-bit targets (the map's tier tag
+/// lives in a byte that `Value`'s own tag shares) and 16 bytes on 32-bit ones
+/// (the tree tier is boxed there, so the map is three words). The library
+/// also asserts both at compile time, so a 32-bit build checks its own.
 #[test]
 fn value_keeps_its_size() {
     let word = std::mem::size_of::<usize>();
     assert!(std::mem::size_of::<Map<String, Value>>() <= 4 * word);
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<Value>(), 32);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<Value>(), 16);
+    #[cfg(target_pointer_width = "32")]
+    assert_eq!(std::mem::size_of::<Map<String, Value>>(), 12);
     assert_eq!(
         std::mem::size_of::<Option<Value>>(),
         std::mem::size_of::<Value>()
