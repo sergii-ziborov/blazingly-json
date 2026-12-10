@@ -333,7 +333,7 @@ fn an_object_that_looks_like_the_token_is_read_as_it_always_was() {
         let Value::Object(object) = &value else {
             panic!("{json} should be an object, found {value:?}");
         };
-        assert!(!object.is_empty(), "{json}");
+        assert_ne!(object.len(), 0, "{json}");
     }
 
     // JSON escapes are decoded before the text is looked at.
