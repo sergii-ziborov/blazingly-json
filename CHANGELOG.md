@@ -1,5 +1,92 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+`Map`, the object type of `Value`, is now this crate's own map instead of a
+wrapper around `BTreeMap`. Iteration order does not change: keys come out
+sorted by their bytes in every map, as in 0.2 and as in `serde_json` without
+`preserve_order`.
+
+- **Vector tier.** The entries sit in one `Vec`, sorted by key, and the text
+  of every key sits in one shared `String`: a key is never its own
+  allocation. Each entry caches the first bytes of its key as one machine
+  word, so most comparisons are one integer comparison. A lookup scans in
+  order up to 64 entries and binary-searches above that.
+- **Parsed objects stay in the vector tier at any size.** `from_str`,
+  `from_slice`, `from_reader`, `Value::deserialize`, `Document::to_value`
+  and `collect()` append the entries, then sort once and keep the last value
+  of a repeated key. `Document::to_value` sizes both buffers exactly from the
+  tape.
+- **Tree tier.** A map grown by `insert` moves to a `BTreeMap<String, Value>`
+  past 64 entries, and back to the vector tier when removals bring it to 32
+  or fewer. A parsed map with more than 64 entries moves to the tree, once,
+  on its first insert of a new key, removal of a present key, or `entry()`;
+  reads and in-place value changes never move it.
+- **No new cost elsewhere:** no `unsafe`, no new dependency. `Value` stays
+  32 bytes on 64-bit targets and 16 bytes on 32-bit ones (the tree tier is
+  boxed there so that `Map` stays three words).
+
+Measured against 0.2.1 in one LTO binary, pinned to one core at High
+priority, the order of the two versions rotated, 5 runs of 21 samples on a
+busy machine, then 3 more runs on a second core. Each figure is the median
+of the per-run ratios; a range covers both cores.
+
+| Workload | 0.3.0 vs 0.2.1 |
+|---|---|
+| Parse to `Value` (`from_str`), objects of 12 to 10,000 keys, records | 1.12x to 1.42x faster |
+| `Document::to_value`, same inputs | 1.27x to 1.55x faster |
+| `get`, objects of 5 to 64 keys | 1.02x to 1.8x faster |
+| `get`, 10,000 keys | 1.45x to 1.58x faster |
+| `to_string` / `to_vec` | 1.02x to 1.7x faster |
+| `json!` | 1.15x faster |
+| Repeated insert and remove, 8 keys | 0.97x to 1.04x (noisy: 0.92x to 1.10x) |
+| Repeated insert and remove, 20 to 64 keys | 1.2x to 1.27x faster |
+| Repeated insert and remove, 1,000 to 300,000 keys | 0.96x to 0.99x (1% to 4% slower) |
+| Build by `insert`, 8 keys | 0.89x to 0.91x (about 10% slower) |
+| Build by `insert`, 20 to 300,000 keys | 0.95x to 1.03x |
+| Memory a parsed `Value` holds | 5% to 64% less (36% less for a 10,000-key object) |
+| Peak memory while parsing a 10,000-key object | 4% more (the entries are sorted after the parse) |
+| Allocations per parse | 39% to 78% fewer |
+| Memory a small `json!` object holds | 10% more (the first insert reserves room for 12 entries) |
+
+Building a small map by `insert` is slower because `insert` takes the key as
+a `String` and copies its text into the shared buffer, so the caller's
+allocation is freed at once; 0.2 kept it.
+
+### Breaking changes
+
+- **No more `Deref` / `DerefMut` to `BTreeMap<String, Value>`.** The methods
+  that came only through it are gone: `range`, `range_mut`,
+  `first_key_value`, `last_key_value`, `first_entry`, `last_entry`,
+  `pop_first`, `pop_last`, `split_off`, `extract_if` and the rest. Use
+  `iter()`, or convert with `BTreeMap::from(map)`.
+- **New iterator and entry types.** They live in the new public `map`
+  module: `map::{Iter, IterMut, IntoIter, Keys, Values, ValuesMut,
+  IntoValues, Entry, OccupiedEntry, VacantEntry}`. They are no longer the
+  `std::collections::btree_map` types. The methods are the same:
+  `or_insert`, `or_insert_with`, `or_default`, `and_modify`, `key`, `get`,
+  `get_mut`, `into_mut`, `insert`, `remove` and `remove_entry`. A
+  `VacantEntry` also has `into_key`.
+- **Keys are `&str`, not `&String`.** This covers `iter`, `iter_mut`,
+  `keys`, the closure of `retain`, `get_key_value` and `Entry::key`.
+- **`Map` works only as `Map<String, Value>`,** which is also its default:
+  `Map` alone means it. The generic `impl<K, V>` blocks are gone.
+- **Lookups also need `Q: AsRef<str>`.** This applies to `get`, `get_mut`,
+  `get_key_value`, `contains_key`, `remove`, `remove_entry` and `Index`.
+  `str` and `String` work as before.
+- **`into_iter()`, `remove_entry` and `BTreeMap::from(map)` allocate one
+  `String` per key** for a map in the vector tier, because its keys are not
+  separate `String`s.
+- **The first change to a parsed map of more than 64 entries costs one
+  O(n) move to the tree** (one bulk build); later changes cost what a
+  `BTreeMap` change costs.
+
+### Added
+
+- `Map::with_capacity`, `Map::into_values`, and `IndexMut` on `Map`
+  (`map["key"] = value`). `Index`, `contains_key`, `get_key_value`, `remove_entry`, `append`,
+  `retain`, `values_mut`, `iter_mut` and `clear` are now methods of `Map`
+  itself; before, they were reached through `Deref`.
 ## 0.2.1 (unreleased)
 
 Big integers are a real feature: an integer outside `i64`/`u64` is read and

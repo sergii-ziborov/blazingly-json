@@ -403,6 +403,12 @@ if let Some((method, limit)) = recognized {
   but not `Copy` since 0.2.0, and has `as_u128`/`as_i128`, `from_i128`,
   `from_u128`, `as_str` and `FromStr` (one JSON number, no surrounding
   whitespace); an integer of any size is kept exactly (see Big integers);
+- `Map` (module `map`): iterates, serializes and prints in key order, as
+  `serde_json`'s default map does, with the `serde_json` method set (`get`,
+  `insert`, `remove`, `entry`, `retain`, iterators, `Index`, ...). A parsed
+  object is one sorted vector plus one buffer of key text, so its keys are
+  not allocated one by one; a map that grows by `insert` past 64 entries,
+  or a large parsed one that is then changed, moves to a `BTreeMap`;
 - `Decimal`: an exact 38-digit decimal for money, read from a JSON number
   without an `f64`, with checked arithmetic and explicit rounding (see Exact
   decimals for money); `Number`, `Value` and `DocValue` have `as_decimal`;
