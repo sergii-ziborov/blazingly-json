@@ -6,20 +6,24 @@
 //!
 //! It is stored in one of two tiers, invisible through the API:
 //!
-//! * the vector tier: one `Vec` of entries sorted by key, plus one `String`
-//!   holding the text of every key. Parsing an object costs two allocations,
-//!   however many keys it has, and a lookup walks contiguous memory, comparing
-//!   the first bytes of each key as one machine word (a binary search above 64
-//!   entries). Every parsed or collected map starts here, whatever its size,
-//!   and so does a map grown by `insert` up to 64 entries.
+//! * the vector tier: one `Vec` of entries sorted by key. A key that is given
+//!   as a `String` (to `insert`, `collect`) stays that `String`; the keys of a
+//!   parsed object are all copied into one shared `String`, so parsing an
+//!   object costs two allocations, however many keys it has. A lookup walks
+//!   contiguous memory, comparing the first bytes of each key, after the head
+//!   all keys share, as one machine word (a binary search above 64 entries).
+//!   Every parsed map starts here, whatever its size, and so does a map grown
+//!   by `insert` or `collect` up to 64 entries.
 //! * the tree tier: a `BTreeMap<String, Value>`, with `O(log n)` inserts and
 //!   removals at any size, as in 0.2.
 //!
 //! A map in the vector tier moves to the tree when it would change shape
-//! there with more than 64 entries: an insert of a new key past 64, or a
-//! `remove` or `entry` on a parsed map of more than 64 entries. That one move
-//! is `O(n)`; every later change is `O(log n)`. A tree that removals bring to
-//! 32 entries or fewer moves back to the vector tier.
+//! there with more than 64 entries: an insert of a new key past 64, or, on a
+//! parsed map of more than 64 entries, the ninth insert or `remove` of a key
+//! (the first eight are done in place; a value is always changed in place).
+//! That one move is `O(n)`; every later change is `O(log n)`. A tree that
+//! removals bring to 32 entries or fewer moves back to the vector tier. A
+//! `collect` of more than 64 pairs starts in the tree.
 use alloc::collections::{btree_map, BTreeMap};
 use core::borrow::Borrow;
 use core::fmt;
@@ -47,8 +51,10 @@ use small::Small;
 /// Most entries the small tier holds; one more moves the map to the large tier.
 ///
 /// Measured against 32 and 48: at 64 the small tier still beats the tree on
-/// lookups and on insert/remove, and objects of 33 to 64 keys (common in
-/// API payloads) parse without a key allocation each.
+/// lookups and on insert/remove (the lookup figures are for keys that differ
+/// in their first bytes after the shared head, or are found by binary search
+/// among those that do not), and objects of 33 to 64 keys (common in API
+/// payloads) parse without a key allocation each.
 pub(crate) const SMALL_MAX: usize = 64;
 /// [`SMALL_MAX`], for tests.
 #[doc(hidden)]
@@ -129,6 +135,15 @@ impl Map {
         Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
     }
 
+    /// An empty map with room for `capacity` entries, for keys that arrive as
+    /// `String`s (which the map keeps as they are, so it reserves no key text).
+    pub(crate) fn with_entries(capacity: usize) -> Self {
+        Self::from_repr(Repr::Small(Small::with_capacity(
+            capacity.min(SMALL_MAX),
+            0,
+        )))
+    }
+
     const fn from_repr(repr: Repr) -> Self {
         Self {
             repr,
@@ -160,11 +175,7 @@ impl Map {
         if pairs.len() > SMALL_MAX {
             return Self::from_repr(Repr::Large(tree(pairs.into_iter().collect())));
         }
-        let key_bytes: usize = pairs.iter().map(|(key, _)| key.len()).sum();
-        if !small::fits(0, key_bytes) {
-            return Self::from_repr(Repr::Large(tree(pairs.into_iter().collect())));
-        }
-        let mut small = Small::from_pairs(pairs, key_bytes);
+        let mut small = Small::from_pairs(pairs);
         small.finish_parse();
         Self::from_small(small)
     }
@@ -252,8 +263,8 @@ impl Map {
             Repr::Large(large) => large.insert(key, value),
             Repr::Small(small) => match small.search(key.as_bytes()) {
                 Ok(index) => Some(mem::replace(small.value_mut(index), value)),
-                Err(index) if small.has_room(key.len()) => {
-                    small.insert_at(index, &key, value);
+                Err(index) if small.has_room_owned() => {
+                    small.insert_owned_at(index, key, value);
                     None
                 }
                 Err(_) => self.large_mut().insert(key, value),
@@ -284,7 +295,19 @@ impl Map {
 
     /// Inserts a key the small tier does not have at `index`, growing into the
     /// large tier when it is full.
-    fn insert_new(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
+    fn insert_new(&mut self, index: usize, key: String, value: Value) -> &mut Value {
+        if !matches!(&self.repr, Repr::Small(small) if small.has_room_owned()) {
+            return self.large_mut().entry(key).or_insert(value);
+        }
+        match &mut self.repr {
+            Repr::Small(small) => small.insert_owned_at(index, key, value),
+            Repr::Large(large) => large.entry(key).or_insert(value),
+        }
+    }
+
+    /// [`Map::insert_new`] for a key given as text, which the small tier
+    /// copies into its key text.
+    fn insert_new_str(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
         if !matches!(&self.repr, Repr::Small(small) if small.has_room(key.len())) {
             return self.large_mut().entry(key.to_owned()).or_insert(value);
         }
@@ -304,7 +327,7 @@ impl Map {
         };
         match found {
             Some(Ok(index)) => self.small_value_mut(index),
-            Some(Err(index)) => self.insert_new(index, key, Value::Null),
+            Some(Err(index)) => self.insert_new_str(index, key, Value::Null),
             None => self.large_mut().entry(key.to_owned()).or_default(),
         }
     }
@@ -517,17 +540,10 @@ impl Map {
 
 /// The small tier holding `map`, or `map` back if it does not fit there.
 fn small_from_sorted(map: BTreeMap<String, Value>) -> Result<Small, BTreeMap<String, Value>> {
-    let key_bytes: usize = map.keys().map(String::len).sum();
-    if map.len() > SMALL_MAX || !small::fits(0, key_bytes) {
+    if map.len() > SMALL_MAX {
         return Err(map);
     }
-    let mut small = Small::with_capacity(map.len(), key_bytes);
-    for (key, value) in map {
-        // Cannot fail: the total was checked above.
-        let _ = small.push_unsorted(&key, value);
-    }
-    small.refresh_common();
-    Ok(small)
+    Ok(Small::from_sorted(map))
 }
 
 impl Default for Map {
@@ -705,6 +721,17 @@ impl<'de> Deserialize<'de> for Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot is a prefix word, a key (a range or an owned string, sharing the
+    /// string's niche) and a value: 64 bytes on 64-bit targets, 32 on 32-bit.
+    #[test]
+    fn slot_size() {
+        let word = mem::size_of::<usize>();
+        assert_eq!(
+            mem::size_of::<small::Slot>(),
+            2 * mem::size_of::<Value>().max(4 * word)
+        );
+    }
 
     #[test]
     fn sort_dedup_keeps_last_value() {

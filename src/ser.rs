@@ -1546,7 +1546,7 @@ impl ser::Serializer for ValueSerializer {
     }
 
     fn serialize_map(self, length: Option<usize>) -> Result<ValueCompound> {
-        Ok(ValueCompound::object(None, length.unwrap_or(0)))
+        Ok(ValueCompound::object(None, length.unwrap_or(0), false))
     }
 
     fn serialize_struct(self, name: &'static str, length: usize) -> Result<ValueCompound> {
@@ -1556,7 +1556,7 @@ impl ser::Serializer for ValueSerializer {
         if name == crate::number::NUMBER_TOKEN {
             return Ok(ValueCompound::raw(ValueCompoundKind::Number(None)));
         }
-        Ok(ValueCompound::object(None, length))
+        Ok(ValueCompound::object(None, length, true))
     }
 
     fn serialize_struct_variant(
@@ -1566,7 +1566,11 @@ impl ser::Serializer for ValueSerializer {
         variant: &'static str,
         length: usize,
     ) -> Result<ValueCompound> {
-        Ok(ValueCompound::object(Some(variant.to_owned()), length))
+        Ok(ValueCompound::object(
+            Some(variant.to_owned()),
+            length,
+            true,
+        ))
     }
 
     fn collect_str<T: fmt::Display + ?Sized>(self, value: &T) -> Result<Value> {
@@ -1610,9 +1614,17 @@ impl ValueCompound {
         }
     }
 
-    fn object(variant: Option<String>, length: usize) -> Self {
+    /// An object of about `length` entries; `fields` if its keys are field
+    /// names given as text (a struct), which the map copies into its key text,
+    /// else `String`s (a map), which it keeps as they are.
+    fn object(variant: Option<String>, length: usize, fields: bool) -> Self {
+        let map = if fields {
+            Map::with_capacity(length)
+        } else {
+            Map::with_entries(length)
+        };
         Self {
-            kind: ValueCompoundKind::Object(Map::with_capacity(length)),
+            kind: ValueCompoundKind::Object(map),
             pending_key: None,
             variant,
         }

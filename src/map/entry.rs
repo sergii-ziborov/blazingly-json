@@ -123,7 +123,7 @@ impl<'a> VacantEntry<'a> {
     #[allow(clippy::must_use_candidate)]
     pub fn insert(self, value: Value) -> &'a mut Value {
         match self.0 {
-            VacantRepr::Small { map, key, index } => map.insert_new(index, &key, value),
+            VacantRepr::Small { map, key, index } => map.insert_new(index, key, value),
             VacantRepr::Large(entry) => entry.insert(value),
         }
     }

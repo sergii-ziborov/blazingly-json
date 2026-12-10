@@ -3,7 +3,7 @@ use alloc::collections::btree_map;
 use core::iter::FusedIterator;
 use core::slice;
 
-use super::small::{key_str, Slot};
+use super::small::{key_of, key_str, span_str, Key, Slot};
 use super::Repr;
 use crate::prelude::*;
 use crate::Value;
@@ -106,7 +106,7 @@ impl<'a> Iterator for IterMut<'a> {
                 let keys: &'a str = keys;
                 entries
                     .next()
-                    .map(|slot| (key_str(keys, slot), &mut slot.value))
+                    .map(|slot| (key_of(keys, &slot.key), &mut slot.value))
             }
             IterMutRepr::Large(entries) => entries.next().map(|(key, value)| (key.as_str(), value)),
         }
@@ -129,7 +129,7 @@ impl DoubleEndedIterator for IterMut<'_> {
                 let keys: &str = keys;
                 entries
                     .next_back()
-                    .map(|slot| (key_str(keys, slot), &mut slot.value))
+                    .map(|slot| (key_of(keys, &slot.key), &mut slot.value))
             }
             IterMutRepr::Large(entries) => entries
                 .next_back()
@@ -173,7 +173,13 @@ impl IntoIter {
         match &mut self.0 {
             IntoIterRepr::Small(keys, entries) => {
                 let slot = entries.next()?;
-                Some((TransientKey::Borrowed(key_str(keys, &slot)), slot.value))
+                Some(match slot.key {
+                    Key::Owned(key) => (TransientKey::Owned(key), slot.value),
+                    Key::Span { start, len } => (
+                        TransientKey::Borrowed(span_str(keys, start, len)),
+                        slot.value,
+                    ),
+                })
             }
             IntoIterRepr::Large(entries) => {
                 let (key, value) = entries.next()?;
@@ -189,9 +195,7 @@ impl Iterator for IntoIter {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.0 {
-            IntoIterRepr::Small(keys, entries) => entries
-                .next()
-                .map(|slot| (key_str(keys, &slot).to_owned(), slot.value)),
+            IntoIterRepr::Small(keys, entries) => entries.next().map(|slot| slot.into_pair(keys)),
             IntoIterRepr::Large(entries) => entries.next(),
         }
     }
@@ -209,9 +213,9 @@ impl DoubleEndedIterator for IntoIter {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         match &mut self.0 {
-            IntoIterRepr::Small(keys, entries) => entries
-                .next_back()
-                .map(|slot| (key_str(keys, &slot).to_owned(), slot.value)),
+            IntoIterRepr::Small(keys, entries) => {
+                entries.next_back().map(|slot| slot.into_pair(keys))
+            }
             IntoIterRepr::Large(entries) => entries.next_back(),
         }
     }

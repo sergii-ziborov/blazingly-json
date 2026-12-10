@@ -1,24 +1,30 @@
-//! The vector tier: the entries in one `Vec`, sorted by key bytes, with every
-//! key's text in one shared `String`. Inserts keep it to
-//! [`SMALL_MAX`](super::SMALL_MAX) entries; a parse may make it any size.
+//! The vector tier: the entries in one `Vec`, sorted by key bytes. Inserts
+//! keep it to [`SMALL_MAX`](super::SMALL_MAX) entries; a parse may make it any
+//! size.
 //!
-//! Slot 0 is a header whose value is a `Value::String` holding the text of all
-//! keys back to back. Every other slot is one entry: its key is
-//! `keys[start..start + len]`, `prefix` caches the key's first bytes as one
-//! big-endian machine word (8 bytes on 64-bit targets, 4 on 32-bit), and
-//! `value` is the entry's value. A key is therefore never
-//! its own allocation, and reading it back as `&str` is a slice of a `String`
-//! (two char-boundary checks), not a UTF-8 validation. Keys that differ in
-//! their first bytes compare as one integer comparison of the cached prefixes;
-//! keys that share them (`customer_id`, `customer_name`) are found by
-//! binary search inside the run of equal prefixes, comparing the bytes after
-//! the prefix.
+//! Slot 0 is a header whose value is a `Value::String` holding the text of the
+//! keys that were copied in (a parse appends every key it reads, so a parsed
+//! object costs two allocations, however many keys it has). Every other slot is
+//! one entry: its [`Key`] is either a range of that text or an owned `String`
+//! (a key given to `insert` or `collect` moves in as it is, with no copy and
+//! no free), `prefix` caches a few bytes of the key as one big-endian machine
+//! word (8 bytes on 64-bit targets, 4 on 32-bit), and `value` is the entry's
+//! value. Reading a key back as `&str` is a slice of a `String` (two
+//! char-boundary checks) or the owned `String` itself, never a UTF-8
+//! validation.
 //!
-//! The header's `start` counts the bytes of key text left behind by removed
-//! entries; the text is rewritten once they outweigh the live keys. The
-//! header's `prefix` is the number of changes in place that a parsed map of
-//! more than [`SMALL_MAX`](super::SMALL_MAX) entries may still make before it
-//! moves to the tree (see [`BIG_CHANGES`]).
+//! The prefix is of the key after the head that every key of the map has in
+//! common (`customer_` for `customer_id`, `customer_name`), so keys that share
+//! their first bytes still differ in their prefixes. Keys that differ there
+//! compare as one integer comparison; the few that do not are found by binary
+//! search inside the run of equal prefixes, comparing the bytes after them.
+//!
+//! The header's key is `Span { start, len }` with a meaning of its own: `start`
+//! counts the bytes of key text left behind by removed entries (the text is
+//! rewritten once they outweigh the live keys) and `len` is the length of the
+//! common head. The header's `prefix` is the number of changes in place that a
+//! parsed map of more than [`SMALL_MAX`](super::SMALL_MAX) entries may still
+//! make before it moves to the tree (see [`BIG_CHANGES`]).
 //!
 //! An empty map has no header and no allocation.
 use alloc::collections::BTreeMap;
@@ -53,15 +59,26 @@ const COMPACT_MIN: usize = 256;
 /// move to the tree; a map that keeps changing pays for the tree once.
 const BIG_CHANGES: usize = 8;
 
+/// A parse doubles the slots up to this many, then grows them by half.
+const GROW_BIG: usize = 1024;
+
 /// A key text of at least this many bytes is shrunk to fit after a parse
 /// when a quarter of it is spare (a parse grows it by doubling).
 const TRIM_TEXT_MIN: usize = 1024;
 
+/// The key of an entry.
+#[derive(Clone)]
+pub(super) enum Key {
+    /// `keys[start..start + len]` of the header's text.
+    Span { start: u32, len: u32 },
+    /// A key that was given as a `String` and is kept as it is.
+    Owned(String),
+}
+
 #[derive(Clone)]
 pub(super) struct Slot {
     prefix: usize,
-    start: u32,
-    len: u32,
+    pub(super) key: Key,
     pub(super) value: Value,
 }
 
@@ -70,19 +87,82 @@ pub(super) struct Small {
     slots: Vec<Slot>,
 }
 
-/// The key of `slot` in `keys`.
-#[inline]
-pub(super) fn key_str<'k>(keys: &'k str, slot: &Slot) -> &'k str {
-    let start = slot.start as usize;
-    keys.get(start..start + slot.len as usize)
-        .unwrap_or_default()
+impl Slot {
+    /// The header: `text` holds the keys that are ranges.
+    fn header(text: String) -> Self {
+        Self {
+            prefix: 0,
+            key: Key::Span { start: 0, len: 0 },
+            value: Value::String(text),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.key {
+            Key::Span { len, .. } => *len as usize,
+            Key::Owned(key) => key.len(),
+        }
+    }
+
+    /// The header's bytes of garbage key text.
+    #[inline]
+    fn garbage(&self) -> u32 {
+        match &self.key {
+            Key::Span { start, .. } => *start,
+            Key::Owned(_) => 0,
+        }
+    }
+
+    /// The header's length of the head every key shares.
+    #[inline]
+    fn common(&self) -> u32 {
+        match &self.key {
+            Key::Span { len, .. } => *len,
+            Key::Owned(_) => 0,
+        }
+    }
+
+    /// The entry as an owned key and its value; `keys` is the header's text.
+    pub(super) fn into_pair(self, keys: &str) -> (String, Value) {
+        let key = match self.key {
+            Key::Owned(key) => key,
+            Key::Span { start, len } => span_str(keys, start, len).to_owned(),
+        };
+        (key, self.value)
+    }
 }
 
 #[inline]
-fn key_bytes<'k>(keys: &'k [u8], slot: &Slot) -> &'k [u8] {
-    let start = slot.start as usize;
-    keys.get(start..start + slot.len as usize)
-        .unwrap_or_default()
+pub(super) fn span_str(keys: &str, start: u32, len: u32) -> &str {
+    let start = start as usize;
+    keys.get(start..start + len as usize).unwrap_or_default()
+}
+
+/// The text of `key`, a range of `keys` or an owned string.
+#[inline]
+pub(super) fn key_of<'k>(keys: &'k str, key: &'k Key) -> &'k str {
+    match key {
+        Key::Span { start, len } => span_str(keys, *start, *len),
+        Key::Owned(key) => key,
+    }
+}
+
+/// The key of `slot` in `keys`.
+#[inline]
+pub(super) fn key_str<'k>(keys: &'k str, slot: &'k Slot) -> &'k str {
+    key_of(keys, &slot.key)
+}
+
+#[inline]
+fn key_bytes<'k>(keys: &'k [u8], slot: &'k Slot) -> &'k [u8] {
+    match &slot.key {
+        Key::Span { start, len } => {
+            let start = *start as usize;
+            keys.get(start..start + *len as usize).unwrap_or_default()
+        }
+        Key::Owned(key) => key.as_bytes(),
+    }
 }
 
 /// Bytes in a key prefix: one machine word, so that comparing two prefixes
@@ -108,11 +188,7 @@ fn prefix(key: &[u8]) -> usize {
 /// The prefix of the key of `slot` after its first `common` bytes.
 #[inline]
 fn skip_prefix(keys: &[u8], slot: &Slot, common: usize) -> usize {
-    prefix_at(
-        keys,
-        slot.start as usize + common,
-        (slot.len as usize).saturating_sub(common),
-    )
+    prefix(key_bytes(keys, slot).get(common..).unwrap_or_default())
 }
 
 /// [`prefix`] of `keys[start..start + len]`, read as one word when the text
@@ -158,7 +234,7 @@ fn common_len(a: &[u8], b: &[u8]) -> usize {
 /// [`WORD`] bytes after the head, so only the bytes after those are compared.
 #[inline]
 fn tie(keys: &[u8], slot: &Slot, key: &[u8], common: usize) -> Ordering {
-    let tail = (slot.len as usize).saturating_sub(common);
+    let tail = slot.len().saturating_sub(common);
     let key_tail = key.len().saturating_sub(common);
     if tail <= WORD || key_tail <= WORD {
         tail.cmp(&key_tail)
@@ -223,6 +299,7 @@ fn find(
     }
     Err(entries.len())
 }
+
 #[inline]
 fn header_keys(header: &Slot) -> &str {
     match &header.value {
@@ -252,12 +329,7 @@ pub(super) const fn fits(_text_len: usize, _key_len: usize) -> bool {
 }
 
 fn header(key_bytes: usize) -> Slot {
-    Slot {
-        prefix: 0,
-        start: 0,
-        len: 0,
-        value: Value::String(String::with_capacity(key_bytes)),
-    }
+    Slot::header(String::with_capacity(key_bytes))
 }
 
 impl Small {
@@ -299,13 +371,20 @@ impl Small {
         }
     }
 
-    /// The key text mutably, and the entries; creates the header, with
-    /// `first` as the room to make, if there is none.
-    fn text_mut(&mut self, first: (usize, usize)) -> (&mut String, &mut [Slot]) {
+    /// Makes the header if there is none, with room for `first.0` slots and
+    /// `first.1` bytes of key text.
+    #[inline]
+    fn ensure_header(&mut self, first: (usize, usize)) {
         if self.slots.is_empty() {
             self.slots.reserve_exact(first.0);
             self.slots.push(header(first.1));
         }
+    }
+
+    /// The key text mutably, and the entries; creates the header, with
+    /// `first` as the room to make, if there is none.
+    fn text_mut(&mut self, first: (usize, usize)) -> (&mut String, &mut [Slot]) {
+        self.ensure_header(first);
         let (header, entries) = self
             .slots
             .split_first_mut()
@@ -335,7 +414,9 @@ impl Small {
     /// prefixes skip: the header's `len`.
     #[inline]
     fn common(&self) -> usize {
-        self.slots.first().map_or(0, |header| header.len as usize)
+        self.slots
+            .first()
+            .map_or(0, |header| header.common() as usize)
     }
 
     /// Whether `key` starts with the first `common` bytes of the first key.
@@ -402,13 +483,19 @@ impl Small {
         }
     }
 
-    /// Whether a new key of `key_len` bytes can be added without leaving the
-    /// small tier: the map is below `SMALL_MAX`, or it is a parsed map that
-    /// still has changes in place to spend.
+    /// Whether another entry can be added without leaving the small tier: the
+    /// map is below `SMALL_MAX`, or it is a parsed map that still has changes
+    /// in place to spend.
+    #[inline]
+    pub(super) fn has_room_owned(&self) -> bool {
+        self.len() < super::SMALL_MAX || self.changes_left() > 0
+    }
+
+    /// [`Small::has_room_owned`], and a new key of `key_len` bytes can be
+    /// appended to the key text.
     #[inline]
     pub(super) fn has_room(&self, key_len: usize) -> bool {
-        (self.len() < super::SMALL_MAX || self.changes_left() > 0)
-            && fits(self.key_text_len(), key_len)
+        self.has_room_owned() && fits(self.key_text_len(), key_len)
     }
 
     /// Whether an entry can be removed without leaving the small tier; see
@@ -418,31 +505,23 @@ impl Small {
         self.len() <= super::SMALL_MAX || self.changes_left() > 0
     }
 
-    /// Inserts a new entry at `index` (from [`Small::search`]). The caller has
-    /// checked [`Small::has_room`].
-    #[allow(clippy::cast_possible_truncation)]
-    pub(super) fn insert_at(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
+    /// Whether the head of the keys has to be worked out again after a key
+    /// went in at `index` (from [`Small::search`]): a key between two entries
+    /// has their common head; one at an end may not, or may share more. The
+    /// head is worked out again after an insert at an end that does not start
+    /// with it, and as the map doubles (it cannot grow longer without an
+    /// insert at an end; this catches it without a comparison per insert).
+    #[inline]
+    fn needs_refresh(&self, index: usize, key: &[u8], common: usize) -> bool {
+        let len = self.len();
+        (index == 0 || index == len)
+            && ((len + 1).is_power_of_two() || (common > 0 && !self.has_head(key, common)))
+    }
+
+    /// Puts `slot` at `index` and keeps the map's bookkeeping.
+    #[inline]
+    fn place(&mut self, index: usize, slot: Slot, refresh: bool) -> &mut Value {
         let past_max = self.len() >= super::SMALL_MAX;
-        // A key between two entries has their common head; one at an end may
-        // not, or may share more. The head is worked out again after an insert
-        // at an end that does not start with it, and as the map doubles (it
-        // cannot grow longer without an insert at an end; this catches it
-        // without a comparison per insert).
-        let at_end = index == 0 || index == self.len();
-        let common = self.common();
-        let refresh = at_end
-            && ((self.len() + 1).is_power_of_two()
-                || (common > 0 && !self.has_head(key.as_bytes(), common)));
-        let (keys, _) = self.text_mut(INSERT_FIRST);
-        let start = keys.len();
-        keys.push_str(key);
-        let slot = Slot {
-            prefix: prefix(key.as_bytes().get(common..).unwrap_or_default()),
-            // `has_room` checked that the offsets fit.
-            start: start as u32,
-            len: key.len() as u32,
-            value,
-        };
         self.reserve_one();
         self.slots.insert(index + 1, slot);
         if past_max {
@@ -454,30 +533,70 @@ impl Small {
         &mut self.slots[index + 1].value
     }
 
-    /// The entries of `pairs`, in their order, each key copied into one key
-    /// text of `key_bytes` bytes (their total length, which fits `u32`
-    /// offsets). [`Small::sort_dedup`] must run before the map is used.
+    /// Inserts a new entry at `index` (from [`Small::search`]), copying `key`
+    /// into the key text. The caller has checked [`Small::has_room`].
     #[allow(clippy::cast_possible_truncation)]
-    pub(super) fn from_pairs(pairs: Vec<(String, Value)>, key_bytes: usize) -> Self {
+    pub(super) fn insert_at(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
+        let common = self.common();
+        let refresh = self.needs_refresh(index, key.as_bytes(), common);
+        let (keys, _) = self.text_mut(INSERT_FIRST);
+        let start = keys.len();
+        keys.push_str(key);
+        let slot = Slot {
+            prefix: prefix(key.as_bytes().get(common..).unwrap_or_default()),
+            // `has_room` checked that the offsets fit.
+            key: Key::Span {
+                start: start as u32,
+                len: key.len() as u32,
+            },
+            value,
+        };
+        self.place(index, slot, refresh)
+    }
+
+    /// Inserts a new entry at `index` (from [`Small::search`]), keeping `key`
+    /// as it is. The caller has checked [`Small::has_room_owned`].
+    pub(super) fn insert_owned_at(
+        &mut self,
+        index: usize,
+        key: String,
+        value: Value,
+    ) -> &mut Value {
+        let common = self.common();
+        let refresh = self.needs_refresh(index, key.as_bytes(), common);
+        self.ensure_header((INSERT_FIRST.0, 0));
+        let slot = Slot {
+            prefix: prefix(key.as_bytes().get(common..).unwrap_or_default()),
+            key: Key::Owned(key),
+            value,
+        };
+        self.place(index, slot, refresh)
+    }
+
+    /// The entries of `pairs`, in their order, each key kept as it is.
+    /// [`Small::sort_dedup`] must run before the map is used.
+    pub(super) fn from_pairs(pairs: Vec<(String, Value)>) -> Self {
         if pairs.is_empty() {
             return Self::new();
         }
-        let mut text = String::with_capacity(key_bytes);
         let mut slots = Vec::with_capacity(pairs.len() + 1);
         slots.push(header(0));
         for (key, value) in pairs {
             slots.push(Slot {
                 prefix: prefix(key.as_bytes()),
-                start: text.len() as u32,
-                len: key.len() as u32,
+                key: Key::Owned(key),
                 value,
             });
-            text.push_str(&key);
-        }
-        if let Some(first) = slots.first_mut() {
-            first.value = Value::String(text);
         }
         Self { slots }
+    }
+
+    /// The entries of a sorted map with no repeated key, keys kept as they
+    /// are.
+    pub(super) fn from_sorted(map: BTreeMap<String, Value>) -> Self {
+        let mut small = Self::from_pairs(map.into_iter().collect());
+        small.refresh_common();
+        small
     }
 
     /// Appends an entry without keeping the order; [`Small::sort_dedup`] must
@@ -505,11 +624,16 @@ impl Small {
     pub(super) fn push_span(&mut self, start: usize, len: usize, value: Value) {
         let word = prefix_at(self.parts().0.as_bytes(), start, len);
         if let Some(value) = self.replace_last(start, len, word, value) {
+            if self.slots.len() == self.slots.capacity() {
+                self.grow_parsed();
+            }
             // Offsets were checked by `fits` when the key text was appended.
             self.slots.push(Slot {
                 prefix: word,
-                start: start as u32,
-                len: len as u32,
+                key: Key::Span {
+                    start: start as u32,
+                    len: len as u32,
+                },
                 value,
             });
         }
@@ -535,7 +659,7 @@ impl Small {
         match entries.last_mut() {
             Some(last)
                 if last.prefix == word
-                    && last.len as usize == len
+                    && last.len() == len
                     && start + len == keys.len()
                     && (len <= WORD
                         || keys
@@ -548,6 +672,20 @@ impl Small {
                 None
             }
             _ => Some(value),
+        }
+    }
+
+    /// Makes room for one more entry of a parse: the slots double up to
+    /// [`GROW_BIG`] of them, then grow by half, so that the peak while parsing
+    /// a big object stays near its final size.
+    #[cold]
+    #[inline(never)]
+    fn grow_parsed(&mut self) {
+        let len = self.slots.len();
+        if len >= GROW_BIG {
+            self.slots.reserve_exact(len / 2);
+        } else {
+            self.slots.reserve(1);
         }
     }
 
@@ -570,8 +708,9 @@ impl Small {
         self.text_mut(PARSE_FIRST).0
     }
 
-    /// Removes the entry at `index`. Its key text stays behind as garbage,
-    /// counted in the header, until the garbage outweighs the live keys.
+    /// Removes the entry at `index`. Its key text, if it is a range, stays
+    /// behind as garbage, counted in the header, until the garbage outweighs
+    /// the live keys. The slot's key, if it is a range, is no longer valid.
     fn unlink(&mut self, index: usize) -> Slot {
         let past_max = self.len() > super::SMALL_MAX;
         let slot = self.slots.remove(index + 1);
@@ -580,18 +719,26 @@ impl Small {
         }
         let empty = self.slots.len() == 1;
         if let Some(header) = self.slots.first_mut() {
-            header.start = header.start.saturating_add(slot.len);
-            let garbage = header.start as usize;
+            let mut garbage = header.garbage();
+            if let Key::Span { len, .. } = slot.key {
+                garbage = garbage.saturating_add(len);
+            }
             let text = header_keys(header).len();
             if empty {
                 // The map is empty: keep the buffers, drop the text.
                 if let Value::String(keys) = &mut header.value {
                     keys.clear();
                 }
-                header.start = 0;
-                header.len = 0;
-            } else if garbage >= COMPACT_MIN && garbage > 2 * text.saturating_sub(garbage) {
-                self.compact(true);
+                header.key = Key::Span { start: 0, len: 0 };
+            } else {
+                header.key = Key::Span {
+                    start: garbage,
+                    len: header.common(),
+                };
+                let garbage = garbage as usize;
+                if garbage >= COMPACT_MIN && garbage > 2 * text.saturating_sub(garbage) {
+                    self.compact(true);
+                }
             }
         }
         slot
@@ -604,14 +751,24 @@ impl Small {
 
     /// Removes the entry at `index` and returns its key and value.
     pub(super) fn remove_entry(&mut self, index: usize) -> (String, Value) {
-        let key = self.entry(index).0.to_owned();
-        (key, self.unlink(index).value)
+        // A key that is a range of the text is copied out first: removing
+        // the entry may rewrite the text.
+        let copied = match &self.parts().1[index].key {
+            Key::Span { .. } => Some(self.entry(index).0.to_owned()),
+            Key::Owned(_) => None,
+        };
+        let slot = self.unlink(index);
+        let key = match (copied, slot.key) {
+            (Some(key), _) | (None, Key::Owned(key)) => key,
+            (None, Key::Span { .. }) => String::new(),
+        };
+        (key, slot.value)
     }
 
-    /// Rewrites the key text with only the keys of the entries, into a new
-    /// buffer: of the old capacity if `keep_capacity` (so the appends that
-    /// follow do not reallocate), else of exactly their length. One pass, no
-    /// sort and no UTF-8 check.
+    /// Rewrites the key text with only the keys of the entries that are
+    /// ranges, into a new buffer: of the old capacity if `keep_capacity` (so
+    /// the appends that follow do not reallocate), else of exactly their
+    /// length. One pass, no sort and no UTF-8 check.
     // Offsets fit in u32: the new text is no longer than the old one.
     #[allow(clippy::cast_possible_truncation)]
     fn compact(&mut self, keep_capacity: bool) {
@@ -624,16 +781,27 @@ impl Small {
         let capacity = if keep_capacity {
             keys.capacity()
         } else {
-            entries.iter().map(|slot| slot.len as usize).sum()
+            entries
+                .iter()
+                .map(|slot| match slot.key {
+                    Key::Span { len, .. } => len as usize,
+                    Key::Owned(_) => 0,
+                })
+                .sum()
         };
         let mut text = String::with_capacity(capacity);
         for slot in entries.iter_mut() {
-            let key = key_str(keys, slot);
-            slot.start = text.len() as u32;
-            text.push_str(key);
+            if let Key::Span { start, len } = &mut slot.key {
+                let key = span_str(keys, *start, *len);
+                *start = text.len() as u32;
+                text.push_str(key);
+            }
         }
         *keys = text;
-        header.start = 0;
+        header.key = Key::Span {
+            start: 0,
+            len: header.common(),
+        };
     }
 
     /// Sorts the entries by key and drops repeated keys: of a repeated key the
@@ -651,7 +819,7 @@ impl Small {
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
         };
-        let common = header.len as usize;
+        let common = header.common() as usize;
         let keys = header_keys(header).as_bytes();
         let count = entries.len();
         // Of two equal keys the one pushed first sorts first.
@@ -771,7 +939,10 @@ impl Small {
                 return;
             }
         }
-        header.len = common as u32;
+        header.key = Key::Span {
+            start: header.garbage(),
+            len: common as u32,
+        };
         for slot in entries.iter_mut() {
             slot.prefix = skip_prefix(keys, slot, common);
         }
@@ -796,8 +967,11 @@ impl Small {
             }
             _ => 0,
         };
-        if common as u32 != header.len {
-            header.len = common as u32;
+        if common as u32 != header.common() {
+            header.key = Key::Span {
+                start: header.garbage(),
+                len: common as u32,
+            };
             for slot in entries.iter_mut() {
                 slot.prefix = skip_prefix(keys, slot, common);
             }
@@ -823,8 +997,11 @@ impl Small {
     /// doubles the slots, so a finished object would otherwise hold up to
     /// half again its size. The same for a big key text.
     pub(super) fn trim(&mut self) {
-        let spare = self.slots.capacity() - self.slots.len();
-        if spare >= 4 && spare * 4 >= self.slots.capacity() {
+        let capacity = self.slots.capacity();
+        let spare = capacity - self.slots.len();
+        // A big vector is worth a reallocation for a sixteenth of it.
+        if spare >= 4 && (spare * 4 >= capacity || (capacity >= GROW_BIG && spare * 16 >= capacity))
+        {
             self.slots.shrink_to_fit();
         }
         if let Some(Value::String(keys)) = self.slots.first_mut().map(|header| &mut header.value) {
@@ -834,6 +1011,7 @@ impl Small {
             }
         }
     }
+
     /// Whether the entries are sorted with no repeated key.
     #[cfg(test)]
     pub(super) fn is_strictly_sorted(&self) -> bool {
@@ -858,7 +1036,7 @@ impl Small {
         let mut kept = 0;
         for index in 0..entries.len() {
             let slot = &mut entries[index];
-            if keep(key_str(keys, slot), &mut slot.value) {
+            if keep(key_of(keys, &slot.key), &mut slot.value) {
                 entries.swap(kept, index);
                 kept += 1;
             }
@@ -867,7 +1045,9 @@ impl Small {
             self.slots.truncate(kept + 1);
             self.compact(true);
             if kept == 0 {
-                self.slots[0].len = 0;
+                if let Some(header) = self.slots.first_mut() {
+                    header.key = Key::Span { start: 0, len: 0 };
+                }
             }
         }
     }
@@ -892,7 +1072,7 @@ impl Small {
     /// The entries as owned `(key, value)` pairs, in slot order.
     pub(super) fn into_pairs(self) -> impl Iterator<Item = (String, Value)> {
         let (keys, slots) = self.into_parts();
-        slots.map(move |slot| (key_str(&keys, &slot).to_owned(), slot.value))
+        slots.map(move |slot| slot.into_pair(&keys))
     }
 
     /// Splits into the key text and the entry slots.
