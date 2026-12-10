@@ -207,9 +207,7 @@ impl Map {
         Q: ?Sized + Ord + AsRef<str>,
     {
         match &self.repr {
-            Repr::Small(small) => small
-                .index_of(key.as_ref().as_bytes())
-                .map(|index| small.entry(index).1),
+            Repr::Small(small) => small.get(key.as_ref().as_bytes()).map(|entry| entry.1),
             Repr::Large(large) => large.get(key),
         }
     }
@@ -238,9 +236,7 @@ impl Map {
         Q: ?Sized + Ord + AsRef<str>,
     {
         match &self.repr {
-            Repr::Small(small) => small
-                .index_of(key.as_ref().as_bytes())
-                .map(|index| small.entry(index)),
+            Repr::Small(small) => small.get(key.as_ref().as_bytes()),
             Repr::Large(large) => large
                 .get_key_value(key)
                 .map(|(key, value)| (key.as_str(), value)),
@@ -261,7 +257,7 @@ impl Map {
     pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
         match &mut self.repr {
             Repr::Large(large) => large.insert(key, value),
-            Repr::Small(small) => match small.search(key.as_bytes()) {
+            Repr::Small(small) => match small.search_insert(key.as_bytes()) {
                 Ok(index) => Some(mem::replace(small.value_mut(index), value)),
                 Err(index) if small.has_room_owned() => {
                     small.insert_owned_at(index, key, value);
@@ -280,7 +276,7 @@ impl Map {
             Repr::Large(large) => {
                 large.insert(key.to_owned(), value);
             }
-            Repr::Small(small) => match small.search(key.as_bytes()) {
+            Repr::Small(small) => match small.search_insert(key.as_bytes()) {
                 Ok(index) => *small.value_mut(index) = value,
                 Err(index) => {
                     if small.has_room(key.len()) {
@@ -321,8 +317,8 @@ impl Map {
     /// `value[key] = x` needs. A key that is there costs one search and no
     /// allocation; a new key is copied into the small tier as text.
     pub(crate) fn get_or_insert_null(&mut self, key: &str) -> &mut Value {
-        let found = match &self.repr {
-            Repr::Small(small) => Some(small.search(key.as_bytes())),
+        let found = match &mut self.repr {
+            Repr::Small(small) => Some(small.search_insert(key.as_bytes())),
             Repr::Large(_) => None,
         };
         match found {
@@ -461,8 +457,8 @@ impl Map {
     /// The entry of `key`, for in-place insertion or update.
     pub fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_> {
         let key = key.into();
-        let found = match &self.repr {
-            Repr::Small(small) => Some(small.search(key.as_bytes())),
+        let found = match &mut self.repr {
+            Repr::Small(small) => Some(small.search_insert(key.as_bytes())),
             Repr::Large(_) => None,
         };
         match found {

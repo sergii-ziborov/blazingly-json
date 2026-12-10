@@ -178,9 +178,22 @@ fn prefix(key: &[u8]) -> usize {
     if let Some(head) = key.first_chunk::<WORD>() {
         return usize::from_be_bytes(*head);
     }
+    // Fewer than WORD bytes: copy 4, 2 and 1 of them as the length allows
+    // (constant sizes, so no call to `memcpy` for a length that varies).
     let mut word = [0u8; WORD];
-    for (to, from) in word.iter_mut().zip(key) {
-        *to = *from;
+    let mut at = 0;
+    if WORD > 4 {
+        if let Some(four) = key.first_chunk::<4>() {
+            word[..4].copy_from_slice(four);
+            at = 4;
+        }
+    }
+    if let Some(two) = key.get(at..).and_then(<[u8]>::first_chunk::<2>) {
+        word[at..at + 2].copy_from_slice(two);
+        at += 2;
+    }
+    if let Some(&one) = key.get(at) {
+        word[at] = one;
     }
     usize::from_be_bytes(word)
 }
@@ -300,6 +313,49 @@ fn find(
     Err(entries.len())
 }
 
+/// Whether `key` starts with the first `common` (at least 1) bytes of `first`,
+/// a key of the map. Up to [`WORD`] bytes this is one comparison of prefix
+/// words, with no call to compare slices.
+#[inline]
+fn shares_head(first: &[u8], key: &[u8], common: usize) -> bool {
+    if key.len() < common {
+        return false;
+    }
+    if common <= WORD {
+        (prefix(first) ^ prefix(key)) >> (8 * (WORD - common)) == 0
+    } else {
+        first.get(..common) == key.get(..common)
+    }
+}
+
+/// `Ok(index)` of `key` among `entries` (whose keys all start with `common`
+/// bytes in common, in `keys`), or `Err(index)` where it would be inserted;
+/// and whether `key` starts with that head (if not, it goes before all the
+/// entries or after them).
+#[inline]
+fn probe(keys: &[u8], entries: &[Slot], common: usize, key: &[u8]) -> (Result<usize, usize>, bool) {
+    if common == 0 {
+        return (find(keys, entries, key, prefix(key), 0), true);
+    }
+    let Some(first) = entries.first() else {
+        return (Err(0), true);
+    };
+    let head = key_bytes(keys, first);
+    if shares_head(head, key, common) {
+        let word = prefix(key.get(common..).unwrap_or_default());
+        (find(keys, entries, key, word, common), true)
+    } else if key < head.get(..common).unwrap_or_default() {
+        (Err(0), false)
+    } else {
+        (Err(entries.len()), false)
+    }
+}
+
+/// [`probe`] without the head.
+#[inline]
+fn search_in(keys: &[u8], entries: &[Slot], common: usize, key: &[u8]) -> Result<usize, usize> {
+    probe(keys, entries, common, key).0
+}
 #[inline]
 fn header_keys(header: &Slot) -> &str {
     match &header.value {
@@ -419,42 +475,70 @@ impl Small {
             .map_or(0, |header| header.common() as usize)
     }
 
-    /// Whether `key` starts with the first `common` bytes of the first key.
-    fn has_head(&self, key: &[u8], common: usize) -> bool {
-        let (keys, entries) = self.parts();
-        entries.first().is_some_and(|first| {
-            key_bytes(keys.as_bytes(), first).get(..common) == key.get(..common)
-        })
+    /// The key text, the entries and the length of their common head, from one
+    /// look at the header.
+    #[inline]
+    fn view(&self) -> (&str, &[Slot], usize) {
+        match self.slots.split_first() {
+            Some((header, entries)) => (header_keys(header), entries, header.common() as usize),
+            None => ("", &[], 0),
+        }
+    }
+
+    /// The key and the value of the entry whose key is `key`.
+    #[inline]
+    pub(super) fn get(&self, key: &[u8]) -> Option<(&str, &Value)> {
+        let (keys, entries, common) = self.view();
+        let slot = entries.get(search_in(keys.as_bytes(), entries, common, key).ok()?)?;
+        Some((key_str(keys, slot), &slot.value))
     }
 
     /// `Ok(index)` of the entry whose key is `key`, or `Err(index)` where it
     /// would be inserted.
     #[inline]
     pub(super) fn search(&self, key: &[u8]) -> Result<usize, usize> {
-        let (keys, entries) = self.parts();
-        let keys = keys.as_bytes();
-        let common = self.common();
-        if common == 0 {
-            return find(keys, entries, key, prefix(key), 0);
-        }
-        let Some(first) = entries.first() else {
-            return Err(0);
-        };
-        let head = key_bytes(keys, first).get(..common).unwrap_or_default();
-        match key.get(..common) {
-            Some(start) if start == head => find(
-                keys,
-                entries,
-                key,
-                prefix(key.get(common..).unwrap_or_default()),
-                common,
-            ),
-            // Not the head every key has: before all of them or after.
-            _ if key < head => Err(0),
-            _ => Err(entries.len()),
-        }
+        let (keys, entries, common) = self.view();
+        search_in(keys.as_bytes(), entries, common, key)
     }
 
+    /// [`Small::search`] for a key about to be inserted: if the key does not
+    /// start with the head every key has, the head is shortened to what it
+    /// shares with it first.
+    #[inline]
+    pub(super) fn search_insert(&mut self, key: &[u8]) -> Result<usize, usize> {
+        let (keys, entries, common) = self.view();
+        let (found, shares) = probe(keys.as_bytes(), entries, common, key);
+        if shares {
+            return found;
+        }
+        self.shorten_head(key);
+        self.search(key)
+    }
+
+    /// Shortens the head of the keys to what they share with `key`, and the
+    /// prefixes to match.
+    #[cold]
+    #[allow(clippy::cast_possible_truncation)]
+    fn shorten_head(&mut self, key: &[u8]) {
+        let Some((header, entries)) = self.slots.split_first_mut() else {
+            return;
+        };
+        let Value::String(text) = &header.value else {
+            return;
+        };
+        let keys = text.as_bytes();
+        let Some(first) = entries.first() else {
+            return;
+        };
+        let common = common_len(key_bytes(keys, first), key).min(header.common() as usize);
+        header.key = Key::Span {
+            start: header.garbage(),
+            len: common as u32,
+        };
+        for slot in entries.iter_mut() {
+            slot.prefix = skip_prefix(keys, slot, common);
+        }
+    }
     #[inline]
     pub(super) fn entry(&self, index: usize) -> (&str, &Value) {
         let (keys, entries) = self.parts();
@@ -505,19 +589,17 @@ impl Small {
         self.len() <= super::SMALL_MAX || self.changes_left() > 0
     }
 
-    /// Whether the head of the keys has to be worked out again after a key
-    /// went in at `index` (from [`Small::search`]): a key between two entries
-    /// has their common head; one at an end may not, or may share more. The
-    /// head is worked out again after an insert at an end that does not start
-    /// with it, and as the map doubles (it cannot grow longer without an
-    /// insert at an end; this catches it without a comparison per insert).
+    /// Whether the head of the keys is worked out again after a key went in at
+    /// `index` (from [`Small::search_insert`]; the key starts with the head). A
+    /// key between two entries has their common head; one at an end may share
+    /// more, and the head cannot grow longer without an insert at an end. It
+    /// is looked at as the map doubles, which catches that without a
+    /// comparison per insert.
     #[inline]
-    fn needs_refresh(&self, index: usize, key: &[u8], common: usize) -> bool {
+    fn needs_refresh(&self, index: usize) -> bool {
         let len = self.len();
-        (index == 0 || index == len)
-            && ((len + 1).is_power_of_two() || (common > 0 && !self.has_head(key, common)))
+        (index == 0 || index == len) && len + 1 >= 4 && (len + 1).is_power_of_two()
     }
-
     /// Puts `slot` at `index` and keeps the map's bookkeeping.
     #[inline]
     fn place(&mut self, index: usize, slot: Slot, refresh: bool) -> &mut Value {
@@ -538,7 +620,7 @@ impl Small {
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn insert_at(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
         let common = self.common();
-        let refresh = self.needs_refresh(index, key.as_bytes(), common);
+        let refresh = self.needs_refresh(index);
         let (keys, _) = self.text_mut(INSERT_FIRST);
         let start = keys.len();
         keys.push_str(key);
@@ -563,7 +645,7 @@ impl Small {
         value: Value,
     ) -> &mut Value {
         let common = self.common();
-        let refresh = self.needs_refresh(index, key.as_bytes(), common);
+        let refresh = self.needs_refresh(index);
         self.ensure_header((INSERT_FIRST.0, 0));
         let slot = Slot {
             prefix: prefix(key.as_bytes().get(common..).unwrap_or_default()),
@@ -962,7 +1044,18 @@ impl Small {
         };
         let keys = text.as_bytes();
         let common = match (entries.first(), entries.last()) {
-            (Some(first), Some(last)) if entries.len() > 1 => {
+            // The prefixes start after the head: if their first bytes differ,
+            // the head is what it was, and the text is not read.
+            (Some(first), Some(last))
+                if entries.len() > 1 && (first.prefix ^ last.prefix) >> (usize::BITS - 8) != 0 =>
+            {
+                return;
+            }
+            // A head helps only keys that are longer than a prefix word, so
+            // that equal prefixes are likely; shorter keys differ in theirs.
+            (Some(first), Some(last))
+                if entries.len() > 1 && first.len() > WORD && last.len() > WORD =>
+            {
                 common_len(key_bytes(keys, first), key_bytes(keys, last))
             }
             _ => 0,
