@@ -712,16 +712,21 @@ matters.
 
 `#[derive(JsonObject)]` accepts `Decimal` fields, bare or in an `Option` or a
 `Vec`, with no attribute. This crate's `Decimal` is read through the exact serde
-path (so the struct leaves the canonical fast path, as it does for any serde
-field) and written as a string. A type of your own called `Decimal`, itself a
-`#[derive(JsonObject)]` type, still works as a nested object exactly as in
-0.2.0, whether you import it by the bare name or write `money::Decimal`: for the
-bare name the derive does not guess, it generates code that the compiler
-resolves to whichever type the name is in scope, so neither needs
+path and written as a string. A struct with a `Decimal` value present leaves the
+canonical fast path, as it does for any serde field; a required `Decimal`
+always does, and an `Option<Decimal>` that is absent or `null` does not. A type
+of your own called `Decimal`, itself a `#[derive(JsonObject)]` type, still works
+as a nested object exactly as in 0.2.0, however you name it: `Decimal`,
+`money::Decimal` or `crate::money::Decimal`. The derive sees only the written
+path and does not guess: for every path except one through `blazingly_json` it
+generates code that the compiler resolves to whichever type the path names, so
+neither the crate's `Decimal` reached through a `use` or a re-export
+(`types::Decimal`, `crate::Decimal`) nor your own object needs
 `#[blazingly(nested)]` (still accepted, as is `#[blazingly(serde)]`). A path
-through `blazingly_json` is always this crate's type, a path through any other
-module is always your own object, and a `Vec<Decimal>` is read and written
-through serde for either type, as in 0.2.0.
+through `blazingly_json` is always this crate's type, and a `Vec<Decimal>` is
+read and written through serde for either type, as in 0.2.0. A `Decimal` from
+another crate (`rust_decimal`, `bigdecimal`) is not a `JsonObject`: give the
+field `#[blazingly(serde)]`.
 
 `Decimal` is checked against `bigdecimal` over the whole 38-digit range and
 against `rust_decimal` where it stays exact (at most 28 digits), by `ci/decimal-diff`:

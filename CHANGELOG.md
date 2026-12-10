@@ -5,7 +5,11 @@
 Big integers are a real feature: an integer outside `i64`/`u64` is read and
 written exactly in every build, not only with `arbitrary_precision`. The
 release is source-compatible with 0.2.0: nothing is removed or renamed, and
-no trait bound is added.
+no trait bound is added. One consequence of adding public names, which Rust
+counts as a minor change: code that glob-imports `blazingly_json::*` next to
+another glob that exports the same name now fails with E0659 ("is ambiguous"),
+for `Decimal` (for example `rust_decimal::prelude::*`) and `RoundingMode` (for
+example `bigdecimal`'s). Import the name explicitly, or name the crate's.
 
 ### Added
 
@@ -90,11 +94,15 @@ no trait bound is added.
   `Vec`, with no attribute). A field typed with the bare name `Decimal` is
   either this crate's type (strict, through serde) or your own
   `#[derive(JsonObject)]` type of that name, a nested object with exactly the
-  0.2.0 behaviour and output: the derive cannot resolve types, so it generates
-  code that dispatches through a hidden trait and the compiler picks, and no
-  `#[blazingly(nested)]` is needed (a path through `blazingly_json` is always
-  this crate's type, `money::Decimal` through any other module always your own
-  object). A map key is the
+  0.2.0 behaviour and output: the derive cannot resolve types, so for every
+  path ending in `Decimal` except one through `blazingly_json` (which is always
+  this crate's type) it generates code that dispatches through a hidden trait
+  and the compiler picks, so `Decimal`, `money::Decimal`, a re-export
+  (`types::Decimal`) and `crate::Decimal` all work and no
+  `#[blazingly(nested)]` is needed. Another crate's `Decimal` (`rust_decimal`,
+  `bigdecimal`) needs `#[blazingly(serde)]`, and a field without it gets an
+  error that says so. A struct with a `Decimal` value present leaves the
+  canonical fast path; an absent or `null` `Option<Decimal>` does not. A map key is the
   plain-notation string, and keys equal by value (`1.5`, `1.50`) collide. The
   deserializer's number scan is not generic, so newtype structs that are not a
   `Decimal` pay nothing: a new `newtype` size probe is smaller than before

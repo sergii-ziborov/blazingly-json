@@ -223,18 +223,24 @@ pub trait JsonObject<'de>: Sized {
     }
 }
 
-/// How a `#[derive(JsonObject)]` field typed by the bare name `Decimal` is read
-/// and written. Hidden support for the derive, not a public API.
+/// How a `#[derive(JsonObject)]` field typed `Decimal` (or by a path ending in
+/// `Decimal` that does not go through `blazingly_json`) is read and written.
+/// Hidden support for the derive, not a public API.
 ///
-/// The derive sees only the written type name and cannot tell this crate's
-/// [`Decimal`](crate::Decimal) from a user's own `#[derive(JsonObject)]` type
-/// that is also called `Decimal` (imported by that bare name), so it names this
-/// trait and lets the type checker pick. It is implemented for the crate's
-/// `Decimal` (read and written through serde, strictly) and, by the blanket
-/// impl, for every [`JsonObject`] (a nested object, exactly as in 0.2.0). The
-/// two impls cannot overlap: `Decimal` has no `JsonObject` impl, and no
-/// downstream crate can add one for a type it does not own.
+/// The derive sees only the written type path and cannot tell this crate's
+/// [`Decimal`](crate::Decimal), reached through a `use` or a re-export, from a
+/// user's own `#[derive(JsonObject)]` type that is also called `Decimal`, so it
+/// names this trait and lets the type checker pick. It is implemented for the
+/// crate's `Decimal` (read and written through serde, strictly) and, by the
+/// blanket impl, for every [`JsonObject`] (a nested object, exactly as in
+/// 0.2.0). The two impls cannot overlap: `Decimal` has no `JsonObject` impl,
+/// and no downstream crate can add one for a type it does not own.
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a field type the derive can read as a `Decimal`",
+    label = "a `#[derive(JsonObject)]` field named `Decimal` must be `blazingly_json::Decimal` or a type that implements `JsonObject`",
+    note = "for another crate's `Decimal` (`rust_decimal`, `bigdecimal`), or any serde-only type, add `#[blazingly(serde)]` to the field"
+)]
 pub trait DecimalOrObject<'de>: Sized {
     /// Whether the exact-layout recognizer can read this type: `false` for
     /// the crate's `Decimal`, which goes through serde.

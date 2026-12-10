@@ -9,9 +9,12 @@
 //!
 //! Any other `serde` or `blazingly` attribute is a compile error.
 //!
-//! A field typed by the bare name `Decimal` is either `blazingly_json::Decimal`
-//! or a user's own `JsonObject` type; the derive cannot tell, so the generated
-//! code resolves it through `blazingly_json::__private::DecimalOrObject`.
+//! A field typed `Decimal`, or by a path ending in `Decimal` that does not go
+//! through `blazingly_json` (`money::Decimal`, `types::Decimal`,
+//! `crate::Decimal`), is either `blazingly_json::Decimal` (reached through a
+//! `use` or a re-export) or a user's own `JsonObject` type; the derive cannot
+//! tell, so the generated code resolves it through
+//! `blazingly_json::__private::DecimalOrObject`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -275,9 +278,10 @@ enum FieldKind {
     RawJson,
     Object,
     Deserialize,
-    /// A field typed by the bare name `Decimal`: the crate's `Decimal` or a
-    /// user's own `JsonObject` type of that name, told apart by the type
-    /// checker through `__private::DecimalOrObject`.
+    /// A field typed `Decimal` (or by a path ending in it that does not go
+    /// through `blazingly_json`): the crate's `Decimal` or a user's own
+    /// `JsonObject` type, told apart by the type checker through
+    /// `__private::DecimalOrObject`.
     BareDecimal,
 }
 
@@ -492,44 +496,28 @@ fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
         | "isize" | "Value" | "Number" | "RawValue" | "Vec" | "Map" | "BTreeMap" | "HashMap" => {
             FieldKind::Deserialize
         }
-        // A path through `blazingly_json` is the crate's `Decimal`; a path
-        // through any other module (`money::Decimal`) or a name with generic
-        // arguments (`Decimal<'a>`) is the user's own object, as in 0.2.0. The
-        // bare name is either (the usual `use blazingly_json::Decimal`, or a
-        // user type imported by that name): the type checker decides.
-        "Decimal" => match decimal_name(&path.path) {
-            DecimalName::Ours => FieldKind::Deserialize,
-            DecimalName::Bare => FieldKind::BareDecimal,
-            DecimalName::Theirs => FieldKind::Object,
-        },
+        // A path through `blazingly_json` is the crate's `Decimal`. Any other
+        // path or name (`Decimal`, `money::Decimal`, `types::Decimal`,
+        // `crate::Decimal`, `Decimal<'a>`) is either that type, reached through
+        // a `use` or a re-export, or the user's own `JsonObject` type, and the
+        // derive sees only the text: the type checker decides.
+        "Decimal" => {
+            if path_through_crate(&path.path) {
+                FieldKind::Deserialize
+            } else {
+                FieldKind::BareDecimal
+            }
+        }
         _ => FieldKind::Object,
     })
 }
 
-enum DecimalName {
-    /// A path through `blazingly_json`.
-    Ours,
-    /// Just `Decimal`: resolved by the compiler, not by the derive.
-    Bare,
-    /// Any other path, or a name with generic arguments.
-    Theirs,
-}
-
-fn decimal_name(path: &syn::Path) -> DecimalName {
-    if path
-        .segments
+/// Whether the written path names `blazingly_json` itself, so the type is
+/// certainly this crate's `Decimal`.
+fn path_through_crate(path: &syn::Path) -> bool {
+    path.segments
         .iter()
         .any(|seg| seg.ident == "blazingly_json")
-    {
-        DecimalName::Ours
-    } else if path.segments.len() == 1
-        && path.leading_colon.is_none()
-        && path.segments[0].arguments.is_empty()
-    {
-        DecimalName::Bare
-    } else {
-        DecimalName::Theirs
-    }
 }
 
 fn exact_capable(field: &ParsedField) -> bool {
