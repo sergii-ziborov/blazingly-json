@@ -464,9 +464,13 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     }
 
     fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        // Only the value of a number token map can be the digits of a wide
+        // integer; any other string stays out of the out-of-line check.
         #[cfg(not(feature = "arbitrary_precision"))]
-        if let Some(number) = self.wide_number(value) {
-            return Ok(number);
+        if self.wide.is_some() {
+            if let Some(number) = self.wide_number(value) {
+                return Ok(number);
+            }
         }
         Ok(Value::String(value.to_owned()))
     }
@@ -477,8 +481,10 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
     fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
         #[cfg(not(feature = "arbitrary_precision"))]
-        if let Some(number) = self.wide_number(&value) {
-            return Ok(number);
+        if self.wide.is_some() {
+            if let Some(number) = self.wide_number(&value) {
+                return Ok(number);
+            }
         }
         Ok(Value::String(value))
     }
@@ -515,29 +521,23 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         // parser's borrowed text, with no object built around them (that was
         // five allocations per number).
         #[cfg(not(feature = "arbitrary_precision"))]
-        match map.next_key_seed(FirstKeySeed)? {
-            None => return Ok(Value::Object(values)),
-            Some(FirstKey::Token) => {
-                let mut read = WideRead::new();
-                let value = map.next_value_seed(WideValueSeed(&mut read))?;
-                if read.converted {
-                    let Some(key) = map.next_key::<String>()? else {
-                        return Ok(value);
-                    };
-                    // More entries follow: an ordinary object after all.
-                    values.insert(
-                        String::from(crate::number::NUMBER_TOKEN),
-                        Value::String(value_text(&read, &value)),
-                    );
-                    values.insert(key, map.next_value()?);
-                } else {
-                    values.insert(String::from(crate::number::NUMBER_TOKEN), value);
-                }
-            }
-            Some(FirstKey::Other(key)) => {
-                values.insert(key, map.next_value()?);
+        {
+            let mut key = match map.next_key_seed(FirstKeySeed)? {
+                None => return Ok(Value::Object(values)),
+                Some(FirstKey::Token) => match token_first(&mut map, &mut values)? {
+                    Ok(number) => return Ok(number),
+                    Err(next) => next,
+                },
+                Some(FirstKey::Other(key)) => Some(key),
+            };
+            // One recursion site for every entry.
+            while let Some(name) = key {
+                let value = map.next_value()?;
+                values.insert(name, value);
+                key = map.next_key()?;
             }
         }
+        #[cfg(feature = "arbitrary_precision")]
         while let Some((key, value)) = map.next_entry()? {
             values.insert(key, value);
         }
@@ -551,10 +551,38 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
     }
 }
 
+/// The rare object whose first key is the number token, out of line so that its
+/// buffer is not part of every nesting level's frame: `Ok` with the number, or
+/// `Err` with the next key once the entries read so far are in `values`.
+#[cfg(not(feature = "arbitrary_precision"))]
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn token_first<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    values: &mut Map<String, Value>,
+) -> Result<Result<Value, Option<String>>, A::Error> {
+    let mut read = WideRead::new();
+    let value = map.next_value_seed(WideValueSeed(&mut read))?;
+    if read.converted {
+        let Some(key) = map.next_key::<String>()? else {
+            return Ok(Ok(value));
+        };
+        // More entries follow: an ordinary object after all.
+        values.insert(
+            String::from(crate::number::NUMBER_TOKEN),
+            Value::String(value_text(&read, &value)),
+        );
+        return Ok(Err(Some(key)));
+    }
+    values.insert(String::from(crate::number::NUMBER_TOKEN), value);
+    Ok(Err(map.next_key()?))
+}
+
 #[cfg(not(feature = "arbitrary_precision"))]
 impl ValueVisitor<'_> {
     /// The number for the text of a number token map's value, when the text
     /// is the digits of a wide integer. Marks the read as converted.
+    #[inline(never)]
     fn wide_number(self, text: &str) -> Option<Value> {
         let read = self.wide?;
         let number = Number::wide_integer(text)?;
@@ -603,7 +631,7 @@ impl Visitor<'_> for FirstKeySeed {
     type Value = FirstKey;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a string key")
+        formatter.write_str("a string")
     }
 
     fn visit_str<E>(self, value: &str) -> Result<FirstKey, E> {
@@ -612,6 +640,23 @@ impl Visitor<'_> for FirstKeySeed {
         } else {
             FirstKey::Other(value.to_owned())
         })
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<FirstKey, E> {
+        match core::str::from_utf8(value) {
+            Ok(text) => self.visit_str(text),
+            Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(value), &self)),
+        }
+    }
+
+    fn visit_byte_buf<E: serde::de::Error>(self, value: Vec<u8>) -> Result<FirstKey, E> {
+        match String::from_utf8(value) {
+            Ok(text) => self.visit_string(text),
+            Err(error) => Err(E::invalid_value(
+                serde::de::Unexpected::Bytes(&error.into_bytes()),
+                &self,
+            )),
+        }
     }
 
     fn visit_string<E>(self, value: String) -> Result<FirstKey, E> {

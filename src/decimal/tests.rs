@@ -386,16 +386,27 @@ fn packed_numbers_round_trip_and_refuse_strangers() {
             "{text}"
         );
     }
-    // Not what `pack` makes: no marker, a stray bit, a scale above 38, a
-    // magnitude above 64 bits.
+    // Not what `pack` makes: no marker, a marker without the tag (what a
+    // foreign deserializer's `u128` looks like), a scale above 38, a stray bit.
+    let zero = super::parse::Plain {
+        negative: false,
+        mantissa: 0,
+        fraction: 0,
+        len: 1,
+    }
+    .pack();
     assert_eq!(Decimal::from_packed(0), None);
     assert_eq!(Decimal::from_packed(12), None);
     assert_eq!(Decimal::from_packed(u128::MAX), None);
-    assert_eq!(Decimal::from_packed(1 << 127 | 39 << 64), None);
-    assert_eq!(Decimal::from_packed(1 << 127 | 1 << 100), None);
-    assert_eq!(Decimal::from_packed(1 << 127 | 1 << 125), None);
+    assert_eq!(Decimal::from_packed(zero & !(1 << 127)), None);
+    assert_eq!(Decimal::from_packed(1 << 127), None);
+    assert_eq!(Decimal::from_packed(1 << 127 | 5), None);
+    assert_eq!(Decimal::from_packed(1 << 127 | 38 << 64 | 5), None);
+    assert_eq!(Decimal::from_packed(zero | 39 << 64), None);
+    assert_eq!(Decimal::from_packed(zero ^ 1 << 100), None);
+    assert_eq!(Decimal::from_packed(zero ^ 1 << 125), None);
     assert_eq!(
-        Decimal::from_packed(1 << 127 | 38 << 64 | 5).map(|d| (d.mantissa(), d.scale())),
+        Decimal::from_packed(zero | 38 << 64 | 5).map(|d| (d.mantissa(), d.scale())),
         Some((5, 38))
     );
 }

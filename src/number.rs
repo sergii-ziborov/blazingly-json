@@ -445,7 +445,8 @@ impl Number {
     }
 
     /// The number's JSON text: borrowed when it is kept as text (an integer
-    /// of 2^120 or more), formatted otherwise (as [`fmt::Display`] does).
+    /// of 2^120 or more; with `arbitrary_precision` also a float and `-0`),
+    /// formatted otherwise (as [`fmt::Display`] does).
     #[must_use]
     pub fn as_str(&self) -> Cow<'_, str> {
         self.text().unwrap_or_else(|| Cow::Owned(self.to_string()))

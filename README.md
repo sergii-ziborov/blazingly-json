@@ -455,11 +455,11 @@ bits take the same fast path as before and do not allocate.
 
 | | An integer outside `i64`/`u64` |
 |---|---|
-| `from_str`, `from_slice`, `from_reader`, streams `::<Value>`, `Number::from_str` | kept as its exact digits in the `Number` (one allocation, any length) |
+| `from_str`, `from_slice`, `from_reader`, streams `::<Value>`, `Number::from_str` | an integer below 2^120 is held in the `Number` itself (no allocation); a larger one is kept as its exact digits in one 48-byte box (a second allocation beyond 46 digits), any length |
 | `Document::parse` | a node that points into the input (no allocation) |
 | `as_u128`, `as_i128` (`Value`, `Number`, `DocValue`) | `Some` when it fits 128 bits, `None` otherwise |
 | `as_f64` | correctly rounded; `None` above `f64::MAX` (about 1.8e308) |
-| `Number::as_str`, `DocValue::number_text` | the digits |
+| `Number::as_str`, `DocValue::number_text` | the digits (`as_str` borrows them from 2^120 up and formats a new string below that; `number_text` borrows) |
 | `to_string`, `to_vec`, `to_writer`, pretty, `Display` | the exact digits |
 | `to_value`, `json!`, `From<i128>`, `From<u128>` | exact, for any `i128`/`u128` |
 | typed `u128`/`i128` | exact up to the type's range, `Data` beyond |
@@ -487,7 +487,7 @@ assert_eq!(to_string(&event)?, input);
 ```
 
 Setting `Limits::max_number` bounds the length of an integer from untrusted
-input: it is one allocation the size of its digits in `Value` and `Number`.
+input: an integer of 2^120 or more keeps its digits in one 48-byte box, plus one allocation of its own length beyond 46 digits, in `Value` and `Number`.
 `as_u128`/`as_i128` and serialization do not scan a text too long for 128 bits.
 
 Such a `Number` is none of `is_u64`, `is_i64` and `is_f64`, and `as_f64` is
@@ -827,27 +827,28 @@ for a serde-derive struct with an `f64` (typed), the same without the float
 
 | probe | 0.2.1 before this work | now | `serde_json` | `serde-json-core` |
 |---|---:|---:|---:|---:|
-| typed (parse and write back) | 66 438 | 38 948 | 33 902 | 42 505 |
-| typed int | 37 138 | 27 042 | 33 182 | 7 955 |
-| `Value` | 48 396 | 31 254 | 17 486 | n/a |
+| typed (parse and write back) | 66 438 | 39 220 | 33 902 | 42 505 |
+| typed int | 37 138 | 27 312 | 33 182 | 7 955 |
+| `Value` | 48 396 | 34 792 | 17 486 | n/a |
 | `Document` | 40 396 | 22 688 | n/a | n/a |
 
 `Decimal` (see "Exact decimals for money") costs nothing until it is used: the
 `newtype` probe, two serde newtype structs (`struct Seq(u64)`,
-`struct Dev<'a>(&'a str)`) and no `Decimal`, is 26 114 bytes on `riscv32imc`
-and 24 762 on `thumbv7em`, 54 and 4 bytes under the same probe before the type
-existed, and every other probe is byte for byte unchanged. (The deserializer's
-number scan is not generic, so a newtype struct that is not a `Decimal` does
-not instantiate it.) The `decimal` probe parses a JSON number and prints it
+`struct Dev<'a>(&'a str)`) and no `Decimal`, is 26 446 bytes on `riscv32imc`
+and 24 962 on `thumbv7em`. The same probe was 26 168 and 24 766 before the type
+existed, and 26 114 and 24 762 with it: the rest is the in-place read of wide
+integers into a `Value`, not `Decimal`. (The deserializer's number scan is not
+generic, so a newtype struct that is not a `Decimal` does not instantiate it.)
+The `decimal` probe parses a JSON number and prints it
 back through `to_text()`: 5 620 bytes on `riscv32imc` and 5 662 on `thumbv7em`.
 The `decimal_arith` probe adds a checked add, a rounded multiply, a rounded
 divide and a comparison to that: 17 420 bytes on `riscv32imc` and 14 422 on
 `thumbv7em`. The `decimal_serde` probe is the typed struct with a `Decimal`
-where `typed` has an `f64`, parsed and written back: 32 926 bytes on
-`riscv32imc` and 30 500 on `thumbv7em`, against 38 948 and 34 974 for the `f64`.
+where `typed` has an `f64`, parsed and written back: 33 188 bytes on
+`riscv32imc` and 30 708 on `thumbv7em`, against 39 220 and 35 118 for the `f64`.
 The `float-table` feature (the `typed_table` probe) adds the rest of `core`'s
-power table: typed grows from 38 948 to 47 464 bytes on `riscv32imc` and from
-34 974 to 43 358 on `thumbv7em`.
+power table: typed grows from 39 220 to 47 736 bytes on `riscv32imc` and from
+35 118 to 43 502 on `thumbv7em`.
 
 `serde_json` without `float_roundtrip` does not round floats correctly;
 this crate does, with its own parser (about 2.7 KB of the flash above on
@@ -885,7 +886,9 @@ links is up to you:
   144 on `riscv32imc` (`opt-level = "z"`), so the default `max_depth` of 128 can
   take 20 KB. Set `Limits::DEFAULT.max_depth(16)` (or whatever your stack
   allows) on a small stack: deeper input is then a `Limit` error instead of a
-  stack overflow. `Document` parses without recursion.
+  stack overflow. On x86_64, optimized, a level takes about 530 bytes (a thread
+  with a 1 MiB stack parses about 1,985 levels); the embedded figures above were
+  measured before 0.2.1 and not repeated. `Document` parses without recursion.
 - **Floats.** `f32` fields are parsed and rounded from the digits without
   going through `f64`, which matters on a chip with no (or a single-precision)
   FPU. `Value` and `Document` store `f64`.

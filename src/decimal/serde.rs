@@ -490,8 +490,12 @@ impl Visitor<'_> for TokenText {
         Decimal::from_json_number(value.as_bytes()).map_err(custom)
     }
 
-    /// A number that this crate's deserializer has read already, packed into a `u128`.
+    /// A number that this crate's deserializer has read already, packed into a
+    /// `u128` that carries a private tag. Any other `u128` is what it always
+    /// was here: the wrong type (named without its digits, which would link
+    /// 128-bit formatting into every firmware that reads a `Decimal`).
     fn visit_u128<E: de::Error>(self, value: u128) -> Result<Decimal, E> {
-        Decimal::from_packed(value).ok_or_else(|| E::custom("expected a decimal number"))
+        Decimal::from_packed(value)
+            .ok_or_else(|| E::invalid_type(de::Unexpected::Other("128-bit integer"), &self))
     }
 }

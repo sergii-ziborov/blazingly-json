@@ -34,12 +34,19 @@ pub(crate) struct Plain {
 /// The marker of a [`Plain`] packed into a `u128`, the top bit.
 const PACKED: u128 = 1 << 127;
 
+/// A fixed 56-bit tag in the bits a packed number does not use, so that a stray
+/// `u128` that a foreign deserializer hands over (`(1 << 127) | 5`) is not taken
+/// for a number this crate read.
+const TAG: u128 = 0x1a_2b3c_4d5e_6f70 << 70;
+const TAG_MASK: u128 = ((1 << 56) - 1) << 70;
+
 impl Plain {
     /// The value, whole, as a `u128`: the marker, the sign, the number of fraction
     /// digits and the digits. How a deserializer that has read a token hands the
     /// number to the visitor without the visitor reading the text again.
     pub(crate) fn pack(&self) -> u128 {
         PACKED
+            | TAG
             | (u128::from(self.negative) << 126)
             | (u128::from(self.fraction) << 64)
             | u128::from(self.mantissa)
@@ -48,11 +55,10 @@ impl Plain {
 
 impl Decimal {
     /// The number [`Plain::pack`] made, or `None` for a `u128` that it did not
-    /// make (a different marker, a stray bit, a scale above 38).
+    /// make (a different marker or tag, a scale above 38).
     pub(crate) fn from_packed(packed: u128) -> Option<Self> {
         let fraction = (packed >> 64) & 0x3f;
-        let stray = packed & !(PACKED | 1 << 126 | 0x3f << 64 | u128::from(u64::MAX));
-        if packed & PACKED == 0 || stray != 0 || fraction > u128::from(MAX_SCALE) {
+        if packed & PACKED == 0 || packed & TAG_MASK != TAG || fraction > u128::from(MAX_SCALE) {
             return None;
         }
         #[allow(clippy::cast_possible_truncation)]

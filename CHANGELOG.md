@@ -143,8 +143,10 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
   the streams, `Number::from_str` and `Document::parse` keep an integer outside
   `i64`/`u64` as its exact decimal digits (any length; `Limits::max_number`
   bounds untrusted input) instead of failing with "integer is out of range".
-  `Number` holds the digits (one allocation), `Document` points into the input
-  (none). Integers that fit 64 bits take the same path as before.
+  `Number` holds an integer below 2^120 itself (no allocation) and a larger one as
+  its digits (one 48-byte box, and a second allocation beyond 46 digits);
+  `Document` points into the input (none). Integers that fit 64 bits take the
+  same path as before.
 - `Number::as_u128`/`as_i128`, `Value::as_u128`/`as_i128` and the new
   `DocValue::as_u128`/`as_i128` read an integer of up to 128 bits however it
   is stored; `as_f64` rounds a wider one correctly (`None` beyond `f64`);
@@ -171,17 +173,53 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
   error messages.
 ### Changed
 
-- Parsing an array of wide integers (20 to 40 digits) into a `Value` is about
-  4.5 times faster than before, and faster than `jiter`'s `JsonValue` (about
-  0.7 of its time): the digits are read once straight from the parser instead
-  of through the number token map (five allocations per number), and an
-  integer below 2^120 (36 digits and some of 37) is held in the `Number`
-  itself, with no allocation. `Number` is still 16 bytes and every integer is
-  still exact. `Number::as_str` of such an integer now returns a formatted
-  `Cow::Owned` string (it borrowed before), so a loop that reads the text of
-  every wide integer pays one allocation per call; `as_u128`, `as_i128`,
-  `Display` and serialization read the integer directly. A larger integer still
-  borrows its digits.
+- Parsing an array of wide integers (20 to 40 digits) into a `Value` is
+  faster: the digits are read once straight from the parser instead of through
+  the number token map (five allocations per number), and an integer below
+  2^120 (36 digits and some of 37) is held in the `Number` itself, with no
+  allocation. `Number` is still 16 bytes and every integer is still exact.
+  Measured two ways, which differ because of what they do with the result.
+  In one process, parsing 100,000 such integers and dropping the `Value`
+  (14 rounds, one core): 0.25x the time of 0.2.0, 4 times faster (faster in 14
+  of 14); an earlier build of this release, before the stack changes below, was
+  0.22x and 0.72x the time of `jiter`'s `JsonValue` (16 of 16), and the final
+  code is about 6% slower than that build. By an
+  independent harness (15 rounds, a process per build and row, pinned to one
+  core, paired per round) that also reads every number back with
+  `Number::as_str`: 17.5 ms against 52.6 ms, 0.35x (faster in 15 of 15), with
+  a peak working set of 13.5 MiB against 17.7, and 0.38x `serde_json` with
+  `arbitrary_precision` (15 of 15). That row is still 1.23x `jiter`'s time
+  (this crate faster in 1 round of 15) and 2.7x `serde_json`'s `Value`, which
+  rounds each integer to an `f64`: `Number::as_str` of an integer below 2^120
+  now returns a formatted `Cow::Owned` string (it borrowed before), one
+  allocation per call, so a loop that reads the text of every wide integer pays
+  for it; `as_u128`, `as_i128`, `Display` and serialization read the integer
+  directly and pay nothing. An integer of 2^120 or more still keeps its digits
+  (one 48-byte box, and a second allocation for more than 46 digits).
+- Reading a `Decimal` from a plain number token (up to 19 digits, no exponent:
+  nearly every amount) takes one word-at-a-time scan instead of a digit loop and
+  a second pass, and hands the number over packed instead of as text. Measured
+  by the same independent harness, on 200,000 `{"id":..,"price":x}` records:
+  14.8 ms against 18.8 ms, 0.76x (faster in 14 of 15 rounds); the `Decimal`
+  read is 1.25x the time of reading the same field as an `f64` (it was 1.78x),
+  and 0.93x that of `serde_json` reading an `f64` (it was 1.19x). Digits and
+  scale are exactly as before, as is every error and its position, checked by
+  the differential tests against `bigdecimal` and `rust_decimal`. Peak memory is
+  unchanged.
+- Parsing into a `Value` takes more stack per nesting level than 0.2.0, about
+  23% more (x86_64, optimized: a thread with a 1 MiB stack parses about 1,985
+  levels of objects or arrays against 2,442 with 0.2.0; 528 bytes a level against 429),
+  because the visitor that keeps a wide integer out of the token map sits in
+  the frame of every level. An earlier build of this release took 47% more
+  (1,655 levels): the rare object that starts with the number token now reads
+  in a function of its own, and every entry is read from one place, so neither
+  adds to the frame of every level. `tests/stack_depth.rs` pins a per-level
+  budget (in the unoptimized test profile, where that build overflows it) so
+  that it cannot grow again unnoticed. At the default `max_depth` of 128 the
+  parser needs about 68 KB (0.2.0: 55 KB). Speed elsewhere is level with 0.2.0:
+  parsing a 76 KB document, a 15 MB array of records and 10 MB of mixed numbers
+  into a `Value` is within 4% of it in the same process (medians of 14 rounds,
+  the numbers file 1.04x, which is inside what a rebuild alone moves).
 - Inputs that used to fail with `integer is out of range` now succeed for
   `Value`, `Number` and `Document`: `from_str::<Value>("18446744073709551616")`,
   `-9223372036854775809`, `2^127 - 1`, and any wider integer. Typed `u64`/`i64`
@@ -308,7 +346,8 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
   other code in the binary changes, so it is code layout and not a regression. These
   two figures should be read as plus or minus 5%.
 - `tests/stack_depth.rs` pins that the default `max_depth` (128) parses into a `Value`
-  on a 512 KiB thread stack, for arrays and objects.
+  on a 512 KiB thread stack, for arrays and objects, and (in the unoptimized test
+  profile) a budget of 3 KB a level for 400 levels of either.
 
 ### Fixed
 
