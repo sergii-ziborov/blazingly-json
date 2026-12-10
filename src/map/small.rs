@@ -496,6 +496,17 @@ impl Small {
             self.slots.truncate(kept_len + 1);
         }
     }
+    /// Gives back slot room a parse grew past the entries, when it is worth a
+    /// reallocation (a quarter of the slots, and at least four). A parse
+    /// doubles the slots, so a finished object would otherwise hold up to
+    /// half again its size.
+    pub(super) fn trim(&mut self) {
+        let spare = self.slots.capacity() - self.slots.len();
+        if spare >= 4 && spare * 4 >= self.slots.capacity() {
+            self.slots.shrink_to_fit();
+        }
+    }
+
     /// Whether the entries are sorted with no repeated key.
     #[cfg(test)]
     pub(super) fn is_strictly_sorted(&self) -> bool {

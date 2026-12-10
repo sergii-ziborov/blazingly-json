@@ -181,6 +181,7 @@ impl ObjectBuilder {
             None => {}
         }
         self.small.sort_dedup();
+        self.small.trim();
         Map::from_small(self.small)
     }
 }

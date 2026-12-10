@@ -399,15 +399,19 @@ fn value_keeps_its_size() {
     );
 }
 
-fn time<F: FnMut()>(mut run: F) -> Duration {
-    (0..3)
-        .map(|_| {
-            let start = Instant::now();
-            run();
-            start.elapsed()
-        })
-        .min()
-        .unwrap()
+/// The best of five timings of each, taken alternately, so a busy machine
+/// (other tests run in parallel) slows both sides alike.
+fn time_both<A: FnMut(), B: FnMut()>(mut a: A, mut b: B) -> (Duration, Duration) {
+    let mut best = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        let start = Instant::now();
+        a();
+        best.0 = best.0.min(start.elapsed());
+        let start = Instant::now();
+        b();
+        best.1 = best.1.min(start.elapsed());
+    }
+    best
 }
 
 /// 100k and 300k inserts and removals finish within twice what `BTreeMap`
@@ -417,45 +421,46 @@ fn large_maps_scale_like_btreemap() {
     for n in [100_000usize, 300_000] {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ n as u64);
         let keys: Vec<String> = (0..n).map(|_| format!("k{:016x}", rng.next())).collect();
-        let ours = time(|| {
-            let mut map = Map::new();
-            for key in &keys {
-                map.insert(key.clone(), Value::Null);
-            }
-            for key in keys.iter().step_by(2) {
-                map.remove(key.as_str());
-            }
-            for key in keys.iter().step_by(2) {
-                map.insert(key.clone(), Value::Null);
-            }
-            for key in &keys {
-                map.remove(key.as_str());
-            }
-            assert!(map.is_empty());
-        });
-        let theirs = time(|| {
-            let mut map = BTreeMap::new();
-            for key in &keys {
-                map.insert(key.clone(), Value::Null);
-            }
-            for key in keys.iter().step_by(2) {
-                map.remove(key.as_str());
-            }
-            for key in keys.iter().step_by(2) {
-                map.insert(key.clone(), Value::Null);
-            }
-            for key in &keys {
-                map.remove(key.as_str());
-            }
-            assert!(map.is_empty());
-        });
+        let (ours, theirs) = time_both(
+            || {
+                let mut map = Map::new();
+                for key in &keys {
+                    map.insert(key.clone(), Value::Null);
+                }
+                for key in keys.iter().step_by(2) {
+                    map.remove(key.as_str());
+                }
+                for key in keys.iter().step_by(2) {
+                    map.insert(key.clone(), Value::Null);
+                }
+                for key in &keys {
+                    map.remove(key.as_str());
+                }
+                assert!(map.is_empty());
+            },
+            || {
+                let mut map = BTreeMap::new();
+                for key in &keys {
+                    map.insert(key.clone(), Value::Null);
+                }
+                for key in keys.iter().step_by(2) {
+                    map.remove(key.as_str());
+                }
+                for key in keys.iter().step_by(2) {
+                    map.insert(key.clone(), Value::Null);
+                }
+                for key in &keys {
+                    map.remove(key.as_str());
+                }
+                assert!(map.is_empty());
+            },
+        );
         assert!(
             ours <= theirs * 2 + Duration::from_millis(100),
             "n = {n}: map {ours:?}, BTreeMap {theirs:?}"
         );
     }
 }
-
 /// Keys that share their first 8 bytes, keys with zero bytes that match the
 /// comparison's zero padding, and keys around the 8-byte edge: the order is
 /// still byte order and every key is found, in both tiers.
