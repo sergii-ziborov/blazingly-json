@@ -1786,8 +1786,6 @@ impl<'de> Deserializer<'de> {
         })
     }
 
-    /// The text of the number token that ends at the cursor. A cursor made
-    /// from a string already holds valid UTF-8, so only `from_slice` checks.
     /// Reads the value a `Decimal` asks for: a number token (checked against
     /// the grammar and `max_number`, never converted to a float) or a string.
     /// Anything else, an object shaped like the number token included, is a
@@ -1807,6 +1805,8 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    /// The text of the number token that ends at the cursor. A cursor made
+    /// from a string already holds valid UTF-8, so only `from_slice` checks.
     #[inline]
     fn number_text(&self, start: usize) -> Result<&'de str> {
         if let Some(source) = self.source {
