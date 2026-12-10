@@ -342,8 +342,7 @@ impl IndexMut<&str> for Value {
         }
         self.as_object_mut()
             .expect("cannot access a non-object JSON value with a string")
-            .entry(index.to_owned())
-            .or_default()
+            .get_or_insert_null(index)
     }
 }
 

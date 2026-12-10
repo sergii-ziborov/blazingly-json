@@ -29,8 +29,20 @@ enum VacantRepr<'a> {
 pub struct OccupiedEntry<'a>(OccupiedRepr<'a>);
 
 enum OccupiedRepr<'a> {
-    Small { small: &'a mut Small, index: usize },
+    /// An entry of a map in the small tier; the map is kept (not just its\n    /// Small) so that a removal can move it to the tree.
+    Small {
+        map: &'a mut Map,
+        index: usize,
+    },
     Large(btree_map::OccupiedEntry<'a, String, Value>),
+}
+
+/// The small tier of `map`, which an occupied small entry guarantees.
+fn small_of(map: &Map) -> &Small {
+    match &map.repr {
+        Repr::Small(small) => small,
+        Repr::Large(_) => unreachable!("a small-tier entry of a large map"),
+    }
 }
 
 impl<'a> Entry<'a> {
@@ -111,7 +123,7 @@ impl<'a> VacantEntry<'a> {
     #[allow(clippy::must_use_candidate)]
     pub fn insert(self, value: Value) -> &'a mut Value {
         match self.0 {
-            VacantRepr::Small { map, key, index } => map.insert_new(index, key, value),
+            VacantRepr::Small { map, key, index } => map.insert_new(index, &key, value),
             VacantRepr::Large(entry) => entry.insert(value),
         }
     }
@@ -119,10 +131,7 @@ impl<'a> VacantEntry<'a> {
 
 impl<'a> OccupiedEntry<'a> {
     pub(super) fn small(map: &'a mut Map, index: usize) -> Self {
-        match &mut map.repr {
-            Repr::Small(small) => Self(OccupiedRepr::Small { small, index }),
-            Repr::Large(_) => unreachable!("a small-tier entry of a large map"),
-        }
+        Self(OccupiedRepr::Small { map, index })
     }
 
     pub(super) fn large(entry: btree_map::OccupiedEntry<'a, String, Value>) -> Self {
@@ -133,7 +142,7 @@ impl<'a> OccupiedEntry<'a> {
     #[must_use]
     pub fn key(&self) -> &str {
         match &self.0 {
-            OccupiedRepr::Small { small, index } => small.entry(*index).0,
+            OccupiedRepr::Small { map, index } => small_of(map).entry(*index).0,
             OccupiedRepr::Large(entry) => entry.key(),
         }
     }
@@ -142,7 +151,7 @@ impl<'a> OccupiedEntry<'a> {
     #[must_use]
     pub fn get(&self) -> &Value {
         match &self.0 {
-            OccupiedRepr::Small { small, index } => small.entry(*index).1,
+            OccupiedRepr::Small { map, index } => small_of(map).entry(*index).1,
             OccupiedRepr::Large(entry) => entry.get(),
         }
     }
@@ -150,7 +159,7 @@ impl<'a> OccupiedEntry<'a> {
     /// The value, mutably.
     pub fn get_mut(&mut self) -> &mut Value {
         match &mut self.0 {
-            OccupiedRepr::Small { small, index } => small.value_mut(*index),
+            OccupiedRepr::Small { map, index } => map.small_value_mut(*index),
             OccupiedRepr::Large(entry) => entry.get_mut(),
         }
     }
@@ -159,7 +168,7 @@ impl<'a> OccupiedEntry<'a> {
     #[must_use]
     pub fn into_mut(self) -> &'a mut Value {
         match self.0 {
-            OccupiedRepr::Small { small, index } => small.value_mut(index),
+            OccupiedRepr::Small { map, index } => map.small_value_mut(index),
             OccupiedRepr::Large(entry) => entry.into_mut(),
         }
     }
@@ -173,7 +182,7 @@ impl<'a> OccupiedEntry<'a> {
     #[allow(clippy::must_use_candidate)]
     pub fn remove(self) -> Value {
         match self.0 {
-            OccupiedRepr::Small { small, index } => small.remove_value(index),
+            OccupiedRepr::Small { map, index } => map.remove_small_value(index),
             OccupiedRepr::Large(entry) => entry.remove(),
         }
     }
@@ -182,7 +191,7 @@ impl<'a> OccupiedEntry<'a> {
     #[allow(clippy::must_use_candidate)]
     pub fn remove_entry(self) -> (String, Value) {
         match self.0 {
-            OccupiedRepr::Small { small, index } => small.remove_entry(index),
+            OccupiedRepr::Small { map, index } => map.remove_small_entry(index),
             OccupiedRepr::Large(entry) => entry.remove_entry(),
         }
     }

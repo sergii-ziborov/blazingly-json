@@ -450,8 +450,10 @@ macro_rules! transient_key_forward {
 impl<'de> de::Deserializer<'de> for TransientKeyDeserializer<'_> {
     type Error = Error;
 
+    // As in 0.2, `deserialize_any` and `deserialize_string` hand over an
+    // owned string, so a visitor that implements only `visit_string` works.
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_str(self.0)
+        visitor.visit_string(self.0.to_owned())
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -459,7 +461,7 @@ impl<'de> de::Deserializer<'de> for TransientKeyDeserializer<'_> {
     }
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_str(self.0)
+        visitor.visit_string(self.0.to_owned())
     }
 
     fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {

@@ -1545,18 +1545,18 @@ impl ser::Serializer for ValueSerializer {
         Ok(ValueCompound::array(Some(length), Some(variant.to_owned())))
     }
 
-    fn serialize_map(self, _length: Option<usize>) -> Result<ValueCompound> {
-        Ok(ValueCompound::object(None))
+    fn serialize_map(self, length: Option<usize>) -> Result<ValueCompound> {
+        Ok(ValueCompound::object(None, length.unwrap_or(0)))
     }
 
-    fn serialize_struct(self, name: &'static str, _length: usize) -> Result<ValueCompound> {
+    fn serialize_struct(self, name: &'static str, length: usize) -> Result<ValueCompound> {
         if name == RAW_VALUE_TOKEN {
             return Ok(ValueCompound::raw(ValueCompoundKind::RawValue(None)));
         }
         if name == crate::number::NUMBER_TOKEN {
             return Ok(ValueCompound::raw(ValueCompoundKind::Number(None)));
         }
-        Ok(ValueCompound::object(None))
+        Ok(ValueCompound::object(None, length))
     }
 
     fn serialize_struct_variant(
@@ -1564,9 +1564,9 @@ impl ser::Serializer for ValueSerializer {
         _name: &'static str,
         _variant_index: u32,
         variant: &'static str,
-        _length: usize,
+        length: usize,
     ) -> Result<ValueCompound> {
-        Ok(ValueCompound::object(Some(variant.to_owned())))
+        Ok(ValueCompound::object(Some(variant.to_owned()), length))
     }
 
     fn collect_str<T: fmt::Display + ?Sized>(self, value: &T) -> Result<Value> {
@@ -1610,9 +1610,9 @@ impl ValueCompound {
         }
     }
 
-    fn object(variant: Option<String>) -> Self {
+    fn object(variant: Option<String>, length: usize) -> Self {
         Self {
-            kind: ValueCompoundKind::Object(Map::new()),
+            kind: ValueCompoundKind::Object(Map::with_capacity(length)),
             pending_key: None,
             variant,
         }
@@ -1642,6 +1642,20 @@ impl ValueCompound {
         match &mut self.kind {
             ValueCompoundKind::Object(values) => {
                 values.insert(key, value.serialize(ValueSerializer)?);
+                Ok(())
+            }
+            ValueCompoundKind::Array(_) => Err(Error::message("expected an object")),
+            ValueCompoundKind::RawValue(_) => Err(invalid_raw_value()),
+            ValueCompoundKind::Number(_) => Err(crate::number::invalid_number()),
+        }
+    }
+
+    /// [`ValueCompound::insert`] for a key given as text: the map copies it, no
+    /// `String` is made for it.
+    fn insert_str<T: Serialize + ?Sized>(&mut self, key: &str, value: &T) -> Result<()> {
+        match &mut self.kind {
+            ValueCompoundKind::Object(values) => {
+                values.__insert_str(key, value.serialize(ValueSerializer)?);
                 Ok(())
             }
             ValueCompoundKind::Array(_) => Err(Error::message("expected an object")),
@@ -1782,7 +1796,7 @@ impl SerializeStruct for ValueCompound {
                 *output = Some(Value::Number(number));
                 Ok(())
             }
-            _ => self.insert(key.to_owned(), value),
+            _ => self.insert_str(key, value),
         }
     }
 
@@ -1800,7 +1814,7 @@ impl SerializeStructVariant for ValueCompound {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.insert(key.to_owned(), value)
+        self.insert_str(key, value)
     }
 
     fn end(self) -> Result<Value> {

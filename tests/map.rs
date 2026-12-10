@@ -80,7 +80,8 @@ fn model_check() {
         let mut map: Map<String, Value> = Map::new();
         let mut model: BTreeMap<String, i64> = BTreeMap::new();
         // Every third run starts from a parsed object, which stays in the
-        // vector tier at any size until a remove or a new key moves it.
+        // vector tier at any size, and changes in place a few times before
+        // a structural change moves it to the tree.
         if seed % 3 == 0 {
             let count = usize::try_from(rng.below(3 * T as u64)).unwrap();
             let (text, parsed) = random_object(&mut rng, space, count);
@@ -248,11 +249,12 @@ fn threshold_edges_on_parse() {
         }
         assert!(map.remove("missing").is_none());
         assert!(map.__is_small());
-        // A remove on more than T entries moves the map to the tree, at T or
-        // fewer it stays.
+        // A parsed map of more than T entries changes in place a few times
+        // (see `parsed_large_map_changes_in_place_then_moves`), so one remove
+        // keeps it in the vector tier at any size.
         if n > 0 {
             assert_eq!(map.remove("k001").is_some(), n > 1);
-            assert_eq!(map.__is_small(), n <= T, "n = {n} after a remove");
+            assert!(map.__is_small(), "n = {n} after a remove");
             assert_eq!(map.len(), if n > 1 { n - 1 } else { n });
         }
     }
@@ -368,18 +370,16 @@ fn entry_api() {
     }
     assert!(!map.__is_small());
     assert_eq!(map["zzz"], 2);
-    // A collected map of more than T entries is in the vector tier; an
-    // entry moves it to the tree first.
+    // A collected map of more than T entries is a tree from the start.
     let mut big: Map<String, Value> = numbered(2 * T)
         .into_iter()
         .map(|k| (k, Value::Null))
         .collect();
-    assert!(big.__is_small());
+    assert!(!big.__is_small());
     match big.entry("key0003") {
         Entry::Occupied(entry) => assert_eq!(entry.remove(), Value::Null),
         Entry::Vacant(_) => panic!("key0003 is present"),
     }
-    assert!(!big.__is_small());
     assert_eq!(big.len(), 2 * T - 1);
     match map.entry("key0005") {
         Entry::Occupied(entry) => {
@@ -599,5 +599,464 @@ fn shared_prefixes_and_zero_bytes() {
                 assert!(!map.contains_key(absent), "{absent:?} found");
             }
         }
+    }
+}
+
+/// Value-level helper: the entries of a map as owned pairs.
+fn pairs_of(map: &Map<String, Value>) -> Vec<(String, Value)> {
+    map.iter().map(|(k, v)| (k.to_owned(), v.clone())).collect()
+}
+
+/// An object in JSON text from `keys` in the given order, with value `i` for
+/// the key at position `i` of `keys`.
+fn object_text(keys: &[String], order: &[usize]) -> String {
+    let mut text = String::from("{");
+    for &i in order {
+        write!(text, "{}:{i},", to_string(&keys[i]).unwrap()).unwrap();
+    }
+    if !order.is_empty() {
+        text.pop();
+    }
+    text.push('}');
+    text
+}
+
+/// The orders a test feeds keys in: ascending, descending, and shuffled.
+fn orders(n: usize, seed: u64) -> Vec<Vec<usize>> {
+    let mut shuffled: Vec<usize> = (0..n).collect();
+    let mut rng = Rng(seed | 1);
+    for i in (1..n).rev() {
+        let j = usize::try_from(rng.below(i as u64 + 1)).unwrap();
+        shuffled.swap(i, j);
+    }
+    vec![(0..n).collect(), (0..n).rev().collect(), shuffled]
+}
+
+/// Keys that share their first 8 bytes or more (`customer_id`,
+/// `customer_name`; `x-amz-meta-*`; a long common prefix) in every tier, size
+/// and source order: found, missed, sorted, deduplicated and removed as a
+/// `BTreeMap` does it. The cached 8-byte prefix is the same for all of them, so
+/// every lookup and sort goes through the tail comparison.
+#[test]
+fn shared_prefix_keys_match_a_btreemap() {
+    type Shape = fn(usize) -> String;
+    let shapes: [(&str, Shape); 5] = [
+        ("customer", |i| format!("customer_{}", i * 7919 % 100_003)),
+        ("amz", |i| format!("x-amz-meta-{}", i * 31 % 9973)),
+        ("long", |i| {
+            format!(
+                "a_rather_long_shared_prefix_for_every_key_{:05}",
+                i * 17 % 90_001
+            )
+        }),
+        ("word", |i| format!("abcdefgh{}{i}", "z".repeat(i % 4))),
+        ("equal8", |i| format!("prefix00{i}")),
+    ];
+    for (name, shape) in shapes {
+        for n in [1usize, 2, 12, 20, T - 1, T, T + 1, 100, 700] {
+            let mut keys: Vec<String> = (0..n).map(shape).collect();
+            keys.sort();
+            keys.dedup();
+            let n = keys.len();
+            for (o, order) in orders(n, 5 + n as u64).iter().enumerate() {
+                let ctx = format!("{name} n={n} order={o}");
+                let model: BTreeMap<String, i64> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), i64::try_from(i).unwrap()))
+                    .collect();
+                let text = object_text(&keys, order);
+                let mut maps = vec![
+                    from_str::<Map<String, Value>>(&text).unwrap(),
+                    Document::parse(&text)
+                        .unwrap()
+                        .to_value()
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                    order
+                        .iter()
+                        .map(|&i| (keys[i].clone(), Value::from(i)))
+                        .collect(),
+                ];
+                let mut inserted = Map::new();
+                for &i in order {
+                    inserted.insert(keys[i].clone(), Value::from(i));
+                }
+                maps.push(inserted);
+                for mut map in maps {
+                    assert_same(&map, &model, &ctx);
+                    for key in &keys {
+                        assert_eq!(
+                            map.get(key.as_str()),
+                            model.get(key).map(|&v| Value::from(v)).as_ref(),
+                            "{ctx}: {key}"
+                        );
+                        // Neighbours of a key that are not keys.
+                        assert!(map.get(format!("{key}x").as_str()).is_none(), "{ctx}");
+                        assert!(
+                            map.get(&key[..key.len() - 1]).is_none()
+                                || model.contains_key(&key[..key.len() - 1]),
+                            "{ctx}"
+                        );
+                    }
+                    // Churn: remove and re-insert every key, then remove all.
+                    for &i in order {
+                        assert_eq!(map.remove(keys[i].as_str()), Some(Value::from(i)), "{ctx}");
+                        assert!(map.get(keys[i].as_str()).is_none(), "{ctx}");
+                        map.insert(keys[i].clone(), Value::from(i));
+                    }
+                    assert_same(&map, &model, &ctx);
+                    for &i in order.iter().rev() {
+                        assert!(map.remove(keys[i].as_str()).is_some(), "{ctx}");
+                    }
+                    assert!(map.is_empty(), "{ctx}");
+                }
+            }
+        }
+    }
+}
+
+/// A parsed object of more than T entries lives in the vector tier. Reading it
+/// or changing a value (`get_mut`, `value[key] = x`, an occupied entry) never
+/// moves it; the first eight inserts and removes happen in place, and the
+/// ninth moves it to the tree.
+#[test]
+fn parsed_large_map_changes_in_place_then_moves() {
+    for n in [T + 1, 300, 3000] {
+        for removals in [false, true] {
+            let keys = numbered(n);
+            let order: Vec<usize> = (0..n).rev().collect();
+            let mut value: Value = from_str(&object_text(&keys, &order)).unwrap();
+            let mut model: BTreeMap<String, Value> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), Value::from(i)))
+                .collect();
+            let check = |value: &Value, model: &BTreeMap<String, Value>, small: bool, ctx: &str| {
+                let map = value.as_object().unwrap();
+                assert_eq!(map.__is_small(), small, "{ctx}");
+                assert_eq!(
+                    pairs_of(map),
+                    model
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Vec<_>>(),
+                    "{ctx}"
+                );
+            };
+            // Changes of a value never move the map.
+            value["key0003"] = json!("x");
+            model.insert("key0003".to_owned(), json!("x"));
+            *value.get_mut("key0004").unwrap() = json!("y");
+            model.insert("key0004".to_owned(), json!("y"));
+            match value.as_object_mut().unwrap().entry("key0005") {
+                Entry::Occupied(entry) => *entry.into_mut() = json!("z"),
+                Entry::Vacant(_) => panic!("key0005 is present"),
+            }
+            model.insert("key0005".to_owned(), json!("z"));
+            value
+                .as_object_mut()
+                .unwrap()
+                .entry("key0006")
+                .and_modify(|v| *v = json!("w"))
+                .or_default();
+            model.insert("key0006".to_owned(), json!("w"));
+            check(&value, &model, true, &format!("n={n} value changes"));
+            // Eight structural changes in place.
+            for i in 0..8usize {
+                let map = value.as_object_mut().unwrap();
+                if removals {
+                    let key = keys[20 + i].clone();
+                    if i % 2 == 0 {
+                        assert!(map.remove(key.as_str()).is_some());
+                    } else {
+                        match map.entry(key.as_str()) {
+                            Entry::Occupied(entry) => assert_eq!(entry.remove_entry().0, key),
+                            Entry::Vacant(_) => panic!("{key} is present"),
+                        }
+                    }
+                    model.remove(&key);
+                } else {
+                    let key = format!("new{i}");
+                    if i % 2 == 0 {
+                        map.insert(key.clone(), Value::from(i));
+                    } else {
+                        value[key.as_str()] = Value::from(i);
+                    }
+                    model.insert(key, Value::from(i));
+                }
+                check(&value, &model, true, &format!("n={n} in place {i}"));
+            }
+            // The next change moves it, once; the map stays right.
+            let map = value.as_object_mut().unwrap();
+            if removals {
+                assert!(map.remove(keys[40].as_str()).is_some());
+                model.remove(&keys[40]);
+            } else {
+                map.insert("new9".to_owned(), Value::from(9));
+                model.insert("new9".to_owned(), Value::from(9));
+            }
+            // At T + 1 entries a removal cannot move it: it is at T or fewer.
+            let moved = !(removals && n == T + 1);
+            let small_after = !moved || value.as_object().unwrap().len() <= T;
+            check(&value, &model, small_after, &format!("n={n} ninth change"));
+        }
+    }
+}
+
+/// A collected map of up to T entries is in the vector tier, of more in a
+/// tree (which keeps the `String`s, as `BTreeMap::from_iter` does); the last
+/// value of a repeated key wins and the order is by key, whatever the source
+/// order.
+#[test]
+fn collect_tiers_order_and_repeats() {
+    for n in [0usize, 1, 2, T - 1, T, T + 1, 1000] {
+        let keys = numbered(n);
+        for (o, order) in orders(n, 11 + n as u64).into_iter().enumerate() {
+            // Every key twice, or once: the first copy with a stale value.
+            let twice = o % 2 == 0;
+            let stale = if twice { order.clone() } else { Vec::new() };
+            let pairs: Vec<(String, Value)> = stale
+                .iter()
+                .map(|&i| (keys[i].clone(), Value::from(-1)))
+                .chain(order.iter().map(|&i| (keys[i].clone(), Value::from(i))))
+                .collect();
+            let count = pairs.len();
+            let map: Map<String, Value> = pairs.into_iter().collect();
+            // The tier is chosen by the number of pairs given.
+            assert_eq!(map.__is_small(), count <= T, "n = {n}, {count} pairs");
+            let model: BTreeMap<String, i64> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), i64::try_from(i).unwrap()))
+                .collect();
+            assert_same(&map, &model, &format!("collect n = {n}"));
+        }
+    }
+    // `Map::from([...])` and `extend` agree.
+    let mut map = Map::from([("b".to_owned(), json!(1)), ("a".to_owned(), json!(2))]);
+    map.extend([("c".to_owned(), json!(3)), ("a".to_owned(), json!(4))]);
+    assert_eq!(to_string(&map).unwrap(), r#"{"a":4,"b":1,"c":3}"#);
+}
+
+/// `with_capacity` reserves room for up to T entries, and a larger map still
+/// starts in the vector tier and grows into the tree as it fills.
+#[test]
+fn with_capacity_starts_small() {
+    for capacity in [0usize, 1, 12, T, T + 1, 1_000_000_000] {
+        let mut map = Map::with_capacity(capacity);
+        assert!(map.is_empty() && map.__is_small(), "capacity {capacity}");
+        for key in numbered(3) {
+            map.insert(key, Value::Null);
+        }
+        assert!(map.__is_small(), "capacity {capacity}");
+        assert_eq!(map.len(), 3);
+    }
+}
+
+/// `to_value` of a struct, an enum struct variant and a map builds the same
+/// map as `json!` and keeps its fields in key order.
+#[test]
+fn to_value_of_structs() {
+    #[derive(serde::Serialize)]
+    struct Record<'a> {
+        zeta: u8,
+        alpha: &'a str,
+        mid: Option<u8>,
+        list: Vec<u8>,
+    }
+    #[derive(serde::Serialize)]
+    enum Shape {
+        Rect { w: u8, h: u8 },
+    }
+    let value = blazingly_json::to_value(&Record {
+        zeta: 1,
+        alpha: "a",
+        mid: None,
+        list: vec![1, 2],
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({"zeta": 1, "alpha": "a", "mid": null, "list": [1, 2]})
+    );
+    assert_eq!(
+        to_string(&value).unwrap(),
+        r#"{"alpha":"a","list":[1,2],"mid":null,"zeta":1}"#
+    );
+    let value = blazingly_json::to_value(&Shape::Rect { w: 2, h: 3 }).unwrap();
+    assert_eq!(value, json!({"Rect": {"w": 2, "h": 3}}));
+    let big: BTreeMap<String, usize> = numbered(200).into_iter().zip(0..).collect();
+    let value = blazingly_json::to_value(&big).unwrap();
+    assert_eq!(value.as_object().unwrap().len(), 200);
+    assert_eq!(value["key0199"], 199);
+}
+
+/// Deserializing a `Map` from other formats: byte-string keys (CBOR,
+/// `MessagePack`) that are UTF-8, a unit as an empty map, and the same error
+/// text for a key that is not a string as 0.2 gave.
+#[test]
+fn deserializes_from_generic_formats() {
+    use serde::de::value::{Error, MapDeserializer, UnitDeserializer};
+    use serde::Deserialize;
+    let pairs: Vec<(&[u8], i32)> = vec![(&b"k1"[..], 1), (&b"k0"[..], 2)];
+    let map = Map::<String, Value>::deserialize(MapDeserializer::<_, Error>::new(
+        pairs.clone().into_iter(),
+    ))
+    .unwrap();
+    assert_eq!(to_string(&map).unwrap(), r#"{"k0":2,"k1":1}"#);
+    let value = Value::deserialize(MapDeserializer::<_, Error>::new(pairs.into_iter())).unwrap();
+    assert_eq!(to_string(&value).unwrap(), r#"{"k0":2,"k1":1}"#);
+    let bad: Vec<(&[u8], i32)> = vec![(&[0xff, 0xfe][..], 1)];
+    assert!(
+        Map::<String, Value>::deserialize(MapDeserializer::<_, Error>::new(bad.into_iter()))
+            .is_err()
+    );
+    let unit = Map::<String, Value>::deserialize(UnitDeserializer::<Error>::new()).unwrap();
+    assert!(unit.is_empty());
+    let error = Map::<String, Value>::deserialize(MapDeserializer::<_, Error>::new(
+        vec![(1i32, 2i32)].into_iter(),
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(error.ends_with("expected a string"), "{error}");
+}
+
+/// A key type whose visitor takes only `visit_string` still deserializes from a
+/// `Value`, whatever the tier of the map (0.2 handed keys over as `String`s).
+#[test]
+fn keys_reach_visit_string() {
+    use serde::de::{Deserializer, Visitor};
+    use serde::Deserialize;
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct OnlyString(String);
+    impl<'de> Deserialize<'de> for OnlyString {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Only;
+            // The point of the test: a visitor with only 'visit_string'.
+            #[allow(clippy::serde_api_misuse)]
+            impl Visitor<'_> for Only {
+                type Value = OnlyString;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("an owned string")
+                }
+                fn visit_string<E>(self, key: String) -> Result<OnlyString, E> {
+                    Ok(OnlyString(key))
+                }
+            }
+            deserializer.deserialize_string(Only)
+        }
+    }
+    let small: BTreeMap<OnlyString, i32> = from_value(json!({"a": 1, "b": 2})).unwrap();
+    assert_eq!(small.len(), 2);
+    let mut object = Map::new();
+    for (i, key) in numbered(2 * T).into_iter().enumerate() {
+        object.insert(key, Value::from(i));
+    }
+    let large: BTreeMap<OnlyString, usize> = from_value(Value::Object(object)).unwrap();
+    assert_eq!(large.len(), 2 * T);
+}
+/// Maps whose keys all share a head of a random length (so the vector tier
+/// skips it in its prefixes): inserts and removals at the ends of the key
+/// order shorten, lengthen and lose that head, and every lookup and the order
+/// still match a `BTreeMap`, from a parsed start and from an empty one.
+#[test]
+fn common_head_changes_match_a_btreemap() {
+    for seed in 1..80u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+        let head_len = usize::try_from(rng.below(24)).unwrap();
+        let head: String = "tenant/acme/users/profile_"
+            .chars()
+            .cycle()
+            .take(head_len)
+            .collect();
+        let tail = |rng: &mut Rng| -> String {
+            let len = usize::try_from(rng.below(13)).unwrap();
+            (0..len)
+                .map(|_| match rng.below(8) {
+                    0 => '\0',
+                    n => char::from(b'a' + u8::try_from(n).unwrap()),
+                })
+                .collect()
+        };
+        let make = |rng: &mut Rng| -> String {
+            match rng.below(40) {
+                // A key that shares only part of the head, or none of it.
+                0 => {
+                    let keep = usize::try_from(rng.below(head_len as u64 + 1)).unwrap();
+                    format!("{}{}", &head[..keep], tail(rng))
+                }
+                // A key before or after every other: a shorter or longer head.
+                1 => format!("{}~", &head[..head_len / 2]),
+                2 => format!("{head}\u{1}"),
+                _ => format!("{head}{}", tail(rng)),
+            }
+        };
+        let mut map: Map<String, Value> = Map::new();
+        let mut model: BTreeMap<String, i64> = BTreeMap::new();
+        if seed % 2 == 0 {
+            let count = usize::try_from(rng.below(200)).unwrap();
+            let mut text = String::from("{");
+            for i in 0..count {
+                let k = make(&mut rng);
+                if i > 0 {
+                    text.push(',');
+                }
+                write!(text, "{}:{i}", to_string(&k).unwrap()).unwrap();
+                model.insert(k, i64::try_from(i).unwrap());
+            }
+            text.push('}');
+            map = if seed % 4 == 0 {
+                from_str(&text).unwrap()
+            } else {
+                Document::parse(&text)
+                    .unwrap()
+                    .to_value()
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            };
+            assert_same(&map, &model, &format!("seed {seed} parsed"));
+        }
+        for step in 0..1500i64 {
+            let k = make(&mut rng);
+            match rng.below(6) {
+                0..=2 => {
+                    assert_eq!(
+                        map.insert(k.clone(), Value::from(step)),
+                        model.insert(k, step).map(Value::from)
+                    );
+                }
+                3 => assert_eq!(map.remove(k.as_str()), model.remove(&k).map(Value::from)),
+                4 => {
+                    // The smallest or the largest key: the ends move the head.
+                    let end = if step % 2 == 0 {
+                        model.keys().next()
+                    } else {
+                        model.keys().next_back()
+                    }
+                    .cloned();
+                    if let Some(end) = end {
+                        assert_eq!(
+                            map.remove(end.as_str()),
+                            model.remove(&end).map(Value::from)
+                        );
+                    }
+                }
+                _ => assert_eq!(
+                    map.get(k.as_str()),
+                    model.get(&k).map(|&v| Value::from(v)).as_ref()
+                ),
+            }
+            assert_eq!(map.len(), model.len());
+            if step % 40 == 0 {
+                assert_same(&map, &model, &format!("seed {seed} step {step}"));
+                for key in model.keys() {
+                    assert!(map.contains_key(key.as_str()), "seed {seed}: {key:?}");
+                }
+            }
+        }
+        assert_same(&map, &model, &format!("seed {seed} end"));
     }
 }

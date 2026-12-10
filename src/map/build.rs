@@ -129,8 +129,7 @@ impl ObjectBuilder {
         if let Some(tree) = self.spill {
             return tree.finish();
         }
-        self.small.sort_dedup();
-        self.small.trim();
+        self.small.finish_parse();
         Map::from_small(self.small)
     }
 }
@@ -198,7 +197,7 @@ impl Visitor<'_> for KeySeed<'_> {
     type Value = ParsedKey;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a string key")
+        formatter.write_str("a string")
     }
 
     #[inline]
@@ -211,6 +210,25 @@ impl Visitor<'_> for KeySeed<'_> {
             }
             _ => ParsedKey::Owned(key.to_owned()),
         })
+    }
+
+    /// A key from a format with byte strings (CBOR, `MessagePack`): UTF-8 text,
+    /// as `String::deserialize` took it.
+    fn visit_bytes<E: serde::de::Error>(self, key: &[u8]) -> Result<ParsedKey, E> {
+        match core::str::from_utf8(key) {
+            Ok(key) => self.visit_str(key),
+            Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(key), &self)),
+        }
+    }
+
+    fn visit_byte_buf<E: serde::de::Error>(self, key: Vec<u8>) -> Result<ParsedKey, E> {
+        match String::from_utf8(key) {
+            Ok(key) => self.visit_string(key),
+            Err(error) => Err(E::invalid_value(
+                serde::de::Unexpected::Bytes(error.as_bytes()),
+                &self,
+            )),
+        }
     }
 
     #[inline]

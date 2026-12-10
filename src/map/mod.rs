@@ -121,14 +121,12 @@ impl Map {
         Self::from_repr(Repr::Small(Small::new()))
     }
 
-    /// An empty map with room for `capacity` entries.
+    /// An empty map with room for `capacity` entries (for up to 64 of them:
+    /// a larger map grows in a tree, which has no room to reserve).
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        if capacity > SMALL_MAX {
-            Self::from_repr(Repr::Large(tree(BTreeMap::new())))
-        } else {
-            Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
-        }
+        let capacity = capacity.min(SMALL_MAX);
+        Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
     }
 
     const fn from_repr(repr: Repr) -> Self {
@@ -156,18 +154,18 @@ impl Map {
     }
 
     /// Builds a map from pairs in any order; of a repeated key the last value
-    /// is kept.
+    /// is kept. More than `SMALL_MAX` pairs go straight into a tree, which
+    /// keeps their `String`s as they are, as `BTreeMap::from_iter` does.
     pub(crate) fn from_pairs(pairs: Vec<(String, Value)>) -> Self {
+        if pairs.len() > SMALL_MAX {
+            return Self::from_repr(Repr::Large(tree(pairs.into_iter().collect())));
+        }
         let key_bytes: usize = pairs.iter().map(|(key, _)| key.len()).sum();
         if !small::fits(0, key_bytes) {
             return Self::from_repr(Repr::Large(tree(pairs.into_iter().collect())));
         }
-        let mut small = Small::with_capacity(pairs.len(), key_bytes);
-        for (key, value) in pairs {
-            // Cannot fail: the total was checked above.
-            let _ = small.push_unsorted(&key, value);
-        }
-        small.sort_dedup();
+        let mut small = Small::from_pairs(pairs, key_bytes);
+        small.finish_parse();
         Self::from_small(small)
     }
 
@@ -286,14 +284,64 @@ impl Map {
 
     /// Inserts a key the small tier does not have at `index`, growing into the
     /// large tier when it is full.
-    fn insert_new(&mut self, index: usize, key: String, value: Value) -> &mut Value {
+    fn insert_new(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
         if !matches!(&self.repr, Repr::Small(small) if small.has_room(key.len())) {
-            return self.large_mut().entry(key).or_insert(value);
+            return self.large_mut().entry(key.to_owned()).or_insert(value);
         }
         match &mut self.repr {
-            Repr::Small(small) => small.insert_at(index, &key, value),
-            Repr::Large(large) => large.entry(key).or_insert(value),
+            Repr::Small(small) => small.insert_at(index, key, value),
+            Repr::Large(large) => large.entry(key.to_owned()).or_insert(value),
         }
+    }
+
+    /// The value of `key`, inserting `Null` first if it is not there: what
+    /// `value[key] = x` needs. A key that is there costs one search and no
+    /// allocation; a new key is copied into the small tier as text.
+    pub(crate) fn get_or_insert_null(&mut self, key: &str) -> &mut Value {
+        let found = match &self.repr {
+            Repr::Small(small) => Some(small.search(key.as_bytes())),
+            Repr::Large(_) => None,
+        };
+        match found {
+            Some(Ok(index)) => self.small_value_mut(index),
+            Some(Err(index)) => self.insert_new(index, key, Value::Null),
+            None => self.large_mut().entry(key.to_owned()).or_default(),
+        }
+    }
+
+    /// The value of entry `index` of a map in the small tier.
+    pub(super) fn small_value_mut(&mut self, index: usize) -> &mut Value {
+        match &mut self.repr {
+            Repr::Small(small) => small.value_mut(index),
+            Repr::Large(_) => unreachable!("an index into the small tier of a large map"),
+        }
+    }
+
+    /// Removes the entry at `index` of a map in the small tier and returns its
+    /// value; a parsed map out of changes in place moves to the tree first.
+    pub(super) fn remove_small_value(&mut self, index: usize) -> Value {
+        if let Repr::Small(small) = &mut self.repr {
+            if small.can_remove() {
+                return small.remove_value(index);
+            }
+        }
+        self.remove_small_entry(index).1
+    }
+
+    /// [`Map::remove_small_value`], with the key.
+    pub(super) fn remove_small_entry(&mut self, index: usize) -> (String, Value) {
+        if let Repr::Small(small) = &mut self.repr {
+            if small.can_remove() {
+                return small.remove_entry(index);
+            }
+        }
+        let key = match &self.repr {
+            Repr::Small(small) => small.entry(index).0.to_owned(),
+            Repr::Large(_) => unreachable!("an index into the small tier of a large map"),
+        };
+        let removed = self.large_mut().remove_entry(key.as_str());
+        self.shrink_if_small();
+        removed.unwrap_or_default()
     }
 
     /// The large tier, moving the map into it first if needed.
@@ -351,10 +399,11 @@ impl Map {
             }
             Repr::Small(small) => {
                 let index = small.index_of(key.as_ref().as_bytes())?;
-                if small.len() <= SMALL_MAX {
+                if small.can_remove() {
                     return Some(small.remove_value(index));
                 }
-                // A parsed map of more than SMALL_MAX entries: to the tree.
+                // A parsed map of more than SMALL_MAX entries, out of changes
+                // in place: to the tree.
                 let removed = self.large_mut().remove(key);
                 self.shrink_if_small();
                 removed
@@ -376,7 +425,7 @@ impl Map {
             }
             Repr::Small(small) => {
                 let index = small.index_of(key.as_ref().as_bytes())?;
-                if small.len() <= SMALL_MAX {
+                if small.can_remove() {
                     return Some(small.remove_entry(index));
                 }
                 let removed = self.large_mut().remove_entry(key);
@@ -390,8 +439,8 @@ impl Map {
     pub fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_> {
         let key = key.into();
         let found = match &self.repr {
-            Repr::Small(small) if small.len() <= SMALL_MAX => Some(small.search(key.as_bytes())),
-            _ => None,
+            Repr::Small(small) => Some(small.search(key.as_bytes())),
+            Repr::Large(_) => None,
         };
         match found {
             Some(Ok(index)) => Entry::Occupied(OccupiedEntry::small(self, index)),
@@ -477,6 +526,7 @@ fn small_from_sorted(map: BTreeMap<String, Value>) -> Result<Small, BTreeMap<Str
         // Cannot fail: the total was checked above.
         let _ = small.push_unsorted(&key, value);
     }
+    small.refresh_common();
     Ok(small)
 }
 
