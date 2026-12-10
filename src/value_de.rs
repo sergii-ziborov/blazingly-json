@@ -140,9 +140,25 @@ impl<'de> de::Deserializer<'de> for Value {
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         visitor: V,
     ) -> Result<V::Value> {
+        if name == crate::decimal::DECIMAL_TOKEN {
+            return match self {
+                // A number kept as text is handed over whole, even when its
+                // text is how an `f64` prints, so no digit is lost.
+                Self::Number(number) => match number.text() {
+                    Some(text) => visitor.visit_map(crate::number::NumberTokenMap::new(
+                        Cow::Owned(text.to_owned()),
+                    )),
+                    None => number.visit(visitor),
+                },
+                Self::String(text) => visitor.visit_string(text),
+                // An object is rejected, one shaped like the number token too:
+                // the same as a text input.
+                other => Err(type_error("a decimal number", &other)),
+            };
+        }
         visitor.visit_newtype_struct(self)
     }
 

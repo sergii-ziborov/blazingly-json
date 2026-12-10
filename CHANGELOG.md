@@ -31,6 +31,71 @@ no trait bound is added.
   without it a minimal `core` trait (implemented for `&[u8]` and `&mut R`),
   like the existing `io::Write` shim, and `ErrorKind::Interrupted` and
   `WouldBlock` for it. Existing code is unaffected.
+- `Decimal`: an exact decimal number for money, with up to 38 significant
+  digits and a scale of 0..=38 (like SQL `DECIMAL(38, s)`), in `Copy` 20 bytes
+  with no heap use, no new dependency and no allocation in `Decimal` itself (it
+  builds for the embedded targets, `riscv32imc` included; the crate as a whole
+  still needs the `alloc` feature and, in a final `no_std` binary, a
+  `#[global_allocator]`). The digits and the scale are kept as
+  written (`19.90` prints back as `19.90`); equality, ordering and hashing are
+  by value (`1.50 == 1.5`), `is_identical` also compares the scale, and there is
+  no negative zero. `Decimal::from_json_number` and `FromStr` read exactly the
+  JSON number grammar (an exponent is applied to the digits; `1e999999999` is an
+  error at once, with no work proportional to the exponent). Arithmetic is
+  checked: `checked_add`, `checked_sub`, `checked_mul`, an order-independent
+  `checked_sum` (wide accumulator), `checked_mul_round` and `checked_div_round`
+  (the exact product or quotient, rounded once), `round_dp`, `rescale`,
+  `rescale_exact` and `to_minor_units`. Rounding always names a `RoundingMode`
+  (`HalfEven`, `HalfAwayFromZero`, `HalfTowardZero`, `AwayFromZero`,
+  `TowardZero`, `Ceiling`, `Floor`, with the Java, `rust_decimal` and C# names as
+  `#[doc(alias)]`); there is no default and there are no panicking operators.
+  `to_text()` prints plain notation into a 41-byte stack buffer, `Display`
+  honours width, flags and precision (padding, or rounding half to even).
+  Conversions: `From` the integer types up to 64 bits, `TryFrom<i128/u128>`,
+  `TryFrom<Decimal>` for `i64/i128/u64/u128` (whole numbers only),
+  `from_f64_lossy` and `to_f64_lossy` (named for what they do; no `From<f64>`).
+  Checked against `bigdecimal` and `rust_decimal` in `ci/decimal-diff` (a crate
+  of its own, so neither is a dependency): about 128 million parse, format,
+  arithmetic, rounding and comparison cases without a difference. Flash on
+  `riscv32imc` (size probes `decimal` and `decimal_arith`, budgeted in CI):
+  parse and print 5 620 bytes, with add, rounded multiply and divide and compare
+  17 420; nothing when `Decimal` is not used. README: "Exact decimals for money".
+- `Decimal` and serde. **Reading is strict:** a `Decimal` is read from a JSON
+  number exactly, with the digits and scale as written and never through an
+  `f64` (this crate's text deserializer hands it the number token; so does
+  `serde_json`'s `arbitrary_precision`), from an integer (`i64`, `u64`, `i128`,
+  `u128`), and from a string in plain notation (`"19.90"`; an exponent in a
+  string is a syntax error). A number that reaches it as an `f64` is an error
+  (`DecimalErrorKind::InexactFloat`, with a message that does not depend on the
+  format), whatever its digits: the paths where that happens are serde's buffers
+  (`flatten`, `tag`, `untagged`), `from_value`, `serde_json` without its
+  `arbitrary_precision`, and float-only formats such as TOML. The README has the
+  table, path by path; every path is exact or an error, and none changes an
+  amount silently (a one-entry `{"$serde_json::private::Number":"19.90"}` object
+  is the number it holds where serde buffers the input, and an error on the
+  direct typed read: always the amount the document spells; with
+  `arbitrary_precision`, `from_value` of an integer above `u64` into a `flatten`,
+  `tag` or `untagged` target is an error, as in `serde_json`). **Writing is a string:** every serializer writes
+  `"19.90"`, scale kept. `decimal::serde::number` (and `::option`) writes a bare
+  number through this crate's serializers instead (a string elsewhere), and
+  `decimal::serde::lenient` (and `::option`) also reads an `f64` of at most 15
+  significant digits and below 2^53 (so a big integer that a reader turned into
+  a float is an error, never `1e22`; the limits are documented there). `to_value` and `json!`
+  hold `Value::String` (the number text with `arbitrary_precision`) and never
+  fail or panic. `Number`, `Value` and `DocValue` have `as_decimal` (exact, `None`
+  for an `f64`) and `as_decimal_lossy` (with the 15-digit guard);
+  `Number::from_decimal` returns `None` where a `Number` cannot hold the value
+  exactly; `Field::decimal` reads an object member; `From<DecimalError> for
+  Error`; `#[derive(JsonObject)]` accepts `Decimal` fields (a bare `Decimal` or a path
+  through `blazingly_json`; a field typed `money::Decimal` through any other
+  module is still your own object type, as in 0.2.0, and a user type imported
+  by the bare name `Decimal` needs `#[blazingly(nested)]` on the field). A map key is the
+  plain-notation string, and keys equal by value (`1.5`, `1.50`) collide. The
+  deserializer's number scan is not generic, so newtype structs that are not a
+  `Decimal` pay nothing: a new `newtype` size probe is smaller than before
+  (26 114 bytes on `riscv32imc`, from 26 168) and every other probe is
+  unchanged; a struct with a `Decimal` field, parsed and written back, is 32 926
+  bytes (`decimal_serde`), against 38 948 with an `f64`.
 - Opt-in `float-table` feature (no dependency): the float parser gets `core`'s
   full table of powers of five (651 entries, 10.4 KB) in place of the 129-entry
   table and its composition for large exponents, so Eisel-Lemire covers every

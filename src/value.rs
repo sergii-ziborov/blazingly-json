@@ -1,4 +1,4 @@
-use crate::{Error, Map, Number};
+use crate::{Decimal, Error, Map, Number};
 use core::fmt;
 use core::mem;
 use core::ops::{Index, IndexMut};
@@ -112,6 +112,41 @@ impl Value {
         match self {
             Self::Number(value) => value.as_f64(),
             _ => None,
+        }
+    }
+
+    /// The value as a [`Decimal`], exactly: a number as [`Number::as_decimal`]
+    /// reads it (`None` for an `f64`), or a string in plain notation
+    /// (`"19.90"`), which is how [`to_value`](crate::to_value) holds a
+    /// `Decimal` unless `arbitrary_precision` is on. `None` for anything else.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::Value;
+    ///
+    /// let value = Value::String("19.90".into());
+    /// assert_eq!(value.as_decimal().unwrap().to_string(), "19.90");
+    /// assert_eq!(Value::from(7_u64).as_decimal().unwrap().to_string(), "7");
+    /// assert_eq!(Value::from(19.9).as_decimal(), None);
+    /// ```
+    #[must_use]
+    pub fn as_decimal(&self) -> Option<Decimal> {
+        match self {
+            Self::Number(value) => value.as_decimal(),
+            Self::String(value) => crate::decimal::serde::parse_plain(value).ok(),
+            _ => None,
+        }
+    }
+
+    /// Like [`Value::as_decimal`], and a floating-point number too when its
+    /// shortest text has at most 15 significant digits: see
+    /// [`Number::as_decimal_lossy`] for what that does and does not guarantee.
+    #[must_use]
+    pub fn as_decimal_lossy(&self) -> Option<Decimal> {
+        match self {
+            Self::Number(value) => value.as_decimal_lossy(),
+            _ => self.as_decimal(),
         }
     }
 

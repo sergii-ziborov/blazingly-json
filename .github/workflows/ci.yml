@@ -46,6 +46,12 @@ jobs:
       # serde_json's arbitrary_precision is global to a build, so the
       # differential against it is a crate of its own.
       - run: cargo test --locked --manifest-path tests/ap_differential/Cargo.toml
+      # Decimal against rust_decimal and bigdecimal (a crate of its own: those
+      # crates are not dependencies of the library, and rust_decimal needs a
+      # newer compiler than the library's MSRV). A million cases per property.
+      - run: cargo test --locked --release --manifest-path ci/decimal-diff/Cargo.toml
+        env:
+          BJ_DIFF_CASES: "1000000"
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
       - run: cargo clippy --locked --all-features --examples -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,derive --lib --tests -- -D warnings
@@ -146,6 +152,12 @@ jobs:
           BUDGET_doc_riscv32imc: "25000"
           BUDGET_ser_riscv32imc: "10000"
           BUDGET_typed_table_riscv32imc: "48500"
+          BUDGET_decimal_riscv32imc: "6000"
+          BUDGET_decimal_arith_riscv32imc: "18000"
+          # Newtype structs and no Decimal: serde's newtype dispatch must not pay
+          # for Decimal (26 168 bytes before the type existed).
+          BUDGET_newtype_riscv32imc: "26500"
+          BUDGET_decimal_serde_riscv32imc: "33500"
         run: |
           { echo '### Flash size of the probes (bytes, opt-level z, LTO)'; echo; ci/size-report.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
   fuzz:

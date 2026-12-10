@@ -24,6 +24,10 @@ parse_only = [] # typed parse only
 value = []      # parse into Value, read three fields
 doc = []        # parse into Document, read three fields
 ser = []        # serialize a struct only
+newtype = []    # newtype structs (no Decimal): parse and serialize back
+decimal_serde = [] # a serde-derive struct with a Decimal: parse and serialize back
+decimal = []    # Decimal: parse a JSON number and print it back
+decimal_arith = [] # the same, plus add, rounded multiply and divide, compare
 empty = []      # allocator and panic handler only
 typed_table = ["typed", "blazingly-json/float-table"] # typed, with the full table of powers of five
 

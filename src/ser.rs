@@ -538,9 +538,17 @@ impl<'a, W: Output, F: Formatter> ser::Serializer for &'a mut Serializer<W, F> {
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
-        _name: &'static str,
+        name: &'static str,
         value: &T,
     ) -> Result<()> {
+        // `decimal::serde::number`: the text of a `Decimal` as a bare number.
+        // The default `Decimal` goes through the fall-through as a string.
+        if name == crate::decimal::DECIMAL_NUMBER_TOKEN {
+            return value.serialize(RawValueStrEmitter {
+                serializer: self,
+                number: true,
+            });
+        }
         value.serialize(self)
     }
 
@@ -1494,9 +1502,12 @@ impl ser::Serializer for ValueSerializer {
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
         self,
-        _name: &'static str,
+        name: &'static str,
         value: &T,
     ) -> Result<Value> {
+        if name == crate::decimal::DECIMAL_TOKEN || name == crate::decimal::DECIMAL_NUMBER_TOKEN {
+            return value.serialize(self).map(decimal_value);
+        }
         value.serialize(self)
     }
 
@@ -1561,6 +1572,19 @@ impl ser::Serializer for ValueSerializer {
     fn collect_str<T: fmt::Display + ?Sized>(self, value: &T) -> Result<Value> {
         Ok(Value::String(value.to_string()))
     }
+}
+
+/// The `Value` of a `Decimal`, given its text as a `Value::String`: the string
+/// (exact, with its scale, and it never fails), or with `arbitrary_precision` a
+/// number kept as that text.
+fn decimal_value(value: Value) -> Value {
+    #[cfg(feature = "arbitrary_precision")]
+    if let Value::String(text) = &value {
+        if let Some(number) = Number::from_text(Cow::Borrowed(text)) {
+            return Value::Number(number);
+        }
+    }
+    value
 }
 
 enum ValueCompoundKind {

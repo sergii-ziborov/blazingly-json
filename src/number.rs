@@ -4,7 +4,7 @@ use serde::de::{DeserializeSeed, MapAccess};
 use serde::{Deserialize, Serialize};
 
 use crate::prelude::*;
-use crate::Error;
+use crate::{Decimal, Error};
 
 /// Serde's private name for a number carried as its JSON text.
 ///
@@ -185,6 +185,86 @@ impl Number {
             Repr::U64(value) => Some(*value as f64),
             Repr::F64(value) => Some(*value),
             Repr::Text(text) => text_f64(text),
+        }
+    }
+
+    /// The number as a [`Decimal`], exactly: an integer, or a number kept as
+    /// text (an integer outside the 64-bit range, and with
+    /// `arbitrary_precision` also a fraction or exponent, with the scale as
+    /// written). `None` for an `f64`, which cannot be trusted to hold the digits
+    /// that were written, and for a value outside the range of a `Decimal`.
+    /// [`Number::as_decimal_lossy`] accepts an `f64` too.
+    ///
+    /// Without `arbitrary_precision` a parsed fraction is an `f64`, so this is
+    /// `None` for it (read it from a `Document`, a typed field, or a string
+    /// instead).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::Number;
+    ///
+    /// let wide: Number = "123456789012345678901234567890".parse()?;
+    /// assert_eq!(
+    ///     wide.as_decimal().map(|d| d.to_string()).as_deref(),
+    ///     Some("123456789012345678901234567890"),
+    /// );
+    /// assert_eq!(Number::from_f64(19.9).unwrap().as_decimal(), None);
+    /// # Ok::<(), blazingly_json::Error>(())
+    /// ```
+    #[must_use]
+    pub fn as_decimal(&self) -> Option<Decimal> {
+        match &self.0 {
+            Repr::I64(value) => Some(Decimal::from(*value)),
+            Repr::U64(value) => Some(Decimal::from(*value)),
+            Repr::F64(_) => None,
+            Repr::Text(text) => Decimal::from_json_number(text.as_bytes()).ok(),
+        }
+    }
+
+    /// Like [`Number::as_decimal`], and an `f64` too when its shortest text has
+    /// at most 15 significant digits (so `19.9` is `19.9`, with the scale of
+    /// that text). It is exact for any number written with at most 15 digits.
+    /// An `f64` of 2^53 (about 9.007e15) or more is `None`: a big integer that
+    /// was turned into a float (`10000000000000000000001` is `1e22`) is not
+    /// taken for the number it stands for. It cannot see a fraction written with
+    /// 16 or more digits that rounds to a double printing in 15 or fewer:
+    /// `0.1000000000000000000001` gives `0.1`.
+    #[must_use]
+    pub fn as_decimal_lossy(&self) -> Option<Decimal> {
+        match &self.0 {
+            Repr::F64(value) => crate::decimal::serde::from_f64_guarded(*value).ok(),
+            _ => self.as_decimal(),
+        }
+    }
+
+    /// A number holding `value` exactly, as `serde_json`'s `Number` cannot: with
+    /// `arbitrary_precision` always, with the digits and scale as `value`
+    /// prints. Without it a `Number` holds an integer exactly and a fraction
+    /// only as an `f64`, so this is `Some` for a whole number at scale 0 and
+    /// `None` for anything with a scale (`19.90`, and `2.00` too, whose scale
+    /// an integer cannot keep). Convert such a value to
+    /// [`Value::String`](crate::Value::String) instead, which is what
+    /// [`to_value`](crate::to_value) does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::{Decimal, Number};
+    ///
+    /// let whole: Decimal = "1234".parse()?;
+    /// assert_eq!(Number::from_decimal(whole).unwrap().as_i64(), Some(1234));
+    /// # Ok::<(), blazingly_json::DecimalError>(())
+    /// ```
+    #[must_use]
+    pub fn from_decimal(value: Decimal) -> Option<Self> {
+        #[cfg(feature = "arbitrary_precision")]
+        {
+            Self::from_text(Cow::Owned(String::from(value.to_text().as_str())))
+        }
+        #[cfg(not(feature = "arbitrary_precision"))]
+        {
+            (value.scale() == 0).then(|| Self::from(value.mantissa()))
         }
     }
 

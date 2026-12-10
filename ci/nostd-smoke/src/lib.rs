@@ -58,3 +58,14 @@ pub fn sum_array(data: &[u8]) -> Option<u64> {
     }
     Some(sum)
 }
+
+/// `Decimal` never allocates: parse, add, round and print into a stack
+/// buffer, in a `#![no_std]` crate that imports nothing from `alloc`.
+pub fn decimal_total(a: &str, b: &str) -> Option<blazingly_json::DecimalText> {
+    use blazingly_json::{Decimal, RoundingMode};
+    let a: Decimal = a.parse().ok()?;
+    let b: Decimal = b.parse().ok()?;
+    let sum = a.checked_add(b)?;
+    let vat = sum.checked_mul_round("0.05".parse().ok()?, 2, RoundingMode::HalfEven)?;
+    Some(vat.to_text())
+}

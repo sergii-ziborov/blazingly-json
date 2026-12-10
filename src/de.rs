@@ -1,3 +1,4 @@
+use crate::decimal::DECIMAL_TOKEN;
 use crate::map_key::KeyDeserializer;
 use crate::raw::RAW_JSON_TOKEN;
 use crate::raw_value::RAW_VALUE_TOKEN;
@@ -491,6 +492,19 @@ impl<'de> Field<'_, 'de> {
     pub fn deserialize<T: Deserialize<'de>>(self) -> Result<T> {
         self.deserializer.value_pending = false;
         T::deserialize(&mut *self.deserializer)
+    }
+
+    /// Decodes this member as a [`Decimal`](crate::Decimal), exactly: from a
+    /// JSON number, with the digits and scale as written (never through an
+    /// `f64`), or from a string in plain notation (`"19.90"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the value is neither, or does not fit a `Decimal`
+    /// (38 digits, scale 0..=38).
+    #[inline]
+    pub fn decimal(self) -> Result<crate::Decimal> {
+        self.deserialize()
     }
 
     /// Visits this member as a nested object.
@@ -1774,6 +1788,25 @@ impl<'de> Deserializer<'de> {
 
     /// The text of the number token that ends at the cursor. A cursor made
     /// from a string already holds valid UTF-8, so only `from_slice` checks.
+    /// Reads the value a `Decimal` asks for: a number token (checked against
+    /// the grammar and `max_number`, never converted to a float) or a string.
+    /// Anything else, an object shaped like the number token included, is a
+    /// type error. Not generic and never inlined: see
+    /// [`Deserializer::deserialize_newtype_struct`].
+    #[inline(never)]
+    fn scan_decimal_input(&mut self) -> Result<DecimalInput<'de>> {
+        self.ensure_input_limit()?;
+        match self.peek() {
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.index;
+                self.skip_number()?;
+                self.number_text(start).map(DecimalInput::Token)
+            }
+            Some(b'"') => self.parse_string_at().map(DecimalInput::Text),
+            _ => Err(self.type_mismatch("expected a decimal number")),
+        }
+    }
+
     #[inline]
     fn number_text(&self, start: usize) -> Result<&'de str> {
         if let Some(source) = self.source {
@@ -1952,6 +1985,14 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// What [`Deserializer::scan_decimal_input`] read.
+enum DecimalInput<'de> {
+    /// The text of a number token.
+    Token(&'de str),
+    /// The decoded content of a string.
+    Text(Cow<'de, str>),
 }
 
 /// What [`Deserializer::plain_number`] read.
@@ -2286,6 +2327,16 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         } else if name == RAW_VALUE_TOKEN {
             let raw = self.capture_raw()?;
             visitor.visit_map(BorrowedRawMap::new(raw))
+        } else if name == DECIMAL_TOKEN {
+            // The scan is not generic, so a newtype struct that is not a
+            // `Decimal` pays only for this branch.
+            let result = match self.scan_decimal_input()? {
+                DecimalInput::Token(text) => {
+                    visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(text)))
+                }
+                DecimalInput::Text(text) => visitor.visit_str(&text),
+            };
+            self.located(result)
         } else {
             visitor.visit_newtype_struct(self)
         }

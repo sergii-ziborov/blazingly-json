@@ -52,7 +52,7 @@
 use crate::swar::find_string_special;
 #[cfg(target_pointer_width = "64")]
 use crate::swar::native;
-use crate::{Error, Limits, Map, Number, Result, Value};
+use crate::{Decimal, Error, Limits, Map, Number, Result, Value};
 use core::fmt;
 use core::str;
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
@@ -412,6 +412,52 @@ impl<'d> DocValue<'d> {
             Node::F64(value) => Some(value),
             node @ Node::Num { .. } => crate::number::text_f64(self.doc.num_text(node)),
             _ => None,
+        }
+    }
+
+    /// The value as a [`Decimal`], exactly: an integer, a number the document
+    /// keeps as text (an integer outside the 64-bit range, and with
+    /// `arbitrary_precision` a fraction or exponent too, with its scale as
+    /// written), or a string in plain notation (`"19.90"`). `None` for anything
+    /// else, **a floating-point number included**: without
+    /// `arbitrary_precision` the document stores a fraction as an `f64` and the
+    /// digits that were written are gone. Send amounts as strings, or enable
+    /// `arbitrary_precision`, to read them from a `Document`.
+    /// [`DocValue::as_decimal_lossy`] accepts an `f64` too.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::Document;
+    ///
+    /// let doc = Document::parse(r#"{"gross":"19.90","units":7}"#).unwrap();
+    /// let root = doc.root();
+    /// assert_eq!(root.get("gross").unwrap().as_decimal().unwrap().to_string(), "19.90");
+    /// assert_eq!(root.get("units").unwrap().as_decimal().unwrap().to_string(), "7");
+    /// ```
+    #[must_use]
+    pub fn as_decimal(&self) -> Option<Decimal> {
+        match self.node() {
+            Node::U64(value) => Some(Decimal::from(value)),
+            Node::I64(value) => Some(Decimal::from(value)),
+            node @ Node::Num { .. } => {
+                Decimal::from_json_number(self.doc.num_text(node).as_bytes()).ok()
+            }
+            Node::Str { .. } | Node::Esc { .. } => {
+                crate::decimal::serde::parse_plain(self.as_str()?).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Like [`DocValue::as_decimal`], and a floating-point number too when its
+    /// shortest text has at most 15 significant digits: see
+    /// [`Number::as_decimal_lossy`] for what that does and does not guarantee.
+    #[must_use]
+    pub fn as_decimal_lossy(&self) -> Option<Decimal> {
+        match self.node() {
+            Node::F64(value) => crate::decimal::serde::from_f64_guarded(value).ok(),
+            _ => self.as_decimal(),
         }
     }
 
