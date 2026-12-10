@@ -282,13 +282,10 @@ fn word_reader_agrees_with_the_digit_reader() {
         let text = plain_candidate(&mut rng);
         let exact = Decimal::from_json_number_exact(text.as_bytes());
         // As a token that is the whole input, in a short slice.
-        match Decimal::from_plain(text.as_bytes()) {
-            Some(value) => {
-                read += 1;
-                assert_eq!(Ok(value), exact, "{text}");
-                assert_eq!(value.scale(), exact.unwrap().scale(), "{text}");
-            }
-            None => {}
+        if let Some(value) = Decimal::from_plain(text.as_bytes()) {
+            read += 1;
+            assert_eq!(Ok(value), exact, "{text}");
+            assert_eq!(value.scale(), exact.unwrap().scale(), "{text}");
         }
         assert_eq!(Decimal::from_json_number(text.as_bytes()), exact, "{text}");
         // As the start of a long input: the token ends where the digit reader
