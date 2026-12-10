@@ -886,8 +886,8 @@ links is up to you:
   144 on `riscv32imc` (`opt-level = "z"`), so the default `max_depth` of 128 can
   take 20 KB. Set `Limits::DEFAULT.max_depth(16)` (or whatever your stack
   allows) on a small stack: deeper input is then a `Limit` error instead of a
-  stack overflow. On x86_64, optimized, a level takes about 530 bytes (a thread
-  with a 1 MiB stack parses about 1,985 levels); the embedded figures above were
+  stack overflow. On x86_64, optimized, a level takes about 380 bytes (a thread
+  with a 1 MiB stack parses about 2,760 levels); the embedded figures above were
   measured before 0.2.1 and not repeated. `Document` parses without recursion.
 - **Floats.** `f32` fields are parsed and rounded from the digits without
   going through `f64`, which matters on a chip with no (or a single-precision)

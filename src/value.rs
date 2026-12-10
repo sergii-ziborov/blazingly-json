@@ -499,47 +499,47 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut values = Map::new();
+        // A parser's map does not know its size: its keys are read, and its
+        // entries inserted, out of line (`first_key`, `next_key`, `put`), so
+        // that neither the string reader nor the map insertion is part of the
+        // frame this function adds to every nesting level of a parse. A map
+        // that knows its size, such as the parser's number token map, is read
+        // in place. The check is a constant once `A` is known.
+        //
         // A number kept as text arrives as serde_json's one-entry token map.
-        // Its key is told apart without being copied, and with
-        // `arbitrary_precision` the token is strict: a map that starts with it
-        // is a number or an error.
-        #[cfg(feature = "arbitrary_precision")]
-        match map.next_key_seed(FirstKeySeed)? {
+        // Its key is told apart without being copied.
+        let mut key = match first(&mut map)? {
             None => return Ok(Value::Object(values)),
+            // With `arbitrary_precision` the token is strict: a map that
+            // starts with it is a number or an error.
+            #[cfg(feature = "arbitrary_precision")]
             Some(FirstKey::Token) => {
                 let number = map.next_value_seed(crate::number::NumberTextSeed)?;
                 crate::number::finish_token_map(map)?;
                 return Ok(Value::Number(number));
             }
-            Some(FirstKey::Other(key)) => {
-                values.insert(key, map.next_value()?);
-            }
-        }
-        // Without the feature, the only object read as a number is one that is
-        // the token alone with the digits of one integer outside `i64`/`u64` as
-        // its text. Those digits are kept as the number straight from the
-        // parser's borrowed text, with no object built around them (that was
-        // five allocations per number).
-        #[cfg(not(feature = "arbitrary_precision"))]
-        {
-            let mut key = match map.next_key_seed(FirstKeySeed)? {
-                None => return Ok(Value::Object(values)),
-                Some(FirstKey::Token) => match token_first(&mut map, &mut values)? {
-                    Ok(number) => return Ok(number),
-                    Err(next) => next,
-                },
-                Some(FirstKey::Other(key)) => Some(key),
-            };
-            // One recursion site for every entry.
-            while let Some(name) = key {
-                let value = map.next_value()?;
+            // Without the feature, the only object read as a number is one
+            // that is the token alone with the digits of one integer outside
+            // `i64`/`u64` as its text. Those digits are kept as the number
+            // straight from the parser's borrowed text, with no object built
+            // around them (that was five allocations per number).
+            #[cfg(not(feature = "arbitrary_precision"))]
+            Some(FirstKey::Token) => match token_first(&mut map, &mut values)? {
+                Ok(number) => return Ok(number),
+                Err(next) => next,
+            },
+            Some(FirstKey::Other(key)) => Some(key),
+        };
+        // One recursion site for every entry.
+        while let Some(name) = key {
+            let value = map.next_value()?;
+            if map.size_hint().is_some() {
                 values.insert(name, value);
                 key = map.next_key()?;
+            } else {
+                put(&mut values, name, value);
+                key = next_key(&mut map)?;
             }
-        }
-        #[cfg(feature = "arbitrary_precision")]
-        while let Some((key, value)) = map.next_entry()? {
-            values.insert(key, value);
         }
         // Any other object is just an object. The check is a length comparison
         // for an ordinary one, so the parsing loop above is the plain one.
@@ -549,6 +549,37 @@ impl<'de> Visitor<'de> for ValueVisitor<'_> {
         }
         Ok(Value::Object(values))
     }
+}
+
+/// The first key of a map: see `ValueVisitor::visit_map`. A call of its own
+/// in an unoptimized build too, so its temporaries are not in that frame.
+#[inline]
+fn first<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<FirstKey>, A::Error> {
+    if map.size_hint().is_some() {
+        map.next_key_seed(FirstKeySeed)
+    } else {
+        first_key(map)
+    }
+}
+
+/// The first key of a map that does not know its size, out of line: see
+/// `ValueVisitor::visit_map`.
+#[inline(never)]
+fn first_key<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<FirstKey>, A::Error> {
+    map.next_key_seed(FirstKeySeed)
+}
+
+/// A later key of such a map, out of line for the same reason.
+#[inline(never)]
+fn next_key<'de, A: MapAccess<'de>>(map: &mut A) -> Result<Option<String>, A::Error> {
+    map.next_key()
+}
+
+/// An entry of such a map, out of line for the same reason: the arguments
+/// and result of the insertion are not part of the frame either.
+#[inline(never)]
+fn put(values: &mut Map<String, Value>, key: String, value: Value) {
+    values.insert(key, value);
 }
 
 /// The rare object whose first key is the number token, out of line so that its

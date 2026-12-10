@@ -206,17 +206,21 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
   scale are exactly as before, as is every error and its position, checked by
   the differential tests against `bigdecimal` and `rust_decimal`. Peak memory is
   unchanged.
-- Parsing into a `Value` takes more stack per nesting level than 0.2.0, about
-  23% more (x86_64, optimized: a thread with a 1 MiB stack parses about 1,985
-  levels of objects or arrays against 2,442 with 0.2.0; 528 bytes a level against 429),
-  because the visitor that keeps a wide integer out of the token map sits in
-  the frame of every level. An earlier build of this release took 47% more
-  (1,655 levels): the rare object that starts with the number token now reads
-  in a function of its own, and every entry is read from one place, so neither
-  adds to the frame of every level. `tests/stack_depth.rs` pins a per-level
-  budget (in the unoptimized test profile, where that build overflows it) so
-  that it cannot grow again unnoticed. At the default `max_depth` of 128 the
-  parser needs about 68 KB (0.2.0: 55 KB). Speed elsewhere is level with 0.2.0:
+- Parsing into a `Value` takes less stack per nesting level than 0.2.0, about
+  11% less (x86_64 Windows, optimized: a thread with a 1 MiB stack parses about
+  2,760 levels of objects or arrays against 2,442 with 0.2.0; 380 bytes a level
+  against 429; with `arbitrary_precision` 3,020 against 2,266). Number and
+  string values, and the keys and entries of an object, are read in functions
+  of their own, so none of them adds to the frame of every level. Earlier
+  builds of this release took 23% more than 0.2.0 (1,985 levels, 529 bytes),
+  and 47% more before that (1,655 levels), because the visitor that keeps a
+  wide integer out of the token map sat in that frame. On `riscv32imc`
+  (`opt-level = "z"`) a level still takes 144 bytes against 0.2.0's 128.
+  `tests/stack_depth.rs` pins a per-level budget so that it cannot grow again
+  unnoticed: the optimized one (`cargo test --release`, which CI now runs) is
+  overflowed by those builds for objects and arrays, the unoptimized one for
+  arrays. At the default `max_depth` of 128 the
+  parser needs about 49 KB (0.2.0: 55 KB). Speed elsewhere is level with 0.2.0:
   parsing a 76 KB document, a 15 MB array of records and 10 MB of mixed numbers
   into a `Value` is within 4% of it in the same process (medians of 14 rounds,
   the numbers file 1.04x, which is inside what a rebuild alone moves).

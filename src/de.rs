@@ -1728,6 +1728,22 @@ impl<'de> Deserializer<'de> {
         })
     }
 
+    /// The string branch of `deserialize_any`, out of line (a tail call): the
+    /// string reader's state is then not part of the frame of
+    /// `deserialize_any`, which a `Value` parse takes once per nesting level.
+    #[inline(never)]
+    fn visit_any_string<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        self.visit_json_string(visitor)
+    }
+
+    /// Reads and visits the number tokens [`Self::plain_number`] leaves, out
+    /// of line for the same reason as [`Self::visit_any_string`].
+    #[inline(never)]
+    fn visit_parsed_number<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        let number = self.parse_number()?;
+        self.located(number.visit_any(visitor))
+    }
+
     /// A number token at the cursor that needs no text and no error: an
     /// integer of 1 to 18 digits (read with no checks per digit) or a float
     /// whose integer part is that short, and the cursor moved past it.
@@ -2195,7 +2211,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 let value = self.parse_bool()?;
                 self.located(visitor.visit_bool(value))
             }
-            Some(b'"') => self.visit_json_string(visitor),
+            Some(b'"') => self.visit_any_string(visitor),
             Some(b'[') => self.deserialize_seq(visitor),
             Some(b'{') => self.deserialize_map(visitor),
             Some(b'-' | b'0'..=b'9') => {
@@ -2213,8 +2229,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                     }
                     None => {}
                 }
-                let number = self.parse_number()?;
-                self.located(number.visit_any(visitor))
+                self.visit_parsed_number(visitor)
             }
             Some(_) => Err(self.error("expected a JSON value")),
             None => Err(self.eof("unexpected end of input")),
