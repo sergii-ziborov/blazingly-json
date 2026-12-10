@@ -4,7 +4,7 @@
 //! minimal replacement built on `core` and `alloc` takes its place, so
 //! [`to_writer`](crate::to_writer), [`Serializer`](crate::Serializer),
 //! [`RawValue::write_to`](crate::RawValue::write_to) and
-//! [`array_from_reader`](crate::array_from_reader) exist in both modes.
+//! [`stream_from_reader`](crate::stream_from_reader) exist in both modes.
 //!
 //! One caveat, shared with `serde_json`: a `#![no_std]` crate that implements
 //! [`io::Write`](Write) or [`io::Read`](Read) for its own type stops compiling
