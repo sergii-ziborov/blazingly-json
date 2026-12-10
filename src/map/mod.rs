@@ -1,0 +1,553 @@
+//! [`Map`], the object type of [`Value`], with its iterators and entry API.
+//!
+//! A map iterates, serializes and prints in key order (by the bytes of the
+//! keys), as `BTreeMap` and `serde_json`'s default map do, whatever its size and
+//! however it was built.
+//!
+//! It is stored in one of two tiers, chosen by size and invisible through the
+//! API:
+//!
+//! * up to 32 entries: one `Vec` of entries sorted by key, plus one `String`
+//!   holding the text of every key. Parsing such an object costs two
+//!   allocations, however many keys it has, and a lookup scans or bisects
+//!   contiguous memory.
+//! * above that: a `BTreeMap<String, Value>`, so large objects have the same
+//!   `O(log n)` lookups, inserts and removals as before.
+//!
+//! A map moves to the large tier when an insert takes it past 32 entries, and
+//! back when removals bring it to 16 or fewer.
+use alloc::collections::{btree_map, BTreeMap};
+use core::borrow::Borrow;
+use core::fmt;
+use core::iter::FromIterator;
+use core::marker::PhantomData;
+use core::mem;
+use core::ops::{Index, IndexMut};
+use serde::{Deserialize, Serialize};
+
+use crate::prelude::*;
+use crate::Value;
+
+mod build;
+mod entry;
+mod iter;
+mod small;
+
+pub(crate) use build::ObjectBuilder;
+pub use entry::{Entry, OccupiedEntry, VacantEntry};
+pub(crate) use iter::TransientKey;
+pub use iter::{IntoIter, IntoValues, Iter, IterMut, Keys, Values, ValuesMut};
+
+use small::Small;
+
+/// Most entries the small tier holds; one more moves the map to the large tier.
+pub(crate) const SMALL_MAX: usize = 32;
+/// A large map that removals bring to this many entries moves back to the
+/// small tier.
+const SHRINK_AT: usize = SMALL_MAX / 2;
+
+/// A JSON object: string keys, iterated in key order.
+///
+/// Only `Map<String, Value>` (the default parameters) can be built; the type
+/// parameters are kept so that code naming `Map<String, Value>` reads as
+/// before.
+pub struct Map<K = String, V = Value> {
+    repr: Repr,
+    marker: PhantomData<fn() -> (K, V)>,
+}
+
+enum Repr {
+    Small(Small),
+    // Boxed so that `Repr` fits in three words: an unboxed `BTreeMap` leaves
+    // no niche for the tag next to a `Vec`. One extra allocation per large
+    // map only.
+    #[allow(clippy::box_collection)]
+    Large(Box<BTreeMap<String, Value>>),
+}
+
+// A map is three words, so `Value` stays four.
+const _: () = assert!(mem::size_of::<Map>() == mem::size_of::<Vec<u8>>());
+const _: () = assert!(mem::size_of::<Value>() <= 4 * mem::size_of::<usize>());
+
+impl Map {
+    /// An empty map; does not allocate.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::from_repr(Repr::Small(Small::new()))
+    }
+
+    /// An empty map with room for `capacity` entries.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        if capacity > SMALL_MAX {
+            Self::from_repr(Repr::Large(Box::default()))
+        } else {
+            Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
+        }
+    }
+
+    const fn from_repr(repr: Repr) -> Self {
+        Self {
+            repr,
+            marker: PhantomData,
+        }
+    }
+
+    fn from_small(small: Small) -> Self {
+        Self::from_repr(Repr::Small(small))
+    }
+
+    fn from_btree(map: BTreeMap<String, Value>) -> Self {
+        match small_from_sorted(map) {
+            Ok(small) => Self::from_small(small),
+            Err(large) => Self::from_repr(Repr::Large(Box::new(large))),
+        }
+    }
+
+    /// Builds a map from pairs in any order; of a repeated key the last value
+    /// is kept.
+    pub(crate) fn from_pairs(pairs: Vec<(String, Value)>) -> Self {
+        let key_bytes: usize = pairs.iter().map(|(key, _)| key.len()).sum();
+        if pairs.len() > SMALL_MAX || !small::fits(0, key_bytes) {
+            return Self::from_repr(Repr::Large(Box::new(pairs.into_iter().collect())));
+        }
+        let mut small = Small::with_capacity(pairs.len(), key_bytes);
+        for (key, value) in pairs {
+            // Cannot fail: the total was checked above.
+            let _ = small.push_unsorted(&key, value);
+        }
+        small.sort_dedup();
+        Self::from_small(small)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &self.repr {
+            Repr::Small(small) => small.len(),
+            Repr::Large(large) => large.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Removes every entry.
+    pub fn clear(&mut self) {
+        self.repr = Repr::Small(Small::new());
+    }
+
+    /// The value of `key`.
+    #[inline]
+    #[must_use]
+    pub fn get<Q>(&self, key: &Q) -> Option<&Value>
+    where
+        String: Borrow<Q>,
+        Q: ?Sized + Ord + AsRef<str>,
+    {
+        match &self.repr {
+            Repr::Small(small) => small
+                .index_of(key.as_ref().as_bytes())
+                .map(|index| small.entry(index).1),
+            Repr::Large(large) => large.get(key),
+        }
+    }
+
+    /// The value of `key`, mutably.
+    #[inline]
+    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut Value>
+    where
+        String: Borrow<Q>,
+        Q: ?Sized + Ord + AsRef<str>,
+    {
+        match &mut self.repr {
+            Repr::Small(small) => {
+                let index = small.index_of(key.as_ref().as_bytes())?;
+                Some(small.value_mut(index))
+            }
+            Repr::Large(large) => large.get_mut(key),
+        }
+    }
+
+    /// The stored key and the value of `key`.
+    #[must_use]
+    pub fn get_key_value<Q>(&self, key: &Q) -> Option<(&str, &Value)>
+    where
+        String: Borrow<Q>,
+        Q: ?Sized + Ord + AsRef<str>,
+    {
+        match &self.repr {
+            Repr::Small(small) => small
+                .index_of(key.as_ref().as_bytes())
+                .map(|index| small.entry(index)),
+            Repr::Large(large) => large
+                .get_key_value(key)
+                .map(|(key, value)| (key.as_str(), value)),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        String: Borrow<Q>,
+        Q: ?Sized + Ord + AsRef<str>,
+    {
+        self.get(key).is_some()
+    }
+
+    /// Inserts `value` under `key`, returning the value it replaces.
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        match &mut self.repr {
+            Repr::Large(large) => large.insert(key, value),
+            Repr::Small(small) => match small.search(key.as_bytes()) {
+                Ok(index) => Some(mem::replace(small.value_mut(index), value)),
+                Err(index) => {
+                    self.insert_new(index, key, value);
+                    None
+                }
+            },
+        }
+    }
+
+    /// Inserts a key the small tier does not have at `index`, growing into the
+    /// large tier when it is full.
+    fn insert_new(&mut self, index: usize, key: String, value: Value) -> &mut Value {
+        if !matches!(&self.repr, Repr::Small(small) if small.has_room(key.len())) {
+            return self.large_mut().entry(key).or_insert(value);
+        }
+        match &mut self.repr {
+            Repr::Small(small) => small.insert_at(index, &key, value),
+            Repr::Large(large) => large.entry(key).or_insert(value),
+        }
+    }
+
+    /// The large tier, moving the map into it first if needed.
+    fn large_mut(&mut self) -> &mut BTreeMap<String, Value> {
+        if let Repr::Small(small) = &mut self.repr {
+            let small = mem::take(small);
+            self.repr = Repr::Large(Box::new(small.into_pairs().collect()));
+        }
+        match &mut self.repr {
+            Repr::Large(large) => large,
+            Repr::Small(_) => unreachable!("the map was just moved to the large tier"),
+        }
+    }
+
+    /// Moves a large map that has become small back to the small tier.
+    fn shrink_if_small(&mut self) {
+        if let Repr::Large(large) = &mut self.repr {
+            if large.len() <= SHRINK_AT {
+                match small_from_sorted(mem::take(&mut **large)) {
+                    Ok(small) => self.repr = Repr::Small(small),
+                    Err(back) => **large = back,
+                }
+            }
+        }
+    }
+
+    /// Removes `key`, returning its value.
+    pub fn remove<Q>(&mut self, key: &Q) -> Option<Value>
+    where
+        String: Borrow<Q>,
+        Q: ?Sized + Ord + AsRef<str>,
+    {
+        self.remove_entry(key).map(|(_, value)| value)
+    }
+
+    /// Removes `key`, returning the stored key and its value.
+    pub fn remove_entry<Q>(&mut self, key: &Q) -> Option<(String, Value)>
+    where
+        String: Borrow<Q>,
+        Q: ?Sized + Ord + AsRef<str>,
+    {
+        match &mut self.repr {
+            Repr::Small(small) => {
+                let index = small.index_of(key.as_ref().as_bytes())?;
+                let slot = small.remove_at(index);
+                let key = small.removed_key(&slot);
+                small.compact_if_sparse();
+                Some((key, slot.value))
+            }
+            Repr::Large(large) => {
+                let removed = large.remove_entry(key)?;
+                self.shrink_if_small();
+                Some(removed)
+            }
+        }
+    }
+
+    /// The entry of `key`, for in-place insertion or update.
+    pub fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_> {
+        let key = key.into();
+        let found = match &self.repr {
+            Repr::Small(small) => Some(small.search(key.as_bytes())),
+            Repr::Large(_) => None,
+        };
+        match found {
+            Some(Ok(index)) => Entry::Occupied(OccupiedEntry::small(self, index)),
+            Some(Err(index)) => Entry::Vacant(VacantEntry::small(self, key, index)),
+            None => match self.large_mut().entry(key) {
+                btree_map::Entry::Occupied(entry) => Entry::Occupied(OccupiedEntry::large(entry)),
+                btree_map::Entry::Vacant(entry) => Entry::Vacant(VacantEntry::large(entry)),
+            },
+        }
+    }
+
+    /// Moves every entry of `other` into this map, leaving `other` empty.
+    pub fn append(&mut self, other: &mut Self) {
+        let other = mem::take(other);
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        self.extend(other);
+    }
+
+    /// Keeps only the entries for which `keep` returns `true`.
+    pub fn retain<F: FnMut(&str, &mut Value) -> bool>(&mut self, mut keep: F) {
+        match &mut self.repr {
+            Repr::Small(small) => small.retain(keep),
+            Repr::Large(large) => {
+                large.retain(|key, value| keep(key, value));
+                self.shrink_if_small();
+            }
+        }
+    }
+
+    /// Entries in key order.
+    #[must_use]
+    pub fn iter(&self) -> Iter<'_> {
+        Iter::new(&self.repr)
+    }
+
+    /// Entries in key order, values mutable.
+    pub fn iter_mut(&mut self) -> IterMut<'_> {
+        IterMut::new(&mut self.repr)
+    }
+
+    /// Keys in order.
+    #[must_use]
+    pub fn keys(&self) -> Keys<'_> {
+        Keys(self.iter())
+    }
+
+    /// Values in key order.
+    #[must_use]
+    pub fn values(&self) -> Values<'_> {
+        Values(self.iter())
+    }
+
+    /// Values in key order, mutable.
+    pub fn values_mut(&mut self) -> ValuesMut<'_> {
+        ValuesMut(self.iter_mut())
+    }
+
+    /// Values in key order, by value.
+    #[must_use]
+    pub fn into_values(self) -> IntoValues {
+        IntoValues(self.into_iter())
+    }
+
+    /// Whether the map is in the small tier (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __is_small(&self) -> bool {
+        matches!(self.repr, Repr::Small(_))
+    }
+}
+
+/// The small tier holding `map`, or `map` back if it does not fit there.
+fn small_from_sorted(map: BTreeMap<String, Value>) -> Result<Small, BTreeMap<String, Value>> {
+    let key_bytes: usize = map.keys().map(String::len).sum();
+    if map.len() > SMALL_MAX || !small::fits(0, key_bytes) {
+        return Err(map);
+    }
+    let mut small = Small::with_capacity(map.len(), key_bytes);
+    for (key, value) in map {
+        // Cannot fail: the total was checked above.
+        let _ = small.push_unsorted(&key, value);
+    }
+    Ok(small)
+}
+
+impl Default for Map {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Clone for Map {
+    fn clone(&self) -> Self {
+        Self::from_repr(match &self.repr {
+            Repr::Small(small) => Repr::Small(small.clone()),
+            Repr::Large(large) => Repr::Large(large.clone()),
+        })
+    }
+}
+
+impl fmt::Debug for Map {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_map().entries(self.iter()).finish()
+    }
+}
+
+/// Equal when both have the same keys with equal values. Both iterate in key
+/// order, so the comparison is one pass.
+impl PartialEq for Map {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl<Q> Index<&Q> for Map
+where
+    String: Borrow<Q>,
+    Q: ?Sized + Ord + AsRef<str>,
+{
+    type Output = Value;
+
+    /// # Panics
+    ///
+    /// If the key is not in the map.
+    fn index(&self, key: &Q) -> &Value {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
+impl<Q> IndexMut<&Q> for Map
+where
+    String: Borrow<Q>,
+    Q: ?Sized + Ord + AsRef<str>,
+{
+    /// # Panics
+    ///
+    /// If the key is not in the map.
+    fn index_mut(&mut self, key: &Q) -> &mut Value {
+        self.get_mut(key).expect("no entry found for key")
+    }
+}
+
+impl FromIterator<(String, Value)> for Map {
+    fn from_iter<T: IntoIterator<Item = (String, Value)>>(iter: T) -> Self {
+        Self::from_pairs(iter.into_iter().collect())
+    }
+}
+
+impl Extend<(String, Value)> for Map {
+    fn extend<T: IntoIterator<Item = (String, Value)>>(&mut self, iter: T) {
+        for (key, value) in iter {
+            self.insert(key, value);
+        }
+    }
+}
+
+impl<const N: usize> From<[(String, Value); N]> for Map {
+    fn from(entries: [(String, Value); N]) -> Self {
+        entries.into_iter().collect()
+    }
+}
+
+impl From<BTreeMap<String, Value>> for Map {
+    fn from(map: BTreeMap<String, Value>) -> Self {
+        Self::from_btree(map)
+    }
+}
+
+impl From<Map> for BTreeMap<String, Value> {
+    fn from(map: Map) -> Self {
+        match map.repr {
+            Repr::Large(large) => *large,
+            Repr::Small(small) => small.into_pairs().collect(),
+        }
+    }
+}
+
+impl IntoIterator for Map {
+    type Item = (String, Value);
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> IntoIter {
+        IntoIter::new(self.repr)
+    }
+}
+
+impl<'a> IntoIterator for &'a Map {
+    type Item = (&'a str, &'a Value);
+    type IntoIter = Iter<'a>;
+
+    fn into_iter(self) -> Iter<'a> {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Map {
+    type Item = (&'a str, &'a mut Value);
+    type IntoIter = IterMut<'a>;
+
+    fn into_iter(self) -> IterMut<'a> {
+        self.iter_mut()
+    }
+}
+
+impl Serialize for Map {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.len()))?;
+        for (key, value) in self {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Map {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MapVisitor {
+            type Value = Map;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            fn visit_unit<E>(self) -> Result<Map, E> {
+                Ok(Map::new())
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Map, A::Error> {
+                let mut builder = ObjectBuilder::new();
+                while let Some(key) = access.next_key_seed(builder.key_seed())? {
+                    let value = access.next_value()?;
+                    builder.push(key, value);
+                }
+                Ok(builder.finish())
+            }
+        }
+
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_dedup_keeps_last_value() {
+        let mut small = Small::new();
+        for (key, value) in [("b", 1), ("a", 2), ("b", 3), ("c", 4), ("a", 5), ("b", 6)] {
+            assert!(small.push_unsorted(key, Value::from(value)).is_ok());
+        }
+        small.sort_dedup();
+        assert!(small.is_strictly_sorted());
+        let map = Map::from_small(small);
+        let pairs: Vec<(&str, i64)> = map.iter().map(|(k, v)| (k, v.as_i64().unwrap())).collect();
+        assert_eq!(pairs, [("a", 5), ("b", 6), ("c", 4)]);
+    }
+}

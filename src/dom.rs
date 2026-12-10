@@ -601,14 +601,26 @@ impl Document<'_> {
                 (Value::Array(values), end as usize)
             }
             Node::Object { len, end } => {
-                let mut map = Map::new();
+                // The tape knows the member count, and the key lengths are in
+                // the key nodes: the map is built with exact capacity, its
+                // key text included.
+                let mut key_bytes = 0;
                 let mut next = index + 1;
                 for _ in 0..len {
-                    let key = self.str_of(self.nodes[next]).unwrap_or_default().to_owned();
+                    if let Node::Str { len, .. } | Node::Esc { len, .. } = self.nodes[next] {
+                        key_bytes += len as usize;
+                    }
+                    next = self.next_sibling(next + 1);
+                }
+                let mut builder = crate::map::ObjectBuilder::with_capacity(len as usize, key_bytes);
+                let mut next = index + 1;
+                for _ in 0..len {
+                    let key = self.str_of(self.nodes[next]).unwrap_or_default();
                     let (value, after) = self.build_value(next + 1);
-                    map.insert(key, value);
+                    builder.push_str(key, value);
                     next = after;
                 }
+                let map: Map<String, Value> = builder.finish();
                 // `Value` reads the number token alone as a number when its
                 // text is an integer outside i64/u64 (without
                 // `arbitrary_precision`). The document keeps it as an object,

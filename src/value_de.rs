@@ -1,7 +1,7 @@
+use crate::map::TransientKey;
 use crate::map_key::KeyDeserializer;
 use crate::{Error, Result, Value};
 use alloc::borrow::Cow;
-use alloc::collections::btree_map;
 use alloc::vec;
 use serde::de::{
     self, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess,
@@ -206,8 +206,8 @@ impl<'de> de::Deserializer<'de> for Value {
     ) -> Result<V::Value> {
         match self {
             Self::String(variant) => visitor.visit_enum(variant.into_deserializer()),
-            Self::Object(mut values) if values.len() == 1 => {
-                let (variant, value) = values.pop_first().expect("length was checked");
+            Self::Object(values) if values.len() == 1 => {
+                let (variant, value) = values.into_iter().next().expect("length was checked");
                 visitor.visit_enum(ValueEnumAccess { variant, value })
             }
             other => Err(type_error("enum string or one-entry object", &other)),
@@ -228,7 +228,7 @@ fn visit_array<'de, V: Visitor<'de>>(values: Vec<Value>, visitor: V) -> Result<V
         values: values.into_iter(),
     };
     let value: V::Value = visitor.visit_seq(&mut access)?;
-    if access.values.next().is_some() {
+    if access.values.len() != 0 {
         return Err(Error::message("expected fewer elements in array"));
     }
     Ok(value)
@@ -246,7 +246,7 @@ fn visit_object<'de, V: Visitor<'de>>(
     if access.pending.is_some() {
         return Err(Error::message("object value was not consumed"));
     }
-    if access.values.next().is_some() {
+    if access.values.len() != 0 {
         return Err(Error::message("expected end of object"));
     }
     Ok(value)
@@ -345,7 +345,7 @@ impl<'de> SeqAccess<'de> for ValueSeqAccess {
 }
 
 struct ValueMapAccess {
-    values: btree_map::IntoIter<String, Value>,
+    values: crate::map::IntoIter,
     pending: Option<Value>,
 }
 
@@ -353,13 +353,16 @@ impl<'de> MapAccess<'de> for ValueMapAccess {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        let Some((key, value)) = self.values.next() else {
+        let Some((key, value)) = self.values.next_transient() else {
             return Ok(None);
         };
         self.pending = Some(value);
-        seed.deserialize(KeyDeserializer {
-            key: Cow::Owned(key),
-        })
+        match key {
+            TransientKey::Borrowed(key) => seed.deserialize(TransientKeyDeserializer(key)),
+            TransientKey::Owned(key) => seed.deserialize(KeyDeserializer {
+                key: Cow::Owned(key),
+            }),
+        }
         .map(Some)
     }
 
@@ -419,4 +422,80 @@ impl<'de> VariantAccess<'de> for ValueVariantAccess {
     ) -> Result<V::Value> {
         de::Deserializer::deserialize_struct(self.value, "", fields, visitor)
     }
+}
+
+/// A key of a small map being deserialized by value: its text lives in the
+/// map's key buffer, so it is handed to the visitor with `visit_str`, and only
+/// copied when the visitor wants something other than a string.
+struct TransientKeyDeserializer<'a>(&'a str);
+
+impl TransientKeyDeserializer<'_> {
+    fn owned<'de>(self) -> KeyDeserializer<'de> {
+        KeyDeserializer {
+            key: Cow::Owned(self.0.to_owned()),
+        }
+    }
+}
+
+macro_rules! transient_key_forward {
+    ($($method:ident($($arg:ident: $type:ty),*)),* $(,)?) => {
+        $(
+            fn $method<V: Visitor<'de>>(self, $($arg: $type,)* visitor: V) -> Result<V::Value> {
+                self.owned().$method($($arg,)* visitor)
+            }
+        )*
+    };
+}
+
+impl<'de> de::Deserializer<'de> for TransientKeyDeserializer<'_> {
+    type Error = Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_str(self.0)
+    }
+
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_str(self.0)
+    }
+
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_str(self.0)
+    }
+
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_str(self.0)
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_unit()
+    }
+
+    transient_key_forward!(
+        deserialize_bool(),
+        deserialize_i8(),
+        deserialize_i16(),
+        deserialize_i32(),
+        deserialize_i64(),
+        deserialize_i128(),
+        deserialize_u8(),
+        deserialize_u16(),
+        deserialize_u32(),
+        deserialize_u64(),
+        deserialize_u128(),
+        deserialize_f32(),
+        deserialize_f64(),
+        deserialize_char(),
+        deserialize_bytes(),
+        deserialize_byte_buf(),
+        deserialize_option(),
+        deserialize_unit(),
+        deserialize_unit_struct(name: &'static str),
+        deserialize_newtype_struct(name: &'static str),
+        deserialize_seq(),
+        deserialize_tuple(len: usize),
+        deserialize_tuple_struct(name: &'static str, len: usize),
+        deserialize_map(),
+        deserialize_struct(name: &'static str, fields: &'static [&'static str]),
+        deserialize_enum(name: &'static str, variants: &'static [&'static str]),
+    );
 }

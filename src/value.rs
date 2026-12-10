@@ -445,25 +445,30 @@ impl<'de> Deserialize<'de> for Value {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values = Map::new();
+                // Keys go straight into the map's key text: no key is
+                // allocated on its own.
+                let mut builder = crate::map::ObjectBuilder::new();
                 // A number kept as text arrives as serde_json's one-entry token
                 // map. With `arbitrary_precision` the token is strict: a map
                 // that starts with it is a number or an error.
                 #[cfg(feature = "arbitrary_precision")]
-                match map.next_key::<String>()? {
-                    None => return Ok(Value::Object(values)),
-                    Some(key) if key == crate::number::NUMBER_TOKEN => {
+                match map.next_key_seed(builder.key_seed())? {
+                    None => return Ok(Value::Object(Map::new())),
+                    Some(key) if builder.key_str(&key) == crate::number::NUMBER_TOKEN => {
                         let number = map.next_value_seed(crate::number::NumberTextSeed)?;
                         crate::number::finish_token_map(map)?;
                         return Ok(Value::Number(number));
                     }
                     Some(key) => {
-                        values.insert(key, map.next_value()?);
+                        let value = map.next_value()?;
+                        builder.push(key, value);
                     }
                 }
-                while let Some((key, value)) = map.next_entry()? {
-                    values.insert(key, value);
+                while let Some(key) = map.next_key_seed(builder.key_seed())? {
+                    let value = map.next_value()?;
+                    builder.push(key, value);
                 }
+                let values = builder.finish();
                 // Without the feature, the only object read as a number is one
                 // that is the token alone with one valid number as its text.
                 // It is looked for once the object is built, so an ordinary

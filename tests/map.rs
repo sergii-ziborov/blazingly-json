@@ -1,0 +1,445 @@
+//! The object map: a randomized model check against `BTreeMap`, both tiers
+//! and the moves between them, key shapes, duplicates, the entry API, order
+//! guarantees, size, and large-map scaling.
+use blazingly_json::map::Entry;
+use blazingly_json::{from_str, from_value, json, to_string, Document, Map, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::time::{Duration, Instant};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Keys of several shapes: short, sharing a long prefix, longer than any
+/// inline buffer would be, non-ASCII, and empty.
+fn key(rng: &mut Rng, space: u64) -> String {
+    let k = rng.below(space);
+    match k % 5 {
+        0 => format!("prefix__{k}"),
+        1 => format!("{k}"),
+        2 => format!("prefix__{k}_a_rather_long_tail_{}", k * 7),
+        3 => format!("ÐºÐ»ÑŽÑ‡-{k}-Ã©"),
+        _ if k == 4 => String::new(),
+        _ => format!("ðŸ˜€{k}"),
+    }
+}
+
+fn assert_same(map: &Map<String, Value>, model: &BTreeMap<String, i64>, context: &str) {
+    assert_eq!(map.len(), model.len(), "{context}");
+    let got: Vec<(String, i64)> = map
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.as_i64().unwrap()))
+        .collect();
+    let want: Vec<(String, i64)> = model.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    assert_eq!(got, want, "{context}");
+    let back: Vec<String> = map.iter().rev().map(|(k, _)| k.to_owned()).collect();
+    let mut forward: Vec<String> = want.into_iter().map(|(k, _)| k).collect();
+    forward.reverse();
+    assert_eq!(back, forward, "{context}: reverse iteration");
+    if map.__is_small() {
+        assert!(map.len() <= 32, "{context}: small tier holds {}", map.len());
+    }
+}
+
+#[test]
+fn model_check() {
+    for seed in 1..60u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let space = 4 + rng.below(150);
+        let mut map: Map<String, Value> = Map::new();
+        let mut model: BTreeMap<String, i64> = BTreeMap::new();
+        for step in 0..1500u16 {
+            let k = key(&mut rng, space);
+            let v = i64::from(step);
+            match rng.below(11) {
+                0..=2 => {
+                    let old = map.insert(k.clone(), Value::from(v));
+                    assert_eq!(old, model.insert(k, v).map(Value::from));
+                }
+                3 => assert_eq!(map.remove(&k), model.remove(&k).map(Value::from)),
+                4 => assert_eq!(
+                    map.remove_entry(k.as_str()),
+                    model.remove_entry(&k).map(|(k, v)| (k, Value::from(v)))
+                ),
+                5 => {
+                    *map.entry(k.clone()).or_insert(Value::from(-1)) = Value::from(v);
+                    model.insert(k, v);
+                }
+                6 => match map.entry(k.clone()) {
+                    Entry::Occupied(entry) => {
+                        assert_eq!(entry.key(), k);
+                        assert_eq!(entry.remove(), Value::from(model.remove(&k).unwrap()));
+                    }
+                    Entry::Vacant(entry) => {
+                        assert_eq!(entry.key(), k);
+                        assert!(!model.contains_key(&k));
+                    }
+                },
+                7 => {
+                    if let Some(value) = map.get_mut(k.as_str()) {
+                        *value = Value::from(v);
+                        *model.get_mut(&k).unwrap() = v;
+                    } else {
+                        assert!(!model.contains_key(&k));
+                    }
+                }
+                8 if step % 50 == 0 => {
+                    let cut = i64::try_from(rng.below(4)).unwrap();
+                    map.retain(|_, value| value.as_i64().unwrap() % 4 != cut);
+                    model.retain(|_, value| *value % 4 != cut);
+                }
+                _ => {
+                    assert_eq!(
+                        map.get(k.as_str()),
+                        model.get(&k).map(|v| Value::from(*v)).as_ref()
+                    );
+                    assert_eq!(map.contains_key(&k), model.contains_key(&k));
+                    assert_eq!(
+                        map.get_key_value(k.as_str())
+                            .map(|(k, v)| (k.to_owned(), v.clone())),
+                        model
+                            .get_key_value(&k)
+                            .map(|(k, v)| (k.clone(), Value::from(*v)))
+                    );
+                }
+            }
+            assert_eq!(map.len(), model.len());
+            if step % 97 == 0 {
+                assert_same(&map, &model, &format!("seed {seed} step {step}"));
+            }
+        }
+        assert_same(&map, &model, &format!("seed {seed} end"));
+        let copy = map.clone();
+        assert_eq!(copy, map);
+        let rebuilt: Map<String, Value> = map.clone().into_iter().collect();
+        assert_eq!(rebuilt, map);
+        let through_btree: BTreeMap<String, Value> = map.clone().into();
+        assert_eq!(Map::from(through_btree), map);
+    }
+}
+
+fn numbered(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("key{i:04}")).collect()
+}
+
+#[test]
+fn moves_to_the_large_tier_and_back() {
+    let keys = numbered(80);
+    let mut map = Map::new();
+    for (i, key) in keys.iter().enumerate() {
+        map.insert(key.clone(), Value::from(i));
+        assert_eq!(map.__is_small(), i < 32, "after {} inserts", i + 1);
+    }
+    for (i, key) in keys.iter().enumerate() {
+        assert_eq!(map[key.as_str()], i);
+    }
+    // Removing down to 17 keeps the large tier (no flapping at the edge);
+    // 16 moves the map back.
+    for key in &keys[..63] {
+        assert!(map.remove(key.as_str()).is_some());
+    }
+    assert_eq!(map.len(), 17);
+    assert!(!map.__is_small());
+    map.remove(keys[63].as_str());
+    assert_eq!(map.len(), 16);
+    assert!(map.__is_small());
+    let left: Vec<&str> = map.keys().collect();
+    let want: Vec<&str> = keys[64..].iter().map(String::as_str).collect();
+    assert_eq!(left, want);
+    for (i, key) in keys.iter().enumerate().skip(64) {
+        assert_eq!(map.get(key.as_str()), Some(&Value::from(i)));
+    }
+    // And up again through the entry API.
+    for key in &keys[..40] {
+        map.entry(key.as_str()).or_insert(Value::Null);
+    }
+    assert!(!map.__is_small());
+    assert_eq!(map.len(), 56);
+    // `retain` also moves a large map back.
+    map.retain(|key, _| key.ends_with('0'));
+    assert!(map.__is_small());
+    assert!(map.keys().all(|key| key.ends_with('0')));
+}
+
+#[test]
+fn threshold_edges_on_parse() {
+    for n in [0, 1, 31, 32, 33, 64] {
+        let mut text = String::from("{");
+        for i in (0..n).rev() {
+            if i + 1 != n {
+                text.push(',');
+            }
+            write!(text, "\"k{i:03}\":{i}").unwrap();
+        }
+        text.push('}');
+        let value: Value = from_str(&text).unwrap();
+        let map = value.as_object().unwrap();
+        assert_eq!(map.len(), n);
+        assert_eq!(map.__is_small(), n <= 32, "n = {n}");
+        let keys: Vec<&str> = map.keys().collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        let doc = Document::parse(&text).unwrap().to_value();
+        assert_eq!(doc, value);
+        assert_eq!(doc.as_object().unwrap().__is_small(), n <= 32);
+        assert_eq!(to_string(&value).unwrap(), to_string(&doc).unwrap());
+    }
+}
+
+#[test]
+fn key_shapes() {
+    let long = "a key that is much longer than twenty-two bytes, and then some".to_owned();
+    let mut map = Map::new();
+    for key in [
+        "",
+        "a",
+        "Ã©",
+        "ðŸ˜€",
+        "\u{0}",
+        "z",
+        long.as_str(),
+        "ÐºÐ»ÑŽÑ‡",
+        "a\"b\\c\n",
+    ] {
+        map.insert(key.to_owned(), json!(key));
+    }
+    for (key, value) in &map {
+        assert_eq!(value.as_str(), Some(key));
+    }
+    let text = to_string(&map).unwrap();
+    let back: Map<String, Value> = from_str(&text).unwrap();
+    assert_eq!(back, map);
+    let doc = Document::parse(&text).unwrap().to_value();
+    assert_eq!(doc.as_object(), Some(&map));
+    // Byte order: ASCII before multi-byte, "" first.
+    let keys: Vec<&str> = map.keys().collect();
+    assert_eq!(keys[0], "");
+    assert_eq!(keys.last().copied(), Some("ðŸ˜€"));
+    assert!(keys
+        .windows(2)
+        .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()));
+}
+
+#[test]
+fn duplicates_keep_the_last_value() {
+    let text = r#"{"b":1,"a":2,"b":3,"c":4,"b":5}"#;
+    let value: Value = from_str(text).unwrap();
+    assert_eq!(to_string(&value).unwrap(), r#"{"a":2,"b":5,"c":4}"#);
+    assert_eq!(Document::parse(text).unwrap().to_value(), value);
+    let map: Map<String, Value> = from_str(text).unwrap();
+    assert_eq!(map.len(), 3);
+    assert_eq!(map["b"], 5);
+    // Large objects with repeats, and repeats that bring a large object back
+    // under the threshold.
+    for (distinct, total) in [(60, 100), (20, 100), (33, 66)] {
+        let mut text = String::from("{");
+        for i in 0..total {
+            write!(text, "\"k{}\":{i},", i % distinct).unwrap();
+        }
+        text.push_str("\"end\":0}");
+        let value: Value = from_str(&text).unwrap();
+        let map = value.as_object().unwrap();
+        assert_eq!(map.len(), distinct + 1);
+        for d in 0..distinct {
+            let last = (0..total).filter(|i| i % distinct == d).max().unwrap();
+            assert_eq!(map[format!("k{d}").as_str()], last);
+        }
+        assert_eq!(Document::parse(&text).unwrap().to_value(), value);
+        let collected: Map<String, Value> = (0..total)
+            .map(|i| (format!("k{}", i % distinct), Value::from(i)))
+            .chain([("end".to_owned(), Value::from(0))])
+            .collect();
+        assert_eq!(&collected, map);
+    }
+}
+
+#[test]
+fn entry_api() {
+    let mut map = Map::new();
+    assert_eq!(map.entry("a").key(), "a");
+    *map.entry("a").or_insert(json!(1)) = json!(2);
+    assert_eq!(map["a"], 2);
+    map.entry("a")
+        .and_modify(|v| *v = json!(3))
+        .or_insert(json!(0));
+    assert_eq!(map["a"], 3);
+    map.entry("b").and_modify(|v| *v = json!(9)).or_default();
+    assert_eq!(map["b"], Value::Null);
+    map.entry(String::from("c")).or_insert_with(|| json!([1]));
+    match map.entry("c") {
+        Entry::Occupied(mut entry) => {
+            assert_eq!(entry.get(), &json!([1]));
+            assert_eq!(entry.insert(json!(4)), json!([1]));
+            entry.get_mut().as_i64().unwrap();
+            assert_eq!(entry.remove_entry(), ("c".to_owned(), json!(4)));
+        }
+        Entry::Vacant(_) => panic!("c is present"),
+    }
+    match map.entry("d") {
+        Entry::Vacant(entry) => assert_eq!(entry.into_key(), "d"),
+        Entry::Occupied(_) => panic!("d is absent"),
+    }
+    assert_eq!(map.len(), 2);
+    // The same on a large map, and a vacant insert that moves the map up.
+    let mut map: Map<String, Value> = numbered(32).into_iter().map(|k| (k, Value::Null)).collect();
+    assert!(map.__is_small());
+    match map.entry("zzz") {
+        Entry::Vacant(entry) => *entry.insert(json!(1)) = json!(2),
+        Entry::Occupied(_) => panic!("zzz is absent"),
+    }
+    assert!(!map.__is_small());
+    assert_eq!(map["zzz"], 2);
+    match map.entry("key0005") {
+        Entry::Occupied(entry) => {
+            assert_eq!(entry.key(), "key0005");
+            *entry.into_mut() = json!(5);
+        }
+        Entry::Vacant(_) => panic!("key0005 is present"),
+    }
+    assert_eq!(map["key0005"], 5);
+    // Indexing a value inserts through the entry API.
+    let mut value = json!({});
+    value["x"]["y"] = json!(1);
+    assert_eq!(to_string(&value).unwrap(), r#"{"x":{"y":1}}"#);
+}
+
+#[test]
+fn order_is_by_key_everywhere() {
+    let text = r#"{"zeta":1,"alpha":{"y":1,"x":2},"mid":[{"b":1,"a":2}],"Alpha":0}"#;
+    let want = r#"{"Alpha":0,"alpha":{"x":2,"y":1},"mid":[{"a":2,"b":1}],"zeta":1}"#;
+    let parsed: Value = from_str(text).unwrap();
+    assert_eq!(to_string(&parsed).unwrap(), want);
+    assert_eq!(
+        to_string(&Document::parse(text).unwrap().to_value()).unwrap(),
+        want
+    );
+    let built =
+        json!({"zeta": 1, "alpha": {"y": 1, "x": 2}, "mid": [{"b": 1, "a": 2}], "Alpha": 0});
+    assert_eq!(to_string(&built).unwrap(), want);
+    let mut inserted = Map::new();
+    for (key, value) in parsed.as_object().unwrap().iter().rev() {
+        inserted.insert(key.to_owned(), value.clone());
+    }
+    assert_eq!(to_string(&inserted).unwrap(), want);
+    // Same text as serde_json's default (BTreeMap) map.
+    let theirs: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(serde_json::to_string(&theirs).unwrap(), want);
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), want);
+    // Equality does not depend on how the map was built.
+    assert_eq!(parsed, built);
+    assert_ne!(parsed, json!({"zeta": 1}));
+    // Debug shows key order too.
+    let debug = format!("{:?}", json!({"b": 1, "a": 2}).as_object().unwrap());
+    assert!(
+        debug.starts_with(r#"{"a": "#) && debug.contains(r#", "b": "#),
+        "{debug}"
+    );
+}
+
+#[test]
+fn deserialize_from_a_map_value() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    let point: Point = from_value(json!({"y": 2, "x": 1})).unwrap();
+    assert_eq!(point, Point { x: 1, y: 2 });
+    let numbers: std::collections::HashMap<u32, bool> =
+        from_value(json!({"1": true, "20": false})).unwrap();
+    assert!(!numbers[&20]);
+    let large: BTreeMap<String, usize> = from_value(Value::Object(
+        numbered(50)
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, Value::from(i)))
+            .collect(),
+    ))
+    .unwrap();
+    assert_eq!(large.len(), 50);
+    assert_eq!(large["key0049"], 49);
+}
+
+#[test]
+fn map_is_three_words() {
+    assert_eq!(
+        std::mem::size_of::<Map<String, Value>>(),
+        3 * std::mem::size_of::<usize>()
+    );
+    assert_eq!(
+        std::mem::size_of::<Value>(),
+        4 * std::mem::size_of::<usize>()
+    );
+}
+
+fn time<F: FnMut()>(mut run: F) -> Duration {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            run();
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+/// 100k and 300k inserts and removals finish within twice what `BTreeMap`
+/// takes for the same work (plus a fixed allowance for a busy machine).
+#[test]
+fn large_maps_scale_like_btreemap() {
+    for n in [100_000usize, 300_000] {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ n as u64);
+        let keys: Vec<String> = (0..n).map(|_| format!("k{:016x}", rng.next())).collect();
+        let ours = time(|| {
+            let mut map = Map::new();
+            for key in &keys {
+                map.insert(key.clone(), Value::Null);
+            }
+            for key in keys.iter().step_by(2) {
+                map.remove(key.as_str());
+            }
+            for key in keys.iter().step_by(2) {
+                map.insert(key.clone(), Value::Null);
+            }
+            for key in &keys {
+                map.remove(key.as_str());
+            }
+            assert!(map.is_empty());
+        });
+        let theirs = time(|| {
+            let mut map = BTreeMap::new();
+            for key in &keys {
+                map.insert(key.clone(), Value::Null);
+            }
+            for key in keys.iter().step_by(2) {
+                map.remove(key.as_str());
+            }
+            for key in keys.iter().step_by(2) {
+                map.insert(key.clone(), Value::Null);
+            }
+            for key in &keys {
+                map.remove(key.as_str());
+            }
+            assert!(map.is_empty());
+        });
+        assert!(
+            ours <= theirs * 2 + Duration::from_millis(100),
+            "n = {n}: map {ours:?}, BTreeMap {theirs:?}"
+        );
+    }
+}

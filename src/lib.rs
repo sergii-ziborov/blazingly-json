@@ -45,7 +45,7 @@ mod error;
 mod float;
 mod input;
 mod limits;
-mod map;
+pub mod map;
 mod map_key;
 mod number;
 mod raw;
