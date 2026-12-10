@@ -35,9 +35,11 @@ const PARSE_FIRST: (usize, usize) = (8, 64);
 /// Room made when `insert` adds the first key: a `BTreeMap` leaf's worth.
 const INSERT_FIRST: (usize, usize) = (12, 128);
 
-/// Removed keys leave at least this many bytes of key text behind before the
-/// text is compacted.
-const COMPACT_MIN: usize = 128;
+/// The key text is compacted once removed keys have left at least this many
+/// bytes, and twice the bytes of the live keys, behind: a map that keeps
+/// churning holds at most three times its key text plus this, and pays for
+/// one compaction per many removals.
+const COMPACT_MIN: usize = 256;
 
 #[derive(Clone)]
 pub(super) struct Slot {
@@ -352,7 +354,7 @@ impl Small {
                     keys.clear();
                 }
                 header.start = 0;
-            } else if garbage >= COMPACT_MIN && 2 * garbage > text {
+            } else if garbage >= COMPACT_MIN && garbage > 2 * text.saturating_sub(garbage) {
                 self.compact();
             }
         }
@@ -370,11 +372,12 @@ impl Small {
         (key, self.unlink(index).value)
     }
 
-    /// Rewrites the key text with only the keys of the entries, in place:
-    /// the live keys slide down over the garbage in address order, and the
-    /// buffer keeps its capacity, so the appends that follow do not
-    /// reallocate. Each step picks the lowest key not yet moved; with at
-    /// most `SMALL_MAX` entries that is cheap, and it needs no sort.
+    /// Rewrites the key text with only the keys of the entries, into a new
+    /// buffer of the old capacity (so the appends that follow do not
+    /// reallocate): one pass, no sort and no UTF-8 check. Only removals
+    /// compact, so a parse does not link this.
+    // Offsets fit in u32: the new text is no longer than the old one.
+    #[allow(clippy::cast_possible_truncation)]
     fn compact(&mut self) {
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
@@ -382,31 +385,13 @@ impl Small {
         let Value::String(keys) = &mut header.value else {
             return;
         };
-        let mut bytes = mem::take(keys).into_bytes();
-        let mut end = 0u32;
-        // Keys at or above `end` that have not moved yet start at or above
-        // `floor`; a moved key lies below `end`.
-        // An empty key can sit anywhere, so it moves to 0 at once; the others
-        // occupy disjoint ranges.
-        let mut floor = 0u32;
-        for slot in entries.iter_mut().filter(|slot| slot.len == 0) {
-            slot.start = 0;
+        let mut text = String::with_capacity(keys.capacity());
+        for slot in entries.iter_mut() {
+            let key = key_str(keys, slot);
+            slot.start = text.len() as u32;
+            text.push_str(key);
         }
-        loop {
-            let next = entries
-                .iter_mut()
-                .filter(|slot| slot.len != 0 && slot.start >= floor)
-                .min_by_key(|slot| slot.start);
-            let Some(slot) = next else { break };
-            let (start, len) = (slot.start as usize, slot.len as usize);
-            floor = slot.start + slot.len;
-            bytes.copy_within(start..start + len, end as usize);
-            slot.start = end;
-            end += slot.len;
-        }
-        bytes.truncate(end as usize);
-        // Whole keys moved to key boundaries: the text is still UTF-8.
-        *keys = String::from_utf8(bytes).unwrap_or_default();
+        *keys = text;
         header.start = 0;
     }
 
