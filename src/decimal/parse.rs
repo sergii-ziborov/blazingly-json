@@ -122,12 +122,12 @@ fn scan_short(bytes: &[u8]) -> Option<Plain> {
 
 /// [`scan_plain`] for a slice of at least 32 bytes.
 #[inline(always)]
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::inline_always)]
 fn scan_wide(bytes: &[u8]) -> Option<Plain> {
     let negative = bytes[0] == b'-';
     let start = usize::from(negative);
     let (mut integer, mut integer_len) = run8(bytes, start)?;
-    if (integer_len == 8) & bytes[start + 8].is_ascii_digit() {
+    if integer_len == 8 && bytes[start + 8].is_ascii_digit() {
         let (more, more_len) = run8(bytes, start + 8)?;
         integer = integer * POW10[more_len] as u64 + more;
         integer_len += more_len;
@@ -135,8 +135,8 @@ fn scan_wide(bytes: &[u8]) -> Option<Plain> {
             return None;
         }
     }
-    // No digit, or a leading zero followed by another digit. (`&` and `|`, not\n    // `&&` and `||`: one branch that is hardly ever taken, not several that\n    // follow the lengths of the digits.)
-    if (integer_len == 0) | ((integer_len > 1) & (bytes[start] == b'0')) {
+    // No digit, or a leading zero followed by another digit.
+    if integer_len == 0 || (integer_len > 1 && bytes[start] == b'0') {
         return None;
     }
     let mut at = start + integer_len;
@@ -144,7 +144,7 @@ fn scan_wide(bytes: &[u8]) -> Option<Plain> {
     let mut fraction = 0;
     if bytes[at] == b'.' {
         let (mut digits, mut digits_len) = run8(bytes, at + 1)?;
-        if (digits_len == 8) & bytes[at + 9].is_ascii_digit() {
+        if digits_len == 8 && bytes[at + 9].is_ascii_digit() {
             let (more, more_len) = run8(bytes, at + 9)?;
             digits = digits * POW10[more_len] as u64 + more;
             digits_len += more_len;
@@ -152,7 +152,7 @@ fn scan_wide(bytes: &[u8]) -> Option<Plain> {
                 return None;
             }
         }
-        if (digits_len == 0) | (integer_len + digits_len > 19) {
+        if digits_len == 0 || integer_len + digits_len > 19 {
             return None;
         }
         mantissa = integer * POW10[digits_len] as u64 + digits;
