@@ -378,108 +378,263 @@ impl Serialize for Value {
 
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ValueVisitor;
-
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = Value;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any valid JSON value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(Value::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Number::from_f64(value)
-                    .map(Value::Number)
-                    .ok_or_else(|| E::custom("non-finite JSON number"))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(Value::String(value.to_owned()))
-            }
-
-            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
-                Ok(Value::String(value.to_owned()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(Value::String(value))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
-                while let Some(value) = sequence.next_element()? {
-                    values.push(value);
-                }
-                Ok(Value::Array(values))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut values = Map::new();
-                // A number kept as text arrives as serde_json's one-entry token
-                // map. With `arbitrary_precision` the token is strict: a map
-                // that starts with it is a number or an error.
-                #[cfg(feature = "arbitrary_precision")]
-                match map.next_key::<String>()? {
-                    None => return Ok(Value::Object(values)),
-                    Some(key) if key == crate::number::NUMBER_TOKEN => {
-                        let number = map.next_value_seed(crate::number::NumberTextSeed)?;
-                        crate::number::finish_token_map(map)?;
-                        return Ok(Value::Number(number));
-                    }
-                    Some(key) => {
-                        values.insert(key, map.next_value()?);
-                    }
-                }
-                while let Some((key, value)) = map.next_entry()? {
-                    values.insert(key, value);
-                }
-                // Without the feature, the only object read as a number is one
-                // that is the token alone with one valid number as its text.
-                // It is looked for once the object is built, so an ordinary
-                // object costs one length comparison and the parsing loop is
-                // the plain one.
-                #[cfg(not(feature = "arbitrary_precision"))]
-                if let Some(number) = token_object_number(&values) {
-                    return Ok(Value::Number(number));
-                }
-                Ok(Value::Object(values))
-            }
-        }
-        deserializer.deserialize_any(ValueVisitor)
+        deserializer.deserialize_any(ValueVisitor { wide: None })
     }
 }
 
+/// The visitor behind `Value`'s `Deserialize`.
+struct ValueVisitor<'a> {
+    /// Set while reading the value of a number token map, which is the digits
+    /// of a wide integer when it is a string of one: such a string becomes the
+    /// number directly, and the flag tells the caller that it did. Never set
+    /// with `arbitrary_precision`, whose token reads its digits by itself.
+    #[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+    wide: Option<&'a mut WideRead>,
+}
+
+/// What reading the value of a number token map as a wide integer left behind:
+/// whether it was one, and its digits when they are short enough to keep on the
+/// stack (the longest integer a `Number` holds without a text of its own is 38
+/// characters), so that the rare object that turns out not to be a number
+/// after all gets its text back without formatting the integer again.
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+struct WideRead {
+    converted: bool,
+    len: usize,
+    short: [u8; 40],
+}
+
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+impl WideRead {
+    const fn new() -> Self {
+        Self {
+            converted: false,
+            len: 0,
+            short: [0; 40],
+        }
+    }
+
+    /// The digits seen, when they were kept.
+    fn text(&self) -> Option<&str> {
+        core::str::from_utf8(&self.short[..self.len])
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+}
+
+impl<'de> Visitor<'de> for ValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if let Some(number) = self.wide_number(value) {
+            return Ok(number);
+        }
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if let Some(number) = self.wide_number(&value) {
+            return Ok(number);
+        }
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+        while let Some(value) = sequence.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut values = Map::new();
+        // A number kept as text arrives as serde_json's one-entry token map.
+        // Its key is told apart without being copied, and with
+        // `arbitrary_precision` the token is strict: a map that starts with it
+        // is a number or an error.
+        #[cfg(feature = "arbitrary_precision")]
+        match map.next_key_seed(FirstKeySeed)? {
+            None => return Ok(Value::Object(values)),
+            Some(FirstKey::Token) => {
+                let number = map.next_value_seed(crate::number::NumberTextSeed)?;
+                crate::number::finish_token_map(map)?;
+                return Ok(Value::Number(number));
+            }
+            Some(FirstKey::Other(key)) => {
+                values.insert(key, map.next_value()?);
+            }
+        }
+        // Without the feature, the only object read as a number is one that is
+        // the token alone with the digits of one integer outside `i64`/`u64` as
+        // its text. Those digits are kept as the number straight from the
+        // parser's borrowed text, with no object built around them (that was
+        // five allocations per number).
+        #[cfg(not(feature = "arbitrary_precision"))]
+        match map.next_key_seed(FirstKeySeed)? {
+            None => return Ok(Value::Object(values)),
+            Some(FirstKey::Token) => {
+                let mut read = WideRead::new();
+                let value = map.next_value_seed(WideValueSeed(&mut read))?;
+                if read.converted {
+                    let Some(key) = map.next_key::<String>()? else {
+                        return Ok(value);
+                    };
+                    // More entries follow: an ordinary object after all.
+                    values.insert(
+                        String::from(crate::number::NUMBER_TOKEN),
+                        Value::String(value_text(&read, &value)),
+                    );
+                    values.insert(key, map.next_value()?);
+                } else {
+                    values.insert(String::from(crate::number::NUMBER_TOKEN), value);
+                }
+            }
+            Some(FirstKey::Other(key)) => {
+                values.insert(key, map.next_value()?);
+            }
+        }
+        while let Some((key, value)) = map.next_entry()? {
+            values.insert(key, value);
+        }
+        // Any other object is just an object. The check is a length comparison
+        // for an ordinary one, so the parsing loop above is the plain one.
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if let Some(number) = token_object_number(&values) {
+            return Ok(Value::Number(number));
+        }
+        Ok(Value::Object(values))
+    }
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl ValueVisitor<'_> {
+    /// The number for the text of a number token map's value, when the text
+    /// is the digits of a wide integer. Marks the read as converted.
+    fn wide_number(self, text: &str) -> Option<Value> {
+        let read = self.wide?;
+        let number = Number::wide_integer(text)?;
+        read.converted = true;
+        if text.len() <= read.short.len() {
+            read.short[..text.len()].copy_from_slice(text.as_bytes());
+            read.len = text.len();
+        }
+        Some(Value::Number(number))
+    }
+}
+
+/// The text of the number a [`ValueVisitor`] made from a token's digits: the
+/// digits it kept, or else the text the number holds (a long one always does).
+#[cfg(not(feature = "arbitrary_precision"))]
+fn value_text(read: &WideRead, value: &Value) -> String {
+    let text = read.text().or_else(|| match value {
+        Value::Number(number) => number.stored_text(),
+        _ => None,
+    });
+    String::from(text.unwrap_or_default())
+}
+
+/// The first key of a map being read as a `Value`: the number token, or any
+/// other key as an owned string.
+enum FirstKey {
+    Token,
+    Other(String),
+}
+
+/// Reads a map key as a [`FirstKey`].
+struct FirstKeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for FirstKeySeed {
+    type Value = FirstKey;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<FirstKey, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for FirstKeySeed {
+    type Value = FirstKey;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a string key")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<FirstKey, E> {
+        Ok(if value == crate::number::NUMBER_TOKEN {
+            FirstKey::Token
+        } else {
+            FirstKey::Other(value.to_owned())
+        })
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<FirstKey, E> {
+        Ok(if value == crate::number::NUMBER_TOKEN {
+            FirstKey::Token
+        } else {
+            FirstKey::Other(value)
+        })
+    }
+}
+/// Reads the value of a number token map as a `Value`, telling whether it was
+/// a string of the digits of a wide integer, which is then the number.
+#[cfg(not(feature = "arbitrary_precision"))]
+struct WideValueSeed<'a>(&'a mut WideRead);
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl<'de> serde::de::DeserializeSeed<'de> for WideValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(ValueVisitor { wide: Some(self.0) })
+    }
+}
 /// The number a parsed object stands for, without `arbitrary_precision`: an
 /// object that is the number token alone with the digits of an integer outside
 /// `i64`/`u64` as its text (what this crate hands a visitor for such an
@@ -508,7 +663,7 @@ pub(crate) fn token_object_number(values: &Map<String, Value>) -> Option<Number>
 #[cold]
 #[inline(never)]
 fn token_number(key: &str, text: &str) -> Option<Number> {
-    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(Cow::Borrowed(text)))?
+    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(text))?
 }
 
 impl fmt::Display for Value {
