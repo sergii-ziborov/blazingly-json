@@ -1,33 +1,48 @@
 //! The small tier: up to [`SMALL_MAX`](super::SMALL_MAX) entries in one `Vec`,
 //! sorted by key bytes, with every key's text in one shared `String`.
 //!
-//! Slot 0 is a header. Its value is a `Value::String` that holds the text of
-//! all keys back to back, and its `start` counts the bytes in that text that
-//! belong to removed keys. Every other slot is one entry: its key is
-//! `keys[start..start + len]` and its value is the entry's value. A key is
-//! therefore never its own allocation, and reading it back as `&str` is a
-//! slice of a `String` (two char-boundary checks), not a UTF-8 validation.
+//! Slot 0 is a header whose value is a `Value::String` holding the text of all
+//! keys back to back. Every other slot is one entry: its key is
+//! `keys[start..start + len]`, `prefix` caches the key's first 8 bytes as a
+//! big-endian word, and `value` is the entry's value. A key is therefore never
+//! its own allocation, and reading it back as `&str` is a slice of a `String`
+//! (two char-boundary checks), not a UTF-8 validation. Most comparisons are
+//! one integer comparison of the cached prefixes.
+//!
+//! The header's `start` counts the bytes of key text left behind by removed
+//! entries; the text is rewritten once they outweigh the live keys.
 //!
 //! An empty map has no header and no allocation.
+use core::cmp::Ordering;
 use core::mem;
 
 use crate::prelude::*;
 use crate::Value;
 
-/// At most this many entries are scanned linearly by a lookup; above it the
-/// lookup is a binary search.
-const LINEAR_MAX: usize = 8;
-/// Initial capacity of the slot `Vec` (the header included) when the first key
-/// arrives without a known size.
-const FIRST_SLOTS: usize = 8;
-/// Initial capacity of the key text when the first key arrives without a known
-/// size.
-const FIRST_KEY_BYTES: usize = 64;
+/// Up to this many entries a lookup tests each entry for equality on its
+/// length and prefix, a pass the branch predictor learns.
+const EQUALITY_SCAN_MAX: usize = 8;
+/// Up to this many entries a lookup or insert walks the sorted entries from
+/// the front, stopping at the first key not smaller; above it, a binary
+/// search. The walk reads the slots in address order, which the hardware
+/// prefetches; a binary search over slots spread across cache lines waits on
+/// each one.
+const ORDERED_SCAN_MAX: usize = 64;
+/// Room made when a parse adds the first key (slots with the header, key
+/// bytes); most objects fit, and memory stays below a `BTreeMap` leaf.
+const PARSE_FIRST: (usize, usize) = (8, 64);
+/// Room made when `insert` adds the first key: a `BTreeMap` leaf's worth.
+const INSERT_FIRST: (usize, usize) = (12, 128);
+
+/// Removed keys leave at least this many bytes of key text behind before the
+/// text is compacted.
+const COMPACT_MIN: usize = 128;
 
 #[derive(Clone)]
 pub(super) struct Slot {
-    pub(super) start: u32,
-    pub(super) len: u32,
+    prefix: u64,
+    start: u32,
+    len: u32,
     pub(super) value: Value,
 }
 
@@ -51,6 +66,83 @@ fn key_bytes<'k>(keys: &'k [u8], slot: &Slot) -> &'k [u8] {
         .unwrap_or_default()
 }
 
+/// The first 8 bytes of a key as a big-endian word, zero-padded. Two keys
+/// whose prefixes differ compare as their prefixes do; equal prefixes need
+/// the full comparison. A key of at most 8 bytes is equal to another of the
+/// same length exactly when the prefixes are equal.
+#[inline]
+fn prefix(key: &[u8]) -> u64 {
+    if let Some(head) = key.first_chunk::<8>() {
+        return u64::from_be_bytes(*head);
+    }
+    let mut word = [0u8; 8];
+    word[..key.len()].copy_from_slice(key);
+    u64::from_be_bytes(word)
+}
+
+/// [`prefix`] of `keys[start..start + len]`, read as one word when the text
+/// has 8 bytes from `start`.
+#[inline]
+fn prefix_at(keys: &[u8], start: usize, len: usize) -> u64 {
+    match keys.get(start..).and_then(<[u8]>::first_chunk::<8>) {
+        Some(head) if len >= 8 => u64::from_be_bytes(*head),
+        // The bytes after the key belong to other keys: mask them off.
+        Some(head) => u64::from_be_bytes(*head) & !(u64::MAX >> (8 * len)),
+        None => prefix(keys.get(start..start + len).unwrap_or_default()),
+    }
+}
+
+/// Orders the key of `slot` against `key`, whose prefix is `key_prefix`.
+///
+/// Of two keys with equal prefixes, one of at most 8 bytes is a prefix of
+/// the other (the zero padding matched real zero bytes), so their lengths
+/// order them; only two longer keys need their bytes compared.
+#[inline]
+fn compare(keys: &[u8], slot: &Slot, key: &[u8], key_prefix: u64) -> Ordering {
+    slot.prefix.cmp(&key_prefix).then_with(|| {
+        if slot.len as usize <= 8 || key.len() <= 8 {
+            (slot.len as usize).cmp(&key.len())
+        } else {
+            key_bytes(keys, slot).cmp(key)
+        }
+    })
+}
+
+/// Orders the keys of two slots; see [`compare`].
+#[inline]
+fn order(keys: &[u8], a: &Slot, b: &Slot) -> Ordering {
+    a.prefix.cmp(&b.prefix).then_with(|| {
+        if a.len <= 8 || b.len <= 8 {
+            a.len.cmp(&b.len)
+        } else {
+            key_bytes(keys, a).cmp(key_bytes(keys, b))
+        }
+    })
+}
+
+/// `Ok(index)` of `key` in the sorted `entries`, or `Err(index)` where it
+/// would be inserted.
+#[inline]
+fn find(keys: &[u8], entries: &[Slot], key: &[u8], key_prefix: u64) -> Result<usize, usize> {
+    if entries.len() > ORDERED_SCAN_MAX {
+        return entries.binary_search_by(|slot| compare(keys, slot, key, key_prefix));
+    }
+    for (index, slot) in entries.iter().enumerate() {
+        if slot.prefix < key_prefix {
+            continue;
+        }
+        if slot.prefix > key_prefix {
+            return Err(index);
+        }
+        match compare(keys, slot, key, key_prefix) {
+            Ordering::Less => {}
+            Ordering::Equal => return Ok(index),
+            Ordering::Greater => return Err(index),
+        }
+    }
+    Err(entries.len())
+}
+
 #[inline]
 fn header_keys(header: &Slot) -> &str {
     match &header.value {
@@ -67,6 +159,15 @@ pub(super) fn fits(text_len: usize, key_len: usize) -> bool {
         .is_some_and(|end| u32::try_from(end).is_ok())
 }
 
+fn header(key_bytes: usize) -> Slot {
+    Slot {
+        prefix: 0,
+        start: 0,
+        len: 0,
+        value: Value::String(String::with_capacity(key_bytes)),
+    }
+}
+
 impl Small {
     pub(super) const fn new() -> Self {
         Self { slots: Vec::new() }
@@ -79,11 +180,7 @@ impl Small {
             return Self::new();
         }
         let mut slots = Vec::with_capacity(entries + 1);
-        slots.push(Slot {
-            start: 0,
-            len: 0,
-            value: Value::String(String::with_capacity(key_bytes)),
-        });
+        slots.push(header(key_bytes));
         Self { slots }
     }
 
@@ -110,27 +207,27 @@ impl Small {
         }
     }
 
-    /// The key text, mutably, creating the header if there is none.
-    fn keys_mut(&mut self) -> &mut String {
+    /// The key text mutably, and the entries; creates the header, with
+    /// `first` as the room to make, if there is none.
+    fn text_mut(&mut self, first: (usize, usize)) -> (&mut String, &mut [Slot]) {
         if self.slots.is_empty() {
-            self.slots.reserve_exact(FIRST_SLOTS);
-            self.slots.push(Slot {
-                start: 0,
-                len: 0,
-                value: Value::String(String::with_capacity(FIRST_KEY_BYTES)),
-            });
+            self.slots.reserve_exact(first.0);
+            self.slots.push(header(first.1));
         }
-        let header = &mut self.slots[0];
+        let (header, entries) = self
+            .slots
+            .split_first_mut()
+            .unwrap_or_else(|| unreachable!("the header was just created"));
         if !matches!(header.value, Value::String(_)) {
             header.value = Value::String(String::new());
         }
         match &mut header.value {
-            Value::String(keys) => keys,
+            Value::String(keys) => (keys, entries),
             _ => unreachable!("the header holds the key text"),
         }
     }
 
-    /// Bytes of key text in use, removed keys included.
+    /// Bytes of key text.
     #[inline]
     pub(super) fn key_text_len(&self) -> usize {
         self.parts().0.len()
@@ -141,14 +238,17 @@ impl Small {
     pub(super) fn index_of(&self, key: &[u8]) -> Option<usize> {
         let (keys, entries) = self.parts();
         let keys = keys.as_bytes();
-        if entries.len() <= LINEAR_MAX {
-            entries
-                .iter()
-                .position(|slot| slot.len as usize == key.len() && key_bytes(keys, slot) == key)
+        let key_prefix = prefix(key);
+        if entries.len() <= EQUALITY_SCAN_MAX {
+            // Prefix and length first: a key of at most 8 bytes needs nothing
+            // more, a longer one compares its bytes only on a prefix match.
+            entries.iter().position(|slot| {
+                slot.prefix == key_prefix
+                    && slot.len as usize == key.len()
+                    && (key.len() <= 8 || key_bytes(keys, slot) == key)
+            })
         } else {
-            entries
-                .binary_search_by(|slot| key_bytes(keys, slot).cmp(key))
-                .ok()
+            find(keys, entries, key, key_prefix).ok()
         }
     }
 
@@ -157,8 +257,7 @@ impl Small {
     #[inline]
     pub(super) fn search(&self, key: &[u8]) -> Result<usize, usize> {
         let (keys, entries) = self.parts();
-        let keys = keys.as_bytes();
-        entries.binary_search_by(|slot| key_bytes(keys, slot).cmp(key))
+        find(keys.as_bytes(), entries, key, prefix(key))
     }
 
     #[inline]
@@ -182,15 +281,19 @@ impl Small {
 
     /// Inserts a new entry at `index` (from [`Small::search`]). The caller has
     /// checked [`Small::has_room`].
+    #[allow(clippy::cast_possible_truncation)]
     pub(super) fn insert_at(&mut self, index: usize, key: &str, value: Value) -> &mut Value {
-        let keys = self.keys_mut();
+        let (keys, _) = self.text_mut(INSERT_FIRST);
         let start = keys.len();
         keys.push_str(key);
         let slot = Slot {
-            start: u32::try_from(start).unwrap_or(u32::MAX),
-            len: u32::try_from(key.len()).unwrap_or(0),
+            prefix: prefix(key.as_bytes()),
+            // `has_room` checked that the offsets fit.
+            start: start as u32,
+            len: key.len() as u32,
             value,
         };
+        self.reserve_one();
         self.slots.insert(index + 1, slot);
         &mut self.slots[index + 1].value
     }
@@ -199,7 +302,7 @@ impl Small {
     /// run before the map is used. Gives the value back, and adds nothing,
     /// when the key text would outgrow `u32` offsets.
     pub(super) fn push_unsorted(&mut self, key: &str, value: Value) -> Result<(), Value> {
-        let keys = self.keys_mut();
+        let (keys, _) = self.text_mut(PARSE_FIRST);
         if !fits(keys.len(), key.len()) {
             return Err(value);
         }
@@ -209,104 +312,190 @@ impl Small {
         Ok(())
     }
 
-    /// Appends an entry whose key is already at `keys[start..start + len]`.
+    /// Appends an entry whose key is already at `keys[start..start + len]`
+    /// (a key seed put it there).
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn push_span(&mut self, start: usize, len: usize, value: Value) {
+        let word = prefix_at(self.parts().0.as_bytes(), start, len);
         // Offsets were checked by `fits` when the key text was appended.
+        self.reserve_one();
         self.slots.push(Slot {
+            prefix: word,
             start: start as u32,
             len: len as u32,
             value,
         });
     }
 
-    /// The key text, for a key seed to append to; created if missing.
-    pub(super) fn key_text(&mut self) -> &mut String {
-        self.keys_mut()
+    /// Makes room for one more entry, growing by doubling but never past
+    /// what the small tier can hold.
+    #[inline]
+    fn reserve_one(&mut self) {
+        let capacity = self.slots.capacity();
+        if self.slots.len() == capacity {
+            let room = capacity.min(super::SMALL_MAX + 1 - capacity).max(1);
+            self.slots.reserve_exact(room);
+        }
     }
 
-    /// Removes the entry at `index`, returning its key text range's owner
-    /// slot; call [`Small::compact_if_sparse`] after reading its key.
-    pub(super) fn remove_at(&mut self, index: usize) -> Slot {
+    /// The key text, for a key seed to append to; created if missing.
+    pub(super) fn key_text(&mut self) -> &mut String {
+        self.text_mut(PARSE_FIRST).0
+    }
+
+    /// Removes the entry at `index`. Its key text stays behind as garbage,
+    /// counted in the header, until the garbage outweighs the live keys.
+    fn unlink(&mut self, index: usize) -> Slot {
         let slot = self.slots.remove(index + 1);
-        let header = &mut self.slots[0];
-        header.start = header.start.saturating_add(slot.len);
+        let empty = self.slots.len() == 1;
+        if let Some(header) = self.slots.first_mut() {
+            header.start = header.start.saturating_add(slot.len);
+            let garbage = header.start as usize;
+            let text = header_keys(header).len();
+            if empty {
+                // The map is empty: keep the buffers, drop the text.
+                if let Value::String(keys) = &mut header.value {
+                    keys.clear();
+                }
+                header.start = 0;
+            } else if garbage >= COMPACT_MIN && 2 * garbage > text {
+                self.compact();
+            }
+        }
         slot
     }
 
-    /// The key of a slot returned by [`Small::remove_at`].
-    pub(super) fn removed_key(&self, slot: &Slot) -> String {
-        key_str(self.parts().0, slot).to_owned()
+    /// Removes the entry at `index` and returns its value.
+    pub(super) fn remove_value(&mut self, index: usize) -> Value {
+        self.unlink(index).value
     }
 
-    /// Rewrites the key text without the bytes of removed keys once those are
-    /// more than half of it; empties it when the map is empty.
-    pub(super) fn compact_if_sparse(&mut self) {
+    /// Removes the entry at `index` and returns its key and value.
+    pub(super) fn remove_entry(&mut self, index: usize) -> (String, Value) {
+        let key = self.entry(index).0.to_owned();
+        (key, self.unlink(index).value)
+    }
+
+    /// Rewrites the key text with only the keys of the entries, in place:
+    /// the live keys slide down over the garbage in address order, and the
+    /// buffer keeps its capacity, so the appends that follow do not
+    /// reallocate.
+    fn compact(&mut self) {
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
         };
-        let garbage = header.start as usize;
         let Value::String(keys) = &mut header.value else {
             return;
         };
-        if entries.is_empty() {
-            keys.clear();
-            header.start = 0;
+        let mut by_start = [0u8; super::SMALL_MAX + 1];
+        let Some(by_start) = by_start.get_mut(..entries.len()) else {
             return;
+        };
+        for (index, place) in by_start.iter_mut().enumerate() {
+            // At most SMALL_MAX entries, which fits in a byte.
+            *place = index as u8;
         }
-        if garbage * 2 <= keys.len() || keys.len() < 64 {
-            return;
+        by_start.sort_unstable_by_key(|&index| entries[index as usize].start);
+        let mut bytes = mem::take(keys).into_bytes();
+        let mut end = 0u32;
+        for &index in by_start.iter() {
+            let slot = &mut entries[index as usize];
+            let (start, len) = (slot.start as usize, slot.len as usize);
+            bytes.copy_within(start..start + len, end as usize);
+            slot.start = end;
+            end += slot.len;
         }
-        let old = mem::take(keys);
-        let mut text = String::with_capacity(old.len() - garbage);
-        for slot in entries.iter_mut() {
-            let key = key_str(&old, slot);
-            slot.start = u32::try_from(text.len()).unwrap_or(u32::MAX);
-            text.push_str(key);
-        }
-        *keys = text;
+        bytes.truncate(end as usize);
+        // Whole keys moved to key boundaries: the text is still UTF-8.
+        *keys = String::from_utf8(bytes).unwrap_or_default();
         header.start = 0;
     }
-
     /// Sorts the entries by key and drops repeated keys: of a repeated key the
-    /// value pushed last is kept. Insertion sort, without allocation; the
-    /// small tier never has more than `SMALL_MAX` entries.
+    /// value pushed last is kept. The entries are ordered through a stack
+    /// array of their indices, so the sort moves bytes, not slots; then each
+    /// slot moves once. No allocation.
     pub(super) fn sort_dedup(&mut self) {
+        const _: () = assert!(super::SMALL_MAX < 256);
         let Some((header, entries)) = self.slots.split_first_mut() else {
             return;
         };
         let keys = header_keys(header).as_bytes();
-        let mut len = entries.len();
-        let mut removed = 0u32;
-        let mut index = 1;
-        while index < len {
-            let key = key_bytes(keys, &entries[index]);
-            if key_bytes(keys, &entries[index - 1]) < key {
-                index += 1;
+        if entries
+            .windows(2)
+            .all(|pair| order(keys, &pair[0], &pair[1]) == Ordering::Less)
+        {
+            return;
+        }
+        let count = entries.len();
+        let mut buffer = [0u8; super::SMALL_MAX + 1];
+        let Some(sorted) = buffer.get_mut(..count) else {
+            // Not reached: the small tier holds at most SMALL_MAX entries.
+            entries.sort_by(|a, b| order(keys, a, b));
+            return;
+        };
+        for (index, place) in sorted.iter_mut().enumerate() {
+            // `count` fits in a byte: checked above.
+            *place = index as u8;
+        }
+        // Stable insertion sort: of equal keys, source order is kept.
+        for next in 1..count {
+            let item = sorted[next];
+            let mut at = next;
+            while at > 0
+                && order(
+                    keys,
+                    &entries[sorted[at - 1] as usize],
+                    &entries[item as usize],
+                ) == Ordering::Greater
+            {
+                sorted[at] = sorted[at - 1];
+                at -= 1;
+            }
+            sorted[at] = item;
+        }
+        // Of each run of equal keys keep the last, which came last in the
+        // source; the others go to the back.
+        let mut kept = [0u8; super::SMALL_MAX + 1];
+        let mut dropped = [0u8; super::SMALL_MAX + 1];
+        let (mut kept_len, mut dropped_len) = (0, 0);
+        for (position, &item) in sorted.iter().enumerate() {
+            let repeated = sorted.get(position + 1).is_some_and(|&next| {
+                order(keys, &entries[item as usize], &entries[next as usize]) == Ordering::Equal
+            });
+            if repeated {
+                dropped[dropped_len] = item;
+                dropped_len += 1;
+            } else {
+                kept[kept_len] = item;
+                kept_len += 1;
+            }
+        }
+        kept[kept_len..count].copy_from_slice(&dropped[..dropped_len]);
+        let source = &kept[..count];
+        // Gather in place: entry `at` takes entry `source[at]`, one cycle of
+        // the permutation at a time.
+        let mut done = [false; super::SMALL_MAX + 1];
+        for first in 0..count {
+            if done[first] {
                 continue;
             }
-            match entries[..index].binary_search_by(|slot| key_bytes(keys, slot).cmp(key)) {
-                Ok(found) => {
-                    // A repeated key: the later value replaces the earlier one,
-                    // and the later slot leaves the live range.
-                    let (before, after) = entries.split_at_mut(index);
-                    mem::swap(&mut before[found].value, &mut after[0].value);
-                    removed = removed.saturating_add(after[0].len);
-                    entries[index..len].rotate_left(1);
-                    len -= 1;
+            let mut at = first;
+            loop {
+                done[at] = true;
+                let from = source[at] as usize;
+                if from == first {
+                    break;
                 }
-                Err(position) => {
-                    entries[position..=index].rotate_right(1);
-                    index += 1;
-                }
+                entries.swap(at, from);
+                at = from;
             }
         }
-        if len < entries.len() {
-            header.start = header.start.saturating_add(removed);
-            self.slots.truncate(len + 1);
+        if dropped_len > 0 {
+            let garbage: u32 = entries[kept_len..].iter().map(|slot| slot.len).sum();
+            header.start = header.start.saturating_add(garbage);
+            self.slots.truncate(kept_len + 1);
         }
     }
-
     /// Whether the entries are sorted with no repeated key.
     #[cfg(test)]
     pub(super) fn is_strictly_sorted(&self) -> bool {
@@ -315,40 +504,31 @@ impl Small {
         entries
             .windows(2)
             .all(|pair| key_bytes(keys, &pair[0]) < key_bytes(keys, &pair[1]))
+            && entries
+                .iter()
+                .all(|slot| slot.prefix == prefix(key_bytes(keys, slot)))
     }
 
     /// Keeps the entries for which `keep` returns `true`.
     pub(super) fn retain<F: FnMut(&str, &mut Value) -> bool>(&mut self, mut keep: F) {
-        let Some((header, entries)) = self.slots.split_first_mut() else {
-            return;
-        };
-        let keys = header_keys(header);
+        let (keys, entries) = self.parts_mut();
         let mut kept = 0;
-        let mut removed = 0u32;
         for index in 0..entries.len() {
             let slot = &mut entries[index];
             if keep(key_str(keys, slot), &mut slot.value) {
                 entries.swap(kept, index);
                 kept += 1;
-            } else {
-                removed = removed.saturating_add(slot.len);
             }
         }
-        header.start = header.start.saturating_add(removed);
-        self.slots.truncate(kept + 1);
-        self.compact_if_sparse();
+        if kept < self.len() {
+            self.slots.truncate(kept + 1);
+            self.compact();
+        }
     }
 
     /// The entries as owned `(key, value)` pairs, in key order.
     pub(super) fn into_pairs(self) -> impl Iterator<Item = (String, Value)> {
-        let mut slots = self.slots.into_iter();
-        let keys = match slots.next() {
-            Some(Slot {
-                value: Value::String(keys),
-                ..
-            }) => keys,
-            _ => String::new(),
-        };
+        let (keys, slots) = self.into_parts();
         slots.map(move |slot| (key_str(&keys, &slot).to_owned(), slot.value))
     }
 

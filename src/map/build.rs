@@ -14,7 +14,34 @@ use crate::Value;
 pub(crate) struct ObjectBuilder {
     small: Small,
     /// Set once the object has more entries than the small tier holds.
-    large: Option<Vec<(String, Value)>>,
+    large: Option<Large>,
+}
+
+/// From this many entries, an object whose size is known up front is sorted
+/// once and its tree built bottom-up; below it, inserting one entry at a time
+/// is faster (sorting needs a scratch buffer as large as the entries).
+const BULK_MIN: usize = 512;
+
+/// The entries of an object too large for the small tier.
+enum Large {
+    /// The object's size was known up front: the entries are collected and
+    /// sorted once, and the tree is built bottom-up from them.
+    Pairs(Vec<(String, Value)>),
+    /// The object outgrew the small tier while being read: the entries go
+    /// into the tree as they come, as they did in 0.2.
+    Tree(BTreeMap<String, Value>),
+}
+
+impl Large {
+    #[inline]
+    fn push(&mut self, key: String, value: Value) {
+        match self {
+            Self::Pairs(pairs) => pairs.push((key, value)),
+            Self::Tree(tree) => {
+                tree.insert(key, value);
+            }
+        }
+    }
 }
 
 /// A parsed key: its range in the builder's key text, or (in the large tier,
@@ -43,10 +70,15 @@ impl ObjectBuilder {
     /// `key_bytes` bytes in all.
     #[inline]
     pub(crate) fn with_capacity(len: usize, key_bytes: usize) -> Self {
-        if len > SMALL_MAX {
+        if len > BULK_MIN {
             Self {
                 small: Small::new(),
-                large: Some(Vec::with_capacity(len)),
+                large: Some(Large::Pairs(Vec::with_capacity(len))),
+            }
+        } else if len > SMALL_MAX {
+            Self {
+                small: Small::new(),
+                large: Some(Large::Tree(BTreeMap::new())),
             }
         } else {
             Self {
@@ -83,10 +115,19 @@ impl ObjectBuilder {
     #[inline]
     pub(crate) fn push(&mut self, key: ParsedKey, value: Value) {
         match key {
-            ParsedKey::Span(start, len) => {
+            ParsedKey::Span(start, len) if self.small.len() < SMALL_MAX => {
                 self.small.push_span(start, len, value);
-                if self.small.len() > SMALL_MAX {
-                    self.go_large();
+            }
+            ParsedKey::Span(start, len) => {
+                let key = self
+                    .small
+                    .key_text()
+                    .get(start..start + len)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.go_large();
+                if let Some(large) = &mut self.large {
+                    large.push(key, value);
                 }
             }
             ParsedKey::Owned(key) => {
@@ -94,7 +135,7 @@ impl ObjectBuilder {
                     self.go_large();
                 }
                 if let Some(large) = &mut self.large {
-                    large.push((key, value));
+                    large.push(key, value);
                 }
             }
         }
@@ -104,38 +145,40 @@ impl ObjectBuilder {
     #[inline]
     pub(crate) fn push_str(&mut self, key: &str, mut value: Value) {
         if self.large.is_none() {
-            match self.small.push_unsorted(key, value) {
-                Ok(()) => {
-                    if self.small.len() > SMALL_MAX {
+            if self.small.len() == SMALL_MAX {
+                self.go_large();
+            } else {
+                match self.small.push_unsorted(key, value) {
+                    Ok(()) => return,
+                    Err(back) => {
                         self.go_large();
+                        value = back;
                     }
-                    return;
-                }
-                Err(back) => {
-                    self.go_large();
-                    value = back;
                 }
             }
         }
         if let Some(large) = &mut self.large {
-            large.push((key.to_owned(), value));
+            large.push(key.to_owned(), value);
         }
     }
 
     #[cold]
     #[inline(never)]
     fn go_large(&mut self) {
-        let small = core::mem::take(&mut self.small);
-        let mut large = Vec::with_capacity(SMALL_MAX * 2);
-        large.extend(small.into_pairs());
-        self.large = Some(large);
+        // The small tier was filled in source order; inserting in that order
+        // keeps the last value of a repeated key.
+        let mut small = core::mem::take(&mut self.small);
+        small.sort_dedup();
+        self.large = Some(Large::Tree(small.into_pairs().collect()));
     }
 
     /// The map, sorted, with the last value of each repeated key.
     #[inline]
     pub(crate) fn finish(mut self) -> Map {
-        if let Some(large) = self.large {
-            return Map::from_btree(large.into_iter().collect::<BTreeMap<_, _>>());
+        match self.large {
+            Some(Large::Pairs(pairs)) => return Map::from_btree(pairs.into_iter().collect()),
+            Some(Large::Tree(tree)) => return Map::from_btree(tree),
+            None => {}
         }
         self.small.sort_dedup();
         Map::from_small(self.small)

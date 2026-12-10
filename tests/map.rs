@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
+/// The most entries the small tier holds.
+const T: usize = blazingly_json::map::__SMALL_MAX;
+
 struct Rng(u64);
 
 impl Rng {
@@ -32,9 +35,9 @@ fn key(rng: &mut Rng, space: u64) -> String {
         0 => format!("prefix__{k}"),
         1 => format!("{k}"),
         2 => format!("prefix__{k}_a_rather_long_tail_{}", k * 7),
-        3 => format!("ÐºÐ»ÑŽÑ‡-{k}-Ã©"),
+        3 => format!("ключ-{k}-é"),
         _ if k == 4 => String::new(),
-        _ => format!("ðŸ˜€{k}"),
+        _ => format!("😀{k}"),
     }
 }
 
@@ -51,7 +54,7 @@ fn assert_same(map: &Map<String, Value>, model: &BTreeMap<String, i64>, context:
     forward.reverse();
     assert_eq!(back, forward, "{context}: reverse iteration");
     if map.__is_small() {
-        assert!(map.len() <= 32, "{context}: small tier holds {}", map.len());
+        assert!(map.len() <= T, "{context}: small tier holds {}", map.len());
     }
 }
 
@@ -138,37 +141,39 @@ fn numbered(n: usize) -> Vec<String> {
 
 #[test]
 fn moves_to_the_large_tier_and_back() {
-    let keys = numbered(80);
+    let total = 2 * T + 16;
+    let keys = numbered(total);
     let mut map = Map::new();
     for (i, key) in keys.iter().enumerate() {
         map.insert(key.clone(), Value::from(i));
-        assert_eq!(map.__is_small(), i < 32, "after {} inserts", i + 1);
+        assert_eq!(map.__is_small(), i < T, "after {} inserts", i + 1);
     }
     for (i, key) in keys.iter().enumerate() {
         assert_eq!(map[key.as_str()], i);
     }
-    // Removing down to 17 keeps the large tier (no flapping at the edge);
-    // 16 moves the map back.
-    for key in &keys[..63] {
+    // Removing down to T/2 + 1 keeps the large tier (no flapping at the
+    // edge); T/2 moves the map back.
+    let first_kept = total - T / 2;
+    for key in &keys[..first_kept - 1] {
         assert!(map.remove(key.as_str()).is_some());
     }
-    assert_eq!(map.len(), 17);
+    assert_eq!(map.len(), T / 2 + 1);
     assert!(!map.__is_small());
-    map.remove(keys[63].as_str());
-    assert_eq!(map.len(), 16);
+    map.remove(keys[first_kept - 1].as_str());
+    assert_eq!(map.len(), T / 2);
     assert!(map.__is_small());
     let left: Vec<&str> = map.keys().collect();
-    let want: Vec<&str> = keys[64..].iter().map(String::as_str).collect();
+    let want: Vec<&str> = keys[first_kept..].iter().map(String::as_str).collect();
     assert_eq!(left, want);
-    for (i, key) in keys.iter().enumerate().skip(64) {
+    for (i, key) in keys.iter().enumerate().skip(first_kept) {
         assert_eq!(map.get(key.as_str()), Some(&Value::from(i)));
     }
     // And up again through the entry API.
-    for key in &keys[..40] {
+    for key in &keys[..T] {
         map.entry(key.as_str()).or_insert(Value::Null);
     }
     assert!(!map.__is_small());
-    assert_eq!(map.len(), 56);
+    assert_eq!(map.len(), T + T / 2);
     // `retain` also moves a large map back.
     map.retain(|key, _| key.ends_with('0'));
     assert!(map.__is_small());
@@ -177,7 +182,7 @@ fn moves_to_the_large_tier_and_back() {
 
 #[test]
 fn threshold_edges_on_parse() {
-    for n in [0, 1, 31, 32, 33, 64] {
+    for n in [0, 1, T - 1, T, T + 1, 2 * T] {
         let mut text = String::from("{");
         for i in (0..n).rev() {
             if i + 1 != n {
@@ -189,14 +194,14 @@ fn threshold_edges_on_parse() {
         let value: Value = from_str(&text).unwrap();
         let map = value.as_object().unwrap();
         assert_eq!(map.len(), n);
-        assert_eq!(map.__is_small(), n <= 32, "n = {n}");
+        assert_eq!(map.__is_small(), n <= T, "n = {n}");
         let keys: Vec<&str> = map.keys().collect();
         let mut sorted = keys.clone();
         sorted.sort_unstable();
         assert_eq!(keys, sorted);
         let doc = Document::parse(&text).unwrap().to_value();
         assert_eq!(doc, value);
-        assert_eq!(doc.as_object().unwrap().__is_small(), n <= 32);
+        assert_eq!(doc.as_object().unwrap().__is_small(), n <= T);
         assert_eq!(to_string(&value).unwrap(), to_string(&doc).unwrap());
     }
 }
@@ -208,12 +213,12 @@ fn key_shapes() {
     for key in [
         "",
         "a",
-        "Ã©",
-        "ðŸ˜€",
+        "é",
+        "😀",
         "\u{0}",
         "z",
         long.as_str(),
-        "ÐºÐ»ÑŽÑ‡",
+        "ключ",
         "a\"b\\c\n",
     ] {
         map.insert(key.to_owned(), json!(key));
@@ -229,7 +234,7 @@ fn key_shapes() {
     // Byte order: ASCII before multi-byte, "" first.
     let keys: Vec<&str> = map.keys().collect();
     assert_eq!(keys[0], "");
-    assert_eq!(keys.last().copied(), Some("ðŸ˜€"));
+    assert_eq!(keys.last().copied(), Some("😀"));
     assert!(keys
         .windows(2)
         .all(|pair| pair[0].as_bytes() < pair[1].as_bytes()));
@@ -246,7 +251,12 @@ fn duplicates_keep_the_last_value() {
     assert_eq!(map["b"], 5);
     // Large objects with repeats, and repeats that bring a large object back
     // under the threshold.
-    for (distinct, total) in [(60, 100), (20, 100), (33, 66)] {
+    for (distinct, total) in [
+        (T + 28, 3 * T),
+        (20, 3 * T),
+        (T + 1, 2 * T + 2),
+        (T - 1, 3 * T),
+    ] {
         let mut text = String::from("{");
         for i in 0..total {
             write!(text, "\"k{}\":{i},", i % distinct).unwrap();
@@ -296,7 +306,7 @@ fn entry_api() {
     }
     assert_eq!(map.len(), 2);
     // The same on a large map, and a vacant insert that moves the map up.
-    let mut map: Map<String, Value> = numbered(32).into_iter().map(|k| (k, Value::Null)).collect();
+    let mut map: Map<String, Value> = numbered(T).into_iter().map(|k| (k, Value::Null)).collect();
     assert!(map.__is_small());
     match map.entry("zzz") {
         Entry::Vacant(entry) => *entry.insert(json!(1)) = json!(2),
@@ -375,15 +385,17 @@ fn deserialize_from_a_map_value() {
     assert_eq!(large["key0049"], 49);
 }
 
+/// `Value` keeps its 0.2 size: the map's tier tag lives in a byte that
+/// `Value`'s own tag shares.
 #[test]
-fn map_is_three_words() {
+fn value_keeps_its_size() {
+    let word = std::mem::size_of::<usize>();
+    assert!(std::mem::size_of::<Map<String, Value>>() <= 4 * word);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<Value>(), 32);
     assert_eq!(
-        std::mem::size_of::<Map<String, Value>>(),
-        3 * std::mem::size_of::<usize>()
-    );
-    assert_eq!(
-        std::mem::size_of::<Value>(),
-        4 * std::mem::size_of::<usize>()
+        std::mem::size_of::<Option<Value>>(),
+        std::mem::size_of::<Value>()
     );
 }
 
@@ -441,5 +453,72 @@ fn large_maps_scale_like_btreemap() {
             ours <= theirs * 2 + Duration::from_millis(100),
             "n = {n}: map {ours:?}, BTreeMap {theirs:?}"
         );
+    }
+}
+
+/// Keys that share their first 8 bytes, keys with zero bytes that match the
+/// comparison's zero padding, and keys around the 8-byte edge: the order is
+/// still byte order and every key is found, in both tiers.
+#[test]
+fn shared_prefixes_and_zero_bytes() {
+    let base = [
+        "",
+        "\u{0}",
+        "a",
+        "a\u{0}",
+        "a\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}",
+        "a\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}",
+        "a\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}\u{0}x",
+        "abcdefg",
+        "abcdefgh",
+        "abcdefgh\u{0}",
+        "abcdefghi",
+        "abcdefghij",
+        "abcdefgha",
+        "abcdefgh\u{7f}",
+        "abcdefgh\u{e9}",
+        "abcdefg\u{e9}",
+        "\u{e9}",
+        "\u{ff}\u{ff}",
+    ];
+    for pad in [0, T] {
+        let mut keys: Vec<String> = base.iter().map(|&k| k.to_owned()).collect();
+        keys.extend((0..pad).map(|i| format!("abcdefgh{i:04}")));
+        // Reverse source order, so the parse has to sort everything.
+        let mut text = String::from("{");
+        for (i, key) in keys.iter().enumerate().rev() {
+            write!(text, "{}:{i},", to_string(key).unwrap()).unwrap();
+        }
+        text.pop();
+        text.push('}');
+        let mut want = keys.clone();
+        want.sort();
+        for map in [
+            from_str::<Map<String, Value>>(&text).unwrap(),
+            Document::parse(&text)
+                .unwrap()
+                .to_value()
+                .as_object()
+                .unwrap()
+                .clone(),
+            keys.iter().map(|k| (k.clone(), Value::Null)).collect(),
+            {
+                let mut map = Map::new();
+                for key in keys.iter().rev() {
+                    map.insert(key.clone(), Value::Null);
+                }
+                map
+            },
+        ] {
+            assert_eq!(map.len(), keys.len());
+            let got: Vec<&str> = map.keys().collect();
+            assert_eq!(got, want.iter().map(String::as_str).collect::<Vec<_>>());
+            for key in &keys {
+                assert!(map.contains_key(key.as_str()), "{key:?} missing");
+            }
+            for absent in ["abcdefgh\u{1}", "a\u{0}\u{0}", "abcdefghk", "\u{0}\u{0}"] {
+                assert!(!map.contains_key(absent), "{absent:?} found");
+            }
+        }
     }
 }

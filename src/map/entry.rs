@@ -172,19 +172,17 @@ impl<'a> OccupiedEntry<'a> {
     /// Removes the entry, returning its value.
     #[allow(clippy::must_use_candidate)]
     pub fn remove(self) -> Value {
-        self.remove_entry().1
+        match self.0 {
+            OccupiedRepr::Small { small, index } => small.remove_value(index),
+            OccupiedRepr::Large(entry) => entry.remove(),
+        }
     }
 
     /// Removes the entry, returning its key and value.
     #[allow(clippy::must_use_candidate)]
     pub fn remove_entry(self) -> (String, Value) {
         match self.0 {
-            OccupiedRepr::Small { small, index } => {
-                let slot = small.remove_at(index);
-                let key = small.removed_key(&slot);
-                small.compact_if_sparse();
-                (key, slot.value)
-            }
+            OccupiedRepr::Small { small, index } => small.remove_entry(index),
             OccupiedRepr::Large(entry) => entry.remove_entry(),
         }
     }

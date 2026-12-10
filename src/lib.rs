@@ -143,20 +143,19 @@ macro_rules! __json_object {
         $crate::__json_object!($object; $($($rest)*)?);
     };
     ($object:ident; $key:literal : null $(, $($rest:tt)*)?) => {
-        $object.insert(($key).into(), $crate::Value::Null);
+        $object.__insert_str($key, $crate::Value::Null);
         $crate::__json_object!($object; $($($rest)*)?);
     };
     ($object:ident; $key:literal : [$($array:tt)*] $(, $($rest:tt)*)?) => {
-        $object.insert(($key).into(), $crate::json!([$($array)*]));
+        $object.__insert_str($key, $crate::json!([$($array)*]));
         $crate::__json_object!($object; $($($rest)*)?);
     };
     ($object:ident; $key:literal : {$($nested:tt)*} $(, $($rest:tt)*)?) => {
-        $object.insert(($key).into(), $crate::json!({$($nested)*}));
+        $object.__insert_str($key, $crate::json!({$($nested)*}));
         $crate::__json_object!($object; $($($rest)*)?);
     };
     ($object:ident; $key:literal : $value:expr $(, $($rest:tt)*)?) => {
-        $object.insert(
-            ($key).into(),
+        $object.__insert_str($key,
             $crate::to_value(&$value).expect("JSON value serialization failed"),
         );
         $crate::__json_object!($object; $($($rest)*)?);

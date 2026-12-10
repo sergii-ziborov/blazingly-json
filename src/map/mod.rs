@@ -41,7 +41,14 @@ pub use iter::{IntoIter, IntoValues, Iter, IterMut, Keys, Values, ValuesMut};
 use small::Small;
 
 /// Most entries the small tier holds; one more moves the map to the large tier.
-pub(crate) const SMALL_MAX: usize = 32;
+///
+/// Measured against 32 and 48: at 64 the small tier still beats the tree on
+/// lookups and on insert/remove, and objects of 33 to 64 keys (common in
+/// API payloads) parse without a key allocation each.
+pub(crate) const SMALL_MAX: usize = 64;
+/// [`SMALL_MAX`], for tests.
+#[doc(hidden)]
+pub const __SMALL_MAX: usize = SMALL_MAX;
 /// A large map that removals bring to this many entries moves back to the
 /// small tier.
 const SHRINK_AT: usize = SMALL_MAX / 2;
@@ -58,16 +65,13 @@ pub struct Map<K = String, V = Value> {
 
 enum Repr {
     Small(Small),
-    // Boxed so that `Repr` fits in three words: an unboxed `BTreeMap` leaves
-    // no niche for the tag next to a `Vec`. One extra allocation per large
-    // map only.
-    #[allow(clippy::box_collection)]
-    Large(Box<BTreeMap<String, Value>>),
+    Large(BTreeMap<String, Value>),
 }
 
-// A map is three words, so `Value` stays four.
-const _: () = assert!(mem::size_of::<Map>() == mem::size_of::<Vec<u8>>());
-const _: () = assert!(mem::size_of::<Value>() <= 4 * mem::size_of::<usize>());
+// A map is four words with its tag, and `Value` puts its own tag in the spare
+// values of that one, so `Value` stays four words: 32 bytes, as in 0.2.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(mem::size_of::<Value>() == 32);
 
 impl Map {
     /// An empty map; does not allocate.
@@ -80,7 +84,7 @@ impl Map {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         if capacity > SMALL_MAX {
-            Self::from_repr(Repr::Large(Box::default()))
+            Self::from_repr(Repr::Large(BTreeMap::new()))
         } else {
             Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
         }
@@ -100,7 +104,7 @@ impl Map {
     fn from_btree(map: BTreeMap<String, Value>) -> Self {
         match small_from_sorted(map) {
             Ok(small) => Self::from_small(small),
-            Err(large) => Self::from_repr(Repr::Large(Box::new(large))),
+            Err(large) => Self::from_repr(Repr::Large(large)),
         }
     }
 
@@ -109,7 +113,7 @@ impl Map {
     pub(crate) fn from_pairs(pairs: Vec<(String, Value)>) -> Self {
         let key_bytes: usize = pairs.iter().map(|(key, _)| key.len()).sum();
         if pairs.len() > SMALL_MAX || !small::fits(0, key_bytes) {
-            return Self::from_repr(Repr::Large(Box::new(pairs.into_iter().collect())));
+            return Self::from_repr(Repr::Large(pairs.into_iter().collect()));
         }
         let mut small = Small::with_capacity(pairs.len(), key_bytes);
         for (key, value) in pairs {
@@ -211,6 +215,27 @@ impl Map {
         }
     }
 
+    /// `insert` for a key given as text, used by `json!`: the small tier
+    /// copies the text, so no `String` is built for it.
+    #[doc(hidden)]
+    pub fn __insert_str(&mut self, key: &str, value: Value) {
+        match &mut self.repr {
+            Repr::Large(large) => {
+                large.insert(key.to_owned(), value);
+            }
+            Repr::Small(small) => match small.search(key.as_bytes()) {
+                Ok(index) => *small.value_mut(index) = value,
+                Err(index) => {
+                    if small.has_room(key.len()) {
+                        small.insert_at(index, key, value);
+                    } else {
+                        self.large_mut().insert(key.to_owned(), value);
+                    }
+                }
+            },
+        }
+    }
+
     /// Inserts a key the small tier does not have at `index`, growing into the
     /// large tier when it is full.
     fn insert_new(&mut self, index: usize, key: String, value: Value) -> &mut Value {
@@ -227,7 +252,7 @@ impl Map {
     fn large_mut(&mut self) -> &mut BTreeMap<String, Value> {
         if let Repr::Small(small) = &mut self.repr {
             let small = mem::take(small);
-            self.repr = Repr::Large(Box::new(small.into_pairs().collect()));
+            self.repr = Repr::Large(small.into_pairs().collect());
         }
         match &mut self.repr {
             Repr::Large(large) => large,
@@ -239,9 +264,9 @@ impl Map {
     fn shrink_if_small(&mut self) {
         if let Repr::Large(large) = &mut self.repr {
             if large.len() <= SHRINK_AT {
-                match small_from_sorted(mem::take(&mut **large)) {
+                match small_from_sorted(mem::take(large)) {
                     Ok(small) => self.repr = Repr::Small(small),
-                    Err(back) => **large = back,
+                    Err(back) => *large = back,
                 }
             }
         }
@@ -253,7 +278,17 @@ impl Map {
         String: Borrow<Q>,
         Q: ?Sized + Ord + AsRef<str>,
     {
-        self.remove_entry(key).map(|(_, value)| value)
+        match &mut self.repr {
+            Repr::Small(small) => {
+                let index = small.index_of(key.as_ref().as_bytes())?;
+                Some(small.remove_value(index))
+            }
+            Repr::Large(large) => {
+                let removed = large.remove(key)?;
+                self.shrink_if_small();
+                Some(removed)
+            }
+        }
     }
 
     /// Removes `key`, returning the stored key and its value.
@@ -265,10 +300,7 @@ impl Map {
         match &mut self.repr {
             Repr::Small(small) => {
                 let index = small.index_of(key.as_ref().as_bytes())?;
-                let slot = small.remove_at(index);
-                let key = small.removed_key(&slot);
-                small.compact_if_sparse();
-                Some((key, slot.value))
+                Some(small.remove_entry(index))
             }
             Repr::Large(large) => {
                 let removed = large.remove_entry(key)?;
@@ -458,7 +490,7 @@ impl From<BTreeMap<String, Value>> for Map {
 impl From<Map> for BTreeMap<String, Value> {
     fn from(map: Map) -> Self {
         match map.repr {
-            Repr::Large(large) => *large,
+            Repr::Large(large) => large,
             Repr::Small(small) => small.into_pairs().collect(),
         }
     }
@@ -495,8 +527,18 @@ impl Serialize for Map {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(Some(self.len()))?;
-        for (key, value) in self {
-            map.serialize_entry(key, value)?;
+        match &self.repr {
+            Repr::Small(small) => {
+                let (keys, entries) = small.parts();
+                for slot in entries {
+                    map.serialize_entry(small::key_str(keys, slot), &slot.value)?;
+                }
+            }
+            Repr::Large(large) => {
+                for (key, value) in large {
+                    map.serialize_entry(key.as_str(), value)?;
+                }
+            }
         }
         map.end()
     }
