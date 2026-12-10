@@ -59,6 +59,17 @@ pub fn sum_array(data: &[u8]) -> Option<u64> {
     Some(sum)
 }
 
+/// Sums the `Decimal` elements of an array streamed from a reader, without
+/// `std`: the exact number token reaches the type through the no-`std`
+/// `io::Read` shim, in 7-byte reads that split numbers anywhere.
+pub fn decimal_sum_array(data: &[u8]) -> Option<blazingly_json::Decimal> {
+    let mut sum = blazingly_json::Decimal::ZERO;
+    for item in blazingly_json::array_from_reader::<_, blazingly_json::Decimal>(Source { data }) {
+        sum = sum.checked_add(item.ok()?)?;
+    }
+    Some(sum)
+}
+
 /// `Decimal` never allocates: parse, add, round and print into a stack
 /// buffer, in a `#![no_std]` crate that imports nothing from `alloc`.
 pub fn decimal_total(a: &str, b: &str) -> Option<blazingly_json::DecimalText> {
