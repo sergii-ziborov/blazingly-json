@@ -1520,3 +1520,89 @@ fn a_token_shaped_object_with_a_fraction_is_read_as_that_number_where_serde_buff
         assert!(flat.inner.amount.is_identical(dec(text)), "{text}");
     }
 }
+
+/// A number of the common shape is read a word at a time. It must read the same
+/// wherever it stands (a long input, the end of the input, after white space),
+/// obey `max_number` to the byte, and leave every error to the slow reader.
+#[test]
+fn common_shape_reads_the_same_in_every_position() {
+    let tokens = [
+        "0",
+        "-0",
+        "7",
+        "-7",
+        "19.90",
+        "-19.90",
+        "932222.00848816",
+        "99967114.129",
+        "0.000001",
+        "12345678.12345678",
+        "1234567890123456789",
+        "-1.2345678901234567",
+        "0.10",
+        "100",
+        "10.0",
+    ];
+    for token in tokens {
+        // The expected value from the digits, without this crate's readers.
+        let negative = token.starts_with('-');
+        let digits: String = token.chars().filter(char::is_ascii_digit).collect();
+        let scale = token.find('.').map_or(0, |dot| token.len() - dot - 1);
+        let mantissa = digits.parse::<i128>().unwrap() * if negative { -1 } else { 1 };
+        let expected = Decimal::new(mantissa, u32::try_from(scale).unwrap()).unwrap();
+
+        let same = |value: Decimal, place: &str| {
+            assert_eq!(
+                (value.mantissa(), value.scale()),
+                (expected.mantissa(), expected.scale()),
+                "{token} {place}"
+            );
+        };
+        same(from_str::<Decimal>(token).unwrap(), "alone");
+        same(
+            from_str::<Decimal>(&format!("  \n\t{token}\r\n ")).unwrap(),
+            "padded",
+        );
+        let list = from_str::<Vec<Decimal>>(&format!("[ {token} ,{token}\n,{token}]")).unwrap();
+        assert_eq!(list.len(), 3, "{token}");
+        for value in list {
+            same(value, "in an array");
+        }
+        let far = format!("[{}{token}{}]", " ".repeat(40), " ".repeat(40));
+        same(
+            from_str::<Vec<Decimal>>(&far).unwrap()[0],
+            "far from both ends",
+        );
+        same(
+            from_str::<Typed>(&format!("{{\"amount\":{token}}}"))
+                .unwrap()
+                .amount,
+            "at the end of an object",
+        );
+    }
+
+    // `max_number` counts the bytes of the token: the limit itself passes.
+    let token = "12345.67890";
+    for (limit, ok) in [(token.len(), true), (token.len() - 1, false)] {
+        for input in [token.to_owned(), format!("[{token}{}]", " ".repeat(40))] {
+            let limits = Limits::DEFAULT.max_number(limit);
+            let result = if input.starts_with('[') {
+                blazingly_json::from_str_with::<Vec<Decimal>>(&input, limits).map(|_| ())
+            } else {
+                blazingly_json::from_str_with::<Decimal>(&input, limits).map(|_| ())
+            };
+            assert_eq!(result.is_ok(), ok, "{input:?} limit {limit}");
+        }
+    }
+
+    // Anything the word reader leaves alone keeps its error and its place.
+    for (input, category, column) in [
+        ("[1.5, 01 ,2]", ErrorCategory::Syntax, 8),
+        ("[1.5, 1. ,2]", ErrorCategory::Syntax, 9),
+        ("[1.5, 1.5.5 ,2]", ErrorCategory::Syntax, 10),
+    ] {
+        let error = from_str::<Vec<Decimal>>(&format!("{input}{}", " ".repeat(40))).unwrap_err();
+        assert_eq!(error.category(), category, "{input}: {error}");
+        assert_eq!(error.column(), column, "{input}: {error}");
+    }
+}

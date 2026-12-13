@@ -149,7 +149,7 @@ impl<'de> de::Deserializer<'de> for Value {
                 // text is how an `f64` prints, so no digit is lost.
                 Self::Number(number) => match number.text() {
                     Some(text) => visitor.visit_map(crate::number::NumberTokenMap::new(
-                        Cow::Owned(text.to_owned()),
+                        Cow::Owned(text.into_owned()),
                     )),
                     None => number.visit(visitor),
                 },

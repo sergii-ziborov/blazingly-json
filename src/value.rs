@@ -1,3 +1,6 @@
+#[cfg(target_pointer_width = "64")]
+use crate::map::{KeySeed, Order};
+use crate::map::{ObjectBuilder, ParsedKey};
 use crate::{Decimal, Error, Map, Number};
 use core::fmt;
 use core::mem;
@@ -10,7 +13,7 @@ use crate::prelude::*;
 pub use crate::raw_value::{to_raw_value, RawValue};
 
 /// An owned JSON value.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Value {
     #[default]
     Null,
@@ -377,113 +380,454 @@ impl Serialize for Value {
 
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ValueVisitor;
-
-        impl<'de> Visitor<'de> for ValueVisitor {
-            type Value = Value;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("any valid JSON value")
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(Value::Bool(value))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E> {
-                Ok(Value::from(value))
-            }
-
-            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Number::from_f64(value)
-                    .map(Value::Number)
-                    .ok_or_else(|| E::custom("non-finite JSON number"))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(Value::String(value.to_owned()))
-            }
-
-            fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
-                Ok(Value::String(value.to_owned()))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(Value::String(value))
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut sequence: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
-                while let Some(value) = sequence.next_element()? {
-                    values.push(value);
-                }
-                Ok(Value::Array(values))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                // Keys go straight into the map's key text: no key is
-                // allocated on its own.
-                let mut builder = crate::map::ObjectBuilder::new();
-                // A number kept as text arrives as serde_json's one-entry token
-                // map. With `arbitrary_precision` the token is strict: a map
-                // that starts with it is a number or an error.
-                #[cfg(feature = "arbitrary_precision")]
-                match map.next_key_seed(builder.key_seed())? {
-                    None => return Ok(Value::Object(Map::new())),
-                    Some(key) if builder.key_str(&key) == crate::number::NUMBER_TOKEN => {
-                        let number = map.next_value_seed(crate::number::NumberTextSeed)?;
-                        crate::number::finish_token_map(map)?;
-                        return Ok(Value::Number(number));
-                    }
-                    Some(key) => {
-                        let value = map.next_value()?;
-                        builder.push(key, value);
-                    }
-                }
-                while let Some(key) = map.next_key_seed(builder.key_seed())? {
-                    let value = map.next_value()?;
-                    builder.push(key, value);
-                }
-                let values = builder.finish();
-                // Without the feature, the only object read as a number is one
-                // that is the token alone with one valid number as its text.
-                // It is looked for once the object is built, so an ordinary
-                // object costs one length comparison and the parsing loop is
-                // the plain one.
-                #[cfg(not(feature = "arbitrary_precision"))]
-                if let Some(number) = token_object_number(&values) {
-                    return Ok(Value::Number(number));
-                }
-                Ok(Value::Object(values))
-            }
-        }
-        deserializer.deserialize_any(ValueVisitor)
+        deserializer.deserialize_any(ValueVisitor {
+            wide: None,
+            #[cfg(target_pointer_width = "64")]
+            before: None,
+        })
     }
 }
 
+/// The visitor behind `Value`'s `Deserialize`.
+struct ValueVisitor<'a> {
+    /// Set while reading the value of a number token map, which is the digits
+    /// of a wide integer when it is a string of one: such a string becomes the
+    /// number directly, and the flag tells the caller that it did. Never set
+    /// with `arbitrary_precision`, whose token reads its digits by itself.
+    #[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+    wide: Option<&'a mut WideRead>,
+    /// Set for an element of an array: the element before it, whose size an
+    /// array or object read here takes as its first room (see
+    /// [`ElementSeed`]).
+    #[cfg(target_pointer_width = "64")]
+    before: Option<&'a Value>,
+}
+
+/// The most entries or elements, and bytes of key text, an array or object
+/// reserves because the element before it in the same array had as many: one
+/// big element does not make every small one after it reserve as much.
+#[cfg(target_pointer_width = "64")]
+const LIKE_MAX: usize = 64;
+#[cfg(target_pointer_width = "64")]
+const LIKE_TEXT_MAX: usize = 1024;
+
+/// The room for an array that is an element of an array: as many elements as
+/// the element before it, when that was an array too (capped).
+#[cfg(target_pointer_width = "64")]
+#[inline(never)]
+fn elements_like(before: Option<&Value>) -> usize {
+    match before {
+        Some(Value::Array(values)) => values.len().min(LIKE_MAX),
+        _ => 0,
+    }
+}
+
+/// The room for an object that is an element of an array: as many entries and
+/// bytes of key text as the element before it, when that was an object too
+/// (capped), and the order its keys were sorted into, to try first.
+#[cfg(target_pointer_width = "64")]
+#[inline(never)]
+fn entries_like(before: Option<&Value>) -> Option<(usize, usize, Order)> {
+    match before {
+        Some(Value::Object(values)) => values
+            .parse_room()
+            .filter(|&(entries, _, _)| entries > 0)
+            .map(|(entries, key_bytes, order)| {
+                (entries.min(LIKE_MAX), key_bytes.min(LIKE_TEXT_MAX), order)
+            }),
+        _ => None,
+    }
+}
+
+/// The seed for the first key of an object: the builder's, with the room of
+/// the element before it (see [`entries_like`]) where [`SIBLINGS`] is true.
+#[cfg(target_pointer_width = "64")]
+#[inline]
+fn first_seed<'b>(builder: &'b mut ObjectBuilder, before: Option<&Value>) -> KeySeed<'b> {
+    builder.first_key_seed(entries_like(before))
+}
+
+/// Reads an element of an array as a `Value` sized like `.0`, the element
+/// before it: the elements of an array (records, rows, points) are mostly of
+/// one shape, and a container that gets its room at once needs neither the
+/// reallocations of growing nor the one of giving back what it did not use.
+#[cfg(target_pointer_width = "64")]
+struct ElementSeed<'a>(Option<&'a Value>);
+
+#[cfg(target_pointer_width = "64")]
+impl<'de> serde::de::DeserializeSeed<'de> for ElementSeed<'_> {
+    type Value = Value;
+
+    #[inline]
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(ValueVisitor {
+            wide: None,
+            before: self.0,
+        })
+    }
+}
+
+/// The vector of an array: room for as many elements as the parser says it
+/// has or, for an element of an array, as the element before it had.
+#[cfg(target_pointer_width = "64")]
+#[inline(never)]
+fn new_elements(hint: Option<usize>, before: Option<&Value>) -> Vec<Value> {
+    Vec::with_capacity(hint.unwrap_or(0).max(elements_like(before)))
+}
+
+/// The end of an array that is an element of an array: gives back the room
+/// the guess of [`elements_like`] left unused when the array is empty, or by
+/// the rule a parsed object's entries follow (at least four elements and a
+/// quarter of the room). An array that outgrew its guess has grown as any
+/// other and keeps its room as any other.
+#[cfg(target_pointer_width = "64")]
+#[inline(never)]
+fn trim_elements(values: &mut Vec<Value>, before: Option<&Value>) {
+    let guess = elements_like(before);
+    let spare = values.capacity() - values.len();
+    if guess > 0
+        && values.capacity() == guess
+        && (values.is_empty() || (spare >= 4 && spare * 4 >= guess))
+    {
+        values.shrink_to_fit();
+    }
+}
+
+/// What reading the value of a number token map as a wide integer left behind:
+/// whether it was one, and its digits when they are short enough to keep on the
+/// stack (the longest integer a `Number` holds without a text of its own is 38
+/// characters), so that the rare object that turns out not to be a number
+/// after all gets its text back without formatting the integer again.
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+struct WideRead {
+    converted: bool,
+    len: usize,
+    short: [u8; 40],
+}
+
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+impl WideRead {
+    const fn new() -> Self {
+        Self {
+            converted: false,
+            len: 0,
+            short: [0; 40],
+        }
+    }
+
+    /// The digits seen, when they were kept.
+    fn text(&self) -> Option<&str> {
+        core::str::from_utf8(&self.short[..self.len])
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+}
+
+impl<'de> Visitor<'de> for ValueVisitor<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any valid JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        // Only the value of a number token map can be the digits of a wide
+        // integer; any other string stays out of the out-of-line check.
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if self.wide.is_some() {
+            if let Some(number) = self.wide_number(value) {
+                return Ok(number);
+            }
+        }
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_borrowed_str<E: serde::de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        self.visit_str(value)
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if self.wide.is_some() {
+            if let Some(number) = self.wide_number(&value) {
+                return Ok(number);
+            }
+        }
+        Ok(Value::String(value))
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0));
+        while let Some(value) = sequence.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
+        // The room is made, and given back, out of line: an array is one level
+        // of the recursion, whose frame must not grow.
+        let mut values = new_elements(sequence.size_hint(), self.before);
+        // Each element is read with the one before it at hand, to be sized
+        // like it.
+        while let Some(value) = sequence.next_element_seed(ElementSeed(values.last()))? {
+            values.push(value);
+        }
+        if self.before.is_some() {
+            trim_elements(&mut values, self.before);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        // Keys go straight into the map's key text: no key is allocated on
+        // its own.
+        let mut builder = ObjectBuilder::new();
+        // A parser's map does not know its size: its keys are read, and its
+        // entries added, out of line (`next_key`, `put`), so
+        // that neither the string reader nor the map insertion is part of the
+        // frame this function adds to every nesting level of a parse. A map
+        // that knows its size, such as the parser's number token map, is read
+        // in place. The check is a constant once `A` is known.
+        //
+        // A number kept as text arrives as serde_json's one-entry token map.
+        // Its key is told apart without being copied.
+        #[cfg(target_pointer_width = "64")]
+        let first_key = first(&mut map, &mut builder, self.before)?;
+        #[cfg(not(target_pointer_width = "64"))]
+        let first_key = first(&mut map, &mut builder)?;
+        let mut key = match first_key {
+            None => return Ok(Value::Object(Map::new())),
+            // With `arbitrary_precision` the token is strict: a map that
+            // starts with it is a number or an error.
+            #[cfg(feature = "arbitrary_precision")]
+            Some(FirstKey::Token(_)) => {
+                let number = map.next_value_seed(crate::number::NumberTextSeed)?;
+                crate::number::finish_token_map(map)?;
+                return Ok(Value::Number(number));
+            }
+            // Without the feature, the only object read as a number is one
+            // that is the token alone with the digits of one integer outside
+            // `i64`/`u64` as its text. Those digits are kept as the number
+            // straight from the parser's borrowed text, with no object built
+            // around them (that was five allocations per number).
+            #[cfg(not(feature = "arbitrary_precision"))]
+            Some(FirstKey::Token(token)) => match token_first(&mut map, &mut builder, token)? {
+                Ok(number) => return Ok(number),
+                Err(next) => next,
+            },
+            Some(FirstKey::Other(key)) => Some(key),
+        };
+        // One recursion site for every entry.
+        while let Some(name) = key {
+            let value = map.next_value()?;
+            if map.size_hint().is_some() {
+                builder.push(name, value);
+                key = map.next_key_seed(builder.key_seed())?;
+            } else {
+                put(&mut builder, name, value);
+                #[cfg(target_pointer_width = "64")]
+                let next = next_key(&mut map, builder.key_seed())?;
+                #[cfg(not(target_pointer_width = "64"))]
+                let next = next_key(&mut map, &mut builder)?;
+                key = next;
+            }
+        }
+        let values = builder.finish();
+        // Any other object is just an object. The check is a length comparison
+        // for an ordinary one, so the parsing loop above is the plain one.
+        #[cfg(not(feature = "arbitrary_precision"))]
+        if let Some(number) = token_object_number(&values) {
+            return Ok(Value::Number(number));
+        }
+        Ok(Value::Object(values))
+    }
+}
+
+/// The first key of a map: see `ValueVisitor::visit_map`. It is read like
+/// every other key, through the builder's seed (one copy of the key reader
+/// per map type, not two), and then told apart from the number token. A
+/// call of its own in an unoptimized build too, so its temporaries are not
+/// in that frame. `before` is set for an element of an array: the map gets
+/// the room of the element before it on 64-bit targets.
+#[inline]
+fn first<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    builder: &mut ObjectBuilder,
+    #[cfg(target_pointer_width = "64")] before: Option<&Value>,
+) -> Result<Option<FirstKey>, A::Error> {
+    #[cfg(not(target_pointer_width = "64"))]
+    let key = if map.size_hint().is_some() {
+        map.next_key_seed(builder.key_seed())?
+    } else {
+        next_key(map, builder)?
+    };
+    #[cfg(target_pointer_width = "64")]
+    let key = if map.size_hint().is_some() {
+        map.next_key_seed(first_seed(builder, before))?
+    } else {
+        next_key(map, first_seed(builder, before))?
+    };
+    Ok(key.map(|key| {
+        if builder.is_token(&key) {
+            FirstKey::Token(key)
+        } else {
+            FirstKey::Other(key)
+        }
+    }))
+}
+
+/// A key of a map that does not know its size, out of line: see
+/// `ValueVisitor::visit_map`. The first key and the later ones are read by
+/// this one function.
+#[cfg(target_pointer_width = "64")]
+#[inline(never)]
+fn next_key<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    seed: KeySeed<'_>,
+) -> Result<Option<ParsedKey>, A::Error> {
+    map.next_key_seed(seed)
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+#[inline(never)]
+fn next_key<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    builder: &mut ObjectBuilder,
+) -> Result<Option<ParsedKey>, A::Error> {
+    map.next_key_seed(builder.key_seed())
+}
+
+/// An entry of such a map, out of line for the same reason: the arguments
+/// and result of the insertion are not part of the frame either.
+#[inline(never)]
+fn put(builder: &mut ObjectBuilder, key: ParsedKey, value: Value) {
+    builder.push(key, value);
+}
+
+/// The rare object whose first key is the number token, out of line so that its
+/// buffer is not part of every nesting level's frame: `Ok` with the number, or
+/// `Err` with the next key once the entries read so far are in `builder`.
+#[cfg(not(feature = "arbitrary_precision"))]
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn token_first<'de, A: MapAccess<'de>>(
+    map: &mut A,
+    builder: &mut ObjectBuilder,
+    token: ParsedKey,
+) -> Result<Result<Value, Option<ParsedKey>>, A::Error> {
+    let mut read = WideRead::new();
+    let value = map.next_value_seed(WideValueSeed(&mut read))?;
+    if read.converted {
+        // The next key is read as a string of its own: the token's entry has
+        // to be in the builder first, because a pushed key must be the last
+        // text appended to the key text. It is read with the builder's seed
+        // type, so the map's key reader is not compiled a second time.
+        let Some(key) = map.next_key_seed(crate::map::KeySeed::Owned)? else {
+            return Ok(Ok(value));
+        };
+        // More entries follow: an ordinary object after all. The token's key
+        // is still the last text appended.
+        builder.push(token, Value::String(value_text(&read, &value)));
+        let key = match key {
+            ParsedKey::Owned(key) => builder.key_seed().visit_str(&key)?,
+            span @ ParsedKey::Span(..) => span,
+        };
+        return Ok(Err(Some(key)));
+    }
+    builder.push(token, value);
+    Ok(Err(map.next_key_seed(builder.key_seed())?))
+}
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl ValueVisitor<'_> {
+    /// The number for the text of a number token map's value, when the text
+    /// is the digits of a wide integer. Marks the read as converted.
+    #[inline(never)]
+    fn wide_number(self, text: &str) -> Option<Value> {
+        let read = self.wide?;
+        let number = Number::wide_integer(text)?;
+        read.converted = true;
+        if text.len() <= read.short.len() {
+            read.short[..text.len()].copy_from_slice(text.as_bytes());
+            read.len = text.len();
+        }
+        Some(Value::Number(number))
+    }
+}
+
+/// The text of the number a [`ValueVisitor`] made from a token's digits: the
+/// digits it kept, or else the text the number holds (a long one always does).
+#[cfg(not(feature = "arbitrary_precision"))]
+fn value_text(read: &WideRead, value: &Value) -> String {
+    let text = read.text().or_else(|| match value {
+        Value::Number(number) => number.stored_text(),
+        _ => None,
+    });
+    String::from(text.unwrap_or_default())
+}
+
+/// The first key of a map being read as a `Value`, appended to the builder's
+/// key text: the number token, or any other key.
+#[cfg_attr(feature = "arbitrary_precision", allow(dead_code))]
+enum FirstKey {
+    Token(ParsedKey),
+    Other(ParsedKey),
+}
+
+/// Reads the value of a number token map as a `Value`, telling whether it was
+/// a string of the digits of a wide integer, which is then the number.
+#[cfg(not(feature = "arbitrary_precision"))]
+struct WideValueSeed<'a>(&'a mut WideRead);
+
+#[cfg(not(feature = "arbitrary_precision"))]
+impl<'de> serde::de::DeserializeSeed<'de> for WideValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(ValueVisitor {
+            wide: Some(self.0),
+            #[cfg(target_pointer_width = "64")]
+            before: None,
+        })
+    }
+}
 /// The number a parsed object stands for, without `arbitrary_precision`: an
 /// object that is the number token alone with the digits of an integer outside
 /// `i64`/`u64` as its text (what this crate hands a visitor for such an
@@ -496,10 +840,7 @@ impl<'de> Deserialize<'de> for Value {
 #[cfg(not(feature = "arbitrary_precision"))]
 #[inline]
 pub(crate) fn token_object_number(values: &Map<String, Value>) -> Option<Number> {
-    if values.len() != 1 {
-        return None;
-    }
-    let (key, Value::String(text)) = values.iter().next()? else {
+    let (key, Value::String(text)) = values.only_parsed_entry()? else {
         return None;
     };
     if key.len() != crate::number::NUMBER_TOKEN.len() {
@@ -512,7 +853,7 @@ pub(crate) fn token_object_number(values: &Map<String, Value>) -> Option<Number>
 #[cold]
 #[inline(never)]
 fn token_number(key: &str, text: &str) -> Option<Number> {
-    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(Cow::Borrowed(text)))?
+    (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(text))?
 }
 
 impl fmt::Display for Value {

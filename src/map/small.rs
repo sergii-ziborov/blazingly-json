@@ -8,7 +8,7 @@
 //! one entry: its [`Key`] is either a range of that text or an owned `String`
 //! (a key given to `insert` or `collect` moves in as it is, with no copy and
 //! no free), `prefix` caches a few bytes of the key as one big-endian machine
-//! word (8 bytes on 64-bit targets, 4 on 32-bit), and `value` is the entry's
+//! word (on 64-bit targets; see [`PREFIXES`] for 32-bit ones), and `value` is the entry's
 //! value. Reading a key back as `&str` is a slice of a `String` (two
 //! char-boundary checks) or the owned `String` itself, never a UTF-8
 //! validation.
@@ -34,12 +34,11 @@ use core::mem;
 use crate::prelude::*;
 use crate::Value;
 
-/// Up to this many entries a lookup or insert walks the sorted entries from
-/// the front, stopping at the first key not smaller; above it, a binary
-/// search. The walk reads the slots in address order, which the hardware
-/// prefetches; a binary search over slots spread across cache lines waits on
-/// each one.
-const ORDERED_SCAN_MAX: usize = 64;
+/// Up to this many entries a lookup or insert walks the prefix words from
+/// the front, stopping at the first not smaller; above it, [`lower_bound`],
+/// a binary search with no branch on the comparison. A walk of more entries
+/// mispredicts its exit: at 64 entries the branchless search is 1.8x faster.
+const ORDERED_SCAN_MAX: usize = 16;
 /// Room made when a parse adds the first key (slots with the header, key
 /// bytes); most objects fit, and memory stays below a `BTreeMap` leaf.
 const PARSE_FIRST: (usize, usize) = (8, 64);
@@ -116,12 +115,14 @@ impl Slot {
         }
     }
 
-    /// The header's length of the head every key shares.
+    /// The header's length of the head every key shares: always 0 on a
+    /// target that keeps no head ([`HEAD`]), so the code that skips one
+    /// compiles away there.
     #[inline]
     fn common(&self) -> u32 {
         match &self.key {
-            Key::Span { len, .. } => *len,
-            Key::Owned(_) => 0,
+            Key::Span { len, .. } if HEAD => *len,
+            _ => 0,
         }
     }
 
@@ -177,6 +178,9 @@ const WORD: usize = mem::size_of::<usize>();
 /// another of the same length exactly when the prefixes are equal.
 #[inline]
 fn prefix(key: &[u8]) -> usize {
+    if !PREFIXES {
+        return 0;
+    }
     if let Some(head) = key.first_chunk::<WORD>() {
         return usize::from_be_bytes(*head);
     }
@@ -210,6 +214,9 @@ fn skip_prefix(keys: &[u8], slot: &Slot, common: usize) -> usize {
 /// has [`WORD`] bytes from `start`.
 #[inline]
 fn prefix_at(keys: &[u8], start: usize, len: usize) -> usize {
+    if !PREFIXES {
+        return 0;
+    }
     match keys.get(start..).and_then(<[u8]>::first_chunk::<WORD>) {
         Some(head) if len >= WORD => usize::from_be_bytes(*head),
         // The bytes after the key belong to other keys: mask them off.
@@ -218,12 +225,31 @@ fn prefix_at(keys: &[u8], start: usize, len: usize) -> usize {
     }
 }
 
-/// Sorts `pairs` by `by`, which is a total order. A target with 64-bit
-/// pointers uses the standard library sort, which is quick on input that is
-/// already in order or reversed; one with 32-bit pointers, where flash is
-/// scarce, a heap sort, which is about 3 KB smaller.
-#[cfg(target_pointer_width = "64")]
+/// Whether the map keeps a head, the bytes every key shares, and takes the
+/// prefixes after it (see the module docs). Targets with 32-bit pointers,
+/// where flash is scarce, keep none: the code that finds, checks and
+/// refreshes a head is about 1 KB there. Their keys that share a prefix word
+/// are told apart by the binary search over the bytes after it.
+const HEAD: bool = PREFIXES;
+
+/// Whether keys are ordered by their prefix words first. Targets with 32-bit
+/// pointers compare the key bytes instead (every prefix is 0 there): the
+/// code that makes and compares prefixes is a few hundred bytes of flash,
+/// and with no cache to miss, reading the key bytes costs them little.
+const PREFIXES: bool = cfg!(target_pointer_width = "64");
+
+/// Whether `pairs` is strictly increasing by `by`.
+#[cfg(any(test, not(target_pointer_width = "64")))]
 #[inline]
+fn in_order<T>(pairs: &[T], by: &impl Fn(&T, &T) -> Ordering) -> bool {
+    pairs
+        .windows(2)
+        .all(|pair| by(&pair[0], &pair[1]) == Ordering::Less)
+}
+
+/// Sorts `pairs` by `by`, a total order: the standard library sort, which is
+/// quick on input that is already in order or reversed.
+#[cfg(target_pointer_width = "64")]
 fn sort_pairs(
     pairs: &mut [(usize, usize)],
     by: impl Fn(&(usize, usize), &(usize, usize)) -> Ordering,
@@ -231,13 +257,16 @@ fn sort_pairs(
     pairs.sort_unstable_by(by);
 }
 
-#[cfg(not(target_pointer_width = "64"))]
-#[inline]
-fn sort_pairs(
-    pairs: &mut [(usize, usize)],
-    by: impl Fn(&(usize, usize), &(usize, usize)) -> Ordering,
-) {
+/// The sort of [`Small::sort_dedup`] for targets where flash is scarce: one
+/// routine for every size, a heap sort after a check that the input is not
+/// already in order. Tells whether any item moved.
+#[cfg(any(test, not(target_pointer_width = "64")))]
+pub(super) fn sort_small<T>(pairs: &mut [T], by: impl Fn(&T, &T) -> Ordering) -> bool {
+    if in_order(pairs, &by) {
+        return false;
+    }
     heap_sort(pairs, by);
+    true
 }
 
 /// Heap sort: `O(n log n)` in the worst case, no recursion, little code.
@@ -265,6 +294,22 @@ pub(super) fn heap_sort<T>(items: &mut [T], by: impl Fn(&T, &T) -> Ordering) {
         items.swap(0, end);
         sift_down(items, 0, end);
     }
+}
+
+/// The sort of [`Small::sort_dedup`] where flash is scarce: [`sort_small`] on the
+/// slots themselves, with no array of pairs and no allocation. Of two equal
+/// keys the one pushed first sorts first: every key these targets sort is a
+/// range of the key text (a parse's; `collect` inserts there), appended in
+/// the order the keys were pushed, so the start of the range says which.
+#[cfg(not(target_pointer_width = "64"))]
+fn sort_entries(keys: &[u8], entries: &mut [Slot], common: usize) {
+    let pushed = |slot: &Slot| match slot.key {
+        Key::Span { start, .. } => start,
+        Key::Owned(_) => u32::MAX,
+    };
+    sort_small(entries, |a, b| {
+        order(keys, a, b, common).then_with(|| pushed(a).cmp(&pushed(b)))
+    });
 }
 
 /// The number of leading bytes `a` and `b` share.
@@ -312,6 +357,9 @@ fn tie(keys: &[u8], slot: &Slot, key: &[u8], common: usize) -> Ordering {
 /// Orders the key of `slot` against `key`, whose prefix is `key_prefix`.
 #[inline]
 fn compare(keys: &[u8], slot: &Slot, key: &[u8], key_prefix: usize, common: usize) -> Ordering {
+    if !PREFIXES {
+        return key_bytes(keys, slot).cmp(key);
+    }
     slot.prefix
         .cmp(&key_prefix)
         .then_with(|| tie(keys, slot, key, common))
@@ -339,17 +387,19 @@ fn find(
     key_prefix: usize,
     common: usize,
 ) -> Result<usize, usize> {
-    if entries.len() > ORDERED_SCAN_MAX {
+    if !PREFIXES {
         return entries.binary_search_by(|slot| compare(keys, slot, key, key_prefix, common));
     }
-    for (index, slot) in entries.iter().enumerate() {
-        if slot.prefix < key_prefix {
-            continue;
-        }
-        if slot.prefix > key_prefix {
-            return Err(index);
-        }
-        return match tie(keys, slot, key, common) {
+    let index = if entries.len() <= ORDERED_SCAN_MAX {
+        entries
+            .iter()
+            .position(|slot| slot.prefix >= key_prefix)
+            .unwrap_or(entries.len())
+    } else {
+        lower_bound(entries, key_prefix)
+    };
+    match entries.get(index) {
+        Some(slot) if slot.prefix == key_prefix => match tie(keys, slot, key, common) {
             Ordering::Equal => Ok(index),
             Ordering::Greater => Err(index),
             Ordering::Less => {
@@ -359,9 +409,32 @@ fn find(
                     Err(at) => Err(index + 1 + at),
                 }
             }
-        };
+        },
+        _ => Err(index),
     }
-    Err(entries.len())
+}
+
+/// The index of the first of `entries` whose prefix is not below
+/// `key_prefix`: a binary search that compares words held in the slots, with
+/// no branch on the comparison (the next half is picked by a conditional
+/// move), so a lookup waits on `log n` loads and mispredicts no jump.
+#[inline]
+fn lower_bound(entries: &[Slot], key_prefix: usize) -> usize {
+    let mut base = 0;
+    let mut size = entries.len();
+    while size > 1 {
+        let half = size / 2;
+        let below = entries
+            .get(base + half)
+            .is_some_and(|slot| slot.prefix < key_prefix);
+        base = if below { base + half } else { base };
+        size -= half;
+    }
+    base + usize::from(
+        entries
+            .get(base)
+            .is_some_and(|slot| slot.prefix < key_prefix),
+    )
 }
 
 /// Whether `key` starts with the first `common` (at least 1) bytes of `first`,
@@ -424,6 +497,88 @@ fn header_keys(header: &Slot) -> &str {
     match &header.value {
         Value::String(keys) => keys,
         _ => "",
+    }
+}
+
+/// The order an object's entries were sorted into, kept for the next object
+/// of the same array, which most often has the same keys in the same order.
+/// One word: for up to [`Order::MAX`] entries (14, on 64-bit targets only)
+/// the source index of each sorted entry in four bits, the number
+/// of entries in the four bits below the top one, and the top bit set (0 for
+/// no order kept).
+///
+/// A parsed map keeps its order in its header's `prefix`, which is otherwise
+/// the count of changes in place of a map past `SMALL_MAX` entries (never one
+/// with an order: see [`Small::changes_left`]); the next object of the array
+/// finds it there. The order is only ever a guess: it is used when the keys
+/// it puts in place turn out distinct and sorted, which also makes it a
+/// permutation of the entries, whatever the word holds.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Order(usize);
+
+// The reuse of an order is for 64-bit targets only (see [`Order::KEEPS`]).
+#[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
+impl Order {
+    const BITS: usize = usize::BITS as usize;
+    const KEPT: usize = 1 << (Self::BITS - 1);
+    const MAX: usize = (Self::BITS - 5) / 4;
+    /// Only 64-bit targets keep an order: 32-bit ones keep the flash the reuse
+    /// would take (about 450 bytes) rather than its speed.
+    const KEEPS: bool = cfg!(target_pointer_width = "64");
+
+    /// The number of entries whose order is kept (0 for none).
+    pub(super) fn len(self) -> usize {
+        if self.0 & Self::KEPT == 0 {
+            return 0;
+        }
+        (self.0 >> (Self::BITS - 5)) & 0xf
+    }
+
+    /// The order a header's `prefix` holds, if it holds one.
+    fn of_header(header: &Slot) -> Self {
+        if header.prefix & Self::KEPT == 0 {
+            Self::default()
+        } else {
+            Self(header.prefix)
+        }
+    }
+
+    /// Puts the pairs of `entries` into `pairs` in this order and returns
+    /// whether each key is then smaller than the next by `less` (so the keys
+    /// are distinct and sorted: the order is right for these entries too).
+    fn apply(
+        self,
+        pairs: &mut [(usize, usize)],
+        entries: &[Slot],
+        less: impl Fn(&(usize, usize), &(usize, usize)) -> bool,
+    ) -> bool {
+        let count = entries.len();
+        if !Self::KEEPS || count < 2 || self.len() != count {
+            return false;
+        }
+        let Some(pairs) = pairs.get_mut(..count) else {
+            return false;
+        };
+        for (at, pair) in pairs.iter_mut().enumerate() {
+            let index = (self.0 >> (4 * at)) & 0xf;
+            let Some(slot) = entries.get(index) else {
+                return false;
+            };
+            *pair = (slot.prefix, index);
+        }
+        pairs.windows(2).all(|pair| less(&pair[0], &pair[1]))
+    }
+
+    /// The order of `pairs`, sorted, if there are few enough.
+    fn of(pairs: &[(usize, usize)]) -> Self {
+        let mut order = Self::default();
+        if Self::KEEPS && (2..=Self::MAX).contains(&pairs.len()) {
+            for (at, pair) in pairs.iter().enumerate() {
+                order.0 |= (pair.1 & 0xf) << (4 * at);
+            }
+            order.0 |= Self::KEPT | (pairs.len() << (Self::BITS - 5));
+        }
+        order
     }
 }
 
@@ -494,8 +649,10 @@ impl Small {
     /// `first.1` bytes of key text.
     #[inline]
     fn ensure_header(&mut self, first: (usize, usize)) {
+        if self.slots.capacity() == 0 {
+            self.slots = Vec::with_capacity(first.0);
+        }
         if self.slots.is_empty() {
-            self.slots.reserve_exact(first.0);
             self.slots.push(header(first.1));
         }
     }
@@ -504,15 +661,14 @@ impl Small {
     /// `first` as the room to make, if there is none.
     fn text_mut(&mut self, first: (usize, usize)) -> (&mut String, &mut [Slot]) {
         self.ensure_header(first);
-        let (header, entries) = self
-            .slots
-            .split_first_mut()
-            .unwrap_or_else(|| unreachable!("the header was just created"));
-        if !matches!(header.value, Value::String(_)) {
-            header.value = Value::String(String::new());
-        }
-        match &mut header.value {
-            Value::String(keys) => (keys, entries),
+        match self.slots.split_first_mut() {
+            Some((
+                Slot {
+                    value: Value::String(keys),
+                    ..
+                },
+                entries,
+            )) => (keys, entries),
             _ => unreachable!("the header holds the key text"),
         }
     }
@@ -583,7 +739,7 @@ impl Small {
     #[cold]
     #[allow(clippy::cast_possible_truncation)]
     fn shorten_head(&mut self, key: &[u8]) {
-        let Some((header, entries)) = self.slots.split_first_mut() else {
+        let Some((header, entries)) = self.slots.split_first_mut().filter(|_| HEAD) else {
             return;
         };
         let Value::String(text) = &header.value else {
@@ -616,17 +772,45 @@ impl Small {
 
     /// How many more changes in place a parsed map of more than `SMALL_MAX`
     /// entries may make; see [`BIG_CHANGES`]. Kept in the header's unused
-    /// `prefix`.
+    /// `prefix`, unless that holds an [`Order`] (a map of a few entries).
     #[inline]
     fn changes_left(&self) -> usize {
-        self.slots.first().map_or(0, |header| header.prefix)
+        self.slots.first().map_or(0, |header| {
+            if !Order::KEEPS || header.prefix & Order::KEPT == 0 {
+                header.prefix
+            } else {
+                0
+            }
+        })
     }
 
     /// Records a change in place of a map that is past `SMALL_MAX` entries.
     #[inline]
     fn spend_change(&mut self) {
         if let Some(header) = self.slots.first_mut() {
-            header.prefix = header.prefix.saturating_sub(1);
+            if !Order::KEEPS || header.prefix & Order::KEPT == 0 {
+                header.prefix = header.prefix.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The order this map's entries were sorted into when it was parsed, or
+    /// the one it was given to try first (see [`Order`]).
+    #[inline]
+    pub(super) fn order(&self) -> Order {
+        self.slots
+            .first()
+            .map_or_else(Order::default, Order::of_header)
+    }
+
+    /// Gives the map an order to try first when it is sorted, unless its
+    /// header counts changes in place.
+    #[inline]
+    pub(super) fn set_order(&mut self, order: Order) {
+        if let Some(header) = self.slots.first_mut() {
+            if header.prefix == 0 || header.prefix & Order::KEPT != 0 {
+                header.prefix = order.0;
+            }
         }
     }
 
@@ -806,7 +990,7 @@ impl Small {
                 if last.prefix == word
                     && last.len() == len
                     && start + len == keys.len()
-                    && (len <= WORD
+                    && ((PREFIXES && len <= WORD)
                         || keys
                             .as_bytes()
                             .get(start..)
@@ -827,7 +1011,8 @@ impl Small {
     #[inline(never)]
     fn grow_parsed(&mut self) {
         let len = self.slots.len();
-        if len >= GROW_BIG {
+        // Where flash is scarce, by doubling at every size.
+        if len >= GROW_BIG && cfg!(target_pointer_width = "64") {
             self.slots.reserve_exact(len / 2);
         } else {
             self.slots.reserve(1);
@@ -848,9 +1033,37 @@ impl Small {
         }
     }
 
+    /// Whether the key text from `start` on is `key` (the last key a seed
+    /// appended is).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn last_key_is(&self, start: usize, key: &str) -> bool {
+        match self.slots.first() {
+            Some(Slot {
+                value: Value::String(keys),
+                ..
+            }) => keys.as_bytes().get(start..) == Some(key.as_bytes()),
+            _ => false,
+        }
+    }
+
     /// The key text, for a key seed to append to; created if missing.
     pub(super) fn key_text(&mut self) -> &mut String {
         self.text_mut(PARSE_FIRST).0
+    }
+
+    /// [`Small::key_text`], with room for `entries` entries and `key_bytes`
+    /// bytes of key text if the header is made now, and the [`Order`] to try
+    /// first.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn key_text_room(
+        &mut self,
+        (entries, key_bytes, order): (usize, usize, Order),
+    ) -> &mut String {
+        let first = (entries + 1, key_bytes.max(PARSE_FIRST.1));
+        self.ensure_header(first);
+        self.set_order(order);
+        self.text_mut(first).0
     }
 
     /// Removes the entry at `index`. Its key text, if it is a range, stays
@@ -951,15 +1164,23 @@ impl Small {
     }
 
     /// Sorts the entries by key and drops repeated keys: of a repeated key the
-    /// value pushed last is kept. The entries are ordered through an array of
-    /// `(prefix, index)` pairs, so the sort compares words held in the array
-    /// itself and reads a slot only for two equal prefixes, and moves words,
-    /// not slots; then each slot moves once. Up to
+    /// value pushed last is kept. On 64-bit targets the entries are ordered
+    /// through an array of `(prefix, index)` pairs, so the sort compares words
+    /// held in the array itself and reads a slot only for two equal prefixes,
+    /// and moves words, not slots; then each slot moves once. Up to
     /// [`SMALL_MAX`](super::SMALL_MAX) entries the array is on the stack and
     /// the sort is a binary insertion sort; a larger object (only a parse
     /// builds one) allocates the array and sorts it with `sort_unstable_by`,
-    /// `O(n log n)` and quick on input that is already in order. Key text left
-    /// by repeated keys is compacted away.
+    /// `O(n log n)` and quick on input that is already in order. (Kept inline
+    /// here: as a function of its own it made `collect` of 20 and 64 pairs 3%
+    /// slower.) Where flash is scarce, a heap sort of the slots (see
+    /// `sort_entries`). Key text left by repeated keys is compacted away.
+    ///
+    /// On 64-bit targets the [`Order`] the header holds (the order of the
+    /// object before this one in the same array) is tried first: one
+    /// comparison per entry, no search and no move of a pair. The order found
+    /// is left in the header for the next object.
+    #[allow(clippy::too_many_lines)] // Keep sorting and duplicate removal in one hot path.
     pub(super) fn sort_dedup(&mut self) {
         self.presort_common();
         let Some((header, entries)) = self.slots.split_first_mut() else {
@@ -968,65 +1189,81 @@ impl Small {
         let common = header.common() as usize;
         let keys = header_keys(header).as_bytes();
         let count = entries.len();
-        // Of two equal keys the one pushed first sorts first.
-        let by = |a: &(usize, usize), b: &(usize, usize)| {
-            a.0.cmp(&b.0)
-                .then_with(|| tie(keys, &entries[a.1], key_bytes(keys, &entries[b.1]), common))
-                .then_with(|| a.1.cmp(&b.1))
-        };
-        let mut stack = [(0usize, 0usize); super::SMALL_MAX];
-        let mut heap = Vec::new();
-        let mut moves = false;
-        let pairs: &mut [(usize, usize)] = if let Some(pairs) = stack.get_mut(..count) {
-            for (index, (pair, slot)) in pairs.iter_mut().zip(entries.iter()).enumerate() {
-                *pair = (slot.prefix, index);
-            }
-            // Insert each pair after the ones not greater: one comparison when
-            // it is already in place, else a binary search for its place.
-            for next in 1..count {
-                let item = pairs[next];
-                if by(&pairs[next - 1], &item) == Ordering::Less {
-                    continue;
+        #[cfg(target_pointer_width = "64")]
+        let mut found = {
+            // Of two equal keys the one pushed first sorts first.
+            let by = |a: &(usize, usize), b: &(usize, usize)| {
+                a.0.cmp(&b.0)
+                    .then_with(|| tie(keys, &entries[a.1], key_bytes(keys, &entries[b.1]), common))
+                    .then_with(|| a.1.cmp(&b.1))
+            };
+            let mut stack = [(0usize, 0usize); super::SMALL_MAX];
+            let mut heap = Vec::new();
+            let mut moves = false;
+            let reused = Order::of_header(header).apply(&mut stack, entries, |a, b| {
+                a.0 < b.0
+                    || (a.0 == b.0
+                        && tie(keys, &entries[a.1], key_bytes(keys, &entries[b.1]), common)
+                            == Ordering::Less)
+            });
+            let pairs: &mut [(usize, usize)] = if reused {
+                moves = true;
+                &mut stack[..count]
+            } else if let Some(pairs) = stack.get_mut(..count) {
+                for (index, (pair, slot)) in pairs.iter_mut().zip(entries.iter()).enumerate() {
+                    *pair = (slot.prefix, index);
                 }
-                let at =
-                    pairs[..next - 1].partition_point(|other| by(other, &item) == Ordering::Less);
-                pairs.copy_within(at..next, at + 1);
-                pairs[at] = item;
-                moves = true;
-            }
-            pairs
-        } else {
-            heap.extend(
-                entries
-                    .iter()
-                    .enumerate()
-                    .map(|(index, slot)| (slot.prefix, index)),
-            );
-            if !heap
-                .windows(2)
-                .all(|pair| by(&pair[0], &pair[1]) == Ordering::Less)
-            {
-                sort_pairs(&mut heap, by);
-                moves = true;
-            }
-            &mut heap
-        };
-        if moves {
-            // Gather in place: entry `at` takes entry `pairs[at].1`, one cycle
-            // of the permutation at a time; a done position is marked MAX.
-            for first in 0..count {
-                let mut at = first;
-                while pairs[at].1 != usize::MAX {
-                    let from = pairs[at].1;
-                    pairs[at].1 = usize::MAX;
-                    if from == first {
-                        break;
+                // Insert each pair after the ones not greater: one comparison when
+                // it is already in place, else a binary search for its place.
+                for next in 1..count {
+                    let item = pairs[next];
+                    if by(&pairs[next - 1], &item) == Ordering::Less {
+                        continue;
                     }
-                    entries.swap(at, from);
-                    at = from;
+                    let at = pairs[..next - 1]
+                        .partition_point(|other| by(other, &item) == Ordering::Less);
+                    pairs.copy_within(at..next, at + 1);
+                    pairs[at] = item;
+                    moves = true;
+                }
+                pairs
+            } else {
+                heap.extend(
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(index, slot)| (slot.prefix, index)),
+                );
+                if !heap
+                    .windows(2)
+                    .all(|pair| by(&pair[0], &pair[1]) == Ordering::Less)
+                {
+                    sort_pairs(&mut heap, by);
+                    moves = true;
+                }
+                &mut heap
+            };
+            let found = Order::of(pairs);
+            if moves {
+                // Gather in place: entry `at` takes entry `pairs[at].1`, one cycle
+                // of the permutation at a time; a done position is marked MAX.
+                for first in 0..count {
+                    let mut at = first;
+                    while pairs[at].1 != usize::MAX {
+                        let from = pairs[at].1;
+                        pairs[at].1 = usize::MAX;
+                        if from == first {
+                            break;
+                        }
+                        entries.swap(at, from);
+                        at = from;
+                    }
                 }
             }
-        }
+            found
+        };
+        #[cfg(not(target_pointer_width = "64"))]
+        sort_entries(keys, entries, common);
         // Of a run of equal keys keep the last value, in the first slot; the
         // other slots go to the back.
         let mut kept = 0;
@@ -1044,12 +1281,19 @@ impl Small {
             }
         }
         if kept < count {
+            #[cfg(target_pointer_width = "64")]
+            {
+                // Repeated keys: the next object is sorted afresh.
+                found = Order::default();
+            }
             self.slots.truncate(kept + 1);
             // The text of the dropped keys is garbage nothing else would
             // collect: a parse of an object that repeats a key must not keep
             // it all.
             self.compact(false);
         }
+        #[cfg(target_pointer_width = "64")]
+        self.set_order(found);
     }
 
     /// Before the entries are sorted: if the first, middle and last of them
@@ -1058,7 +1302,7 @@ impl Small {
     /// sort compares words that differ instead of the bytes after them.
     #[allow(clippy::cast_possible_truncation)]
     fn presort_common(&mut self) {
-        let Some((header, entries)) = self.slots.split_first_mut() else {
+        let Some((header, entries)) = self.slots.split_first_mut().filter(|_| HEAD) else {
             return;
         };
         let count = entries.len();
@@ -1100,7 +1344,7 @@ impl Small {
     /// are removed, only shorter than it could be.
     #[allow(clippy::cast_possible_truncation)]
     pub(super) fn refresh_common(&mut self) {
-        let Some((header, entries)) = self.slots.split_first_mut() else {
+        let Some((header, entries)) = self.slots.split_first_mut().filter(|_| HEAD) else {
             return;
         };
         let Value::String(text) = &header.value else {
@@ -1163,7 +1407,11 @@ impl Small {
         }
         if let Some(Value::String(keys)) = self.slots.first_mut().map(|header| &mut header.value) {
             let spare = keys.capacity() - keys.len();
-            if keys.capacity() >= TRIM_TEXT_MIN && spare * 4 >= keys.capacity() {
+            // Not where flash is scarce: objects there hold little key text.
+            if keys.capacity() >= TRIM_TEXT_MIN
+                && spare * 4 >= keys.capacity()
+                && cfg!(target_pointer_width = "64")
+            {
                 keys.shrink_to_fit();
             }
         }

@@ -840,6 +840,97 @@ fn collect_tiers_order_and_repeats() {
     assert_eq!(to_string(&map).unwrap(), r#"{"a":4,"b":1,"c":3}"#);
 }
 
+/// A tree that `entry().remove()` empties down to T/2 entries moves back to
+/// the vector tier at the next `entry`, and keeps working there.
+#[test]
+fn entry_removals_move_a_tree_back() {
+    let keys = numbered(2 * T);
+    let mut map: Map<String, Value> = Map::new();
+    for (i, key) in keys.iter().enumerate() {
+        map.insert(key.clone(), Value::from(i));
+    }
+    assert!(!map.__is_small());
+    let mut model: BTreeMap<String, i64> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), i64::try_from(i).unwrap()))
+        .collect();
+    for (removed, key) in keys
+        .iter()
+        .enumerate()
+        .step_by(2)
+        .chain(keys.iter().enumerate().skip(1).step_by(2))
+    {
+        let Entry::Occupied(entry) = map.entry(key.as_str()) else {
+            panic!("{key} is in the map");
+        };
+        assert_eq!(entry.remove(), Value::from(removed));
+        model.remove(key);
+        // The move happens at the entry after the one that brought the map
+        // to T/2 entries.
+        if map.len() < T / 2 {
+            assert!(map.__is_small(), "{} entries", map.len());
+        }
+        if map.len() > T / 2 {
+            assert!(!map.__is_small(), "{} entries", map.len());
+        }
+        let model_i64 = model.clone();
+        assert_same(&map, &model_i64, &format!("after removing {key}"));
+    }
+    assert!(map.is_empty() && map.__is_small());
+    // A vacant entry of a small tree is inserted into the vector tier.
+    map.entry("x").or_insert(json!(1));
+    assert!(map.__is_small());
+    assert_eq!(to_string(&map).unwrap(), r#"{"x":1}"#);
+}
+
+/// `json!` makes each object with room for exactly its entries and key text:
+/// the result equals the same map built by inserts, keys given as text or as
+/// expressions, repeated, nested, with a trailing comma, and past T entries.
+#[test]
+fn json_objects_of_every_shape() {
+    let name = String::from("dyn");
+    let value = json!({
+        "b": 1,
+        "a": [1, {"z": null, "y": {}}],
+        (name.clone()): "x",
+        "a": {"k": true},
+        "c": null,
+    });
+    let mut want = Map::new();
+    want.insert("b".to_owned(), Value::from(1));
+    let mut inner = Map::new();
+    inner.insert("k".to_owned(), Value::Bool(true));
+    want.insert("a".to_owned(), Value::Object(inner));
+    want.insert("dyn".to_owned(), Value::from("x"));
+    want.insert("c".to_owned(), Value::Null);
+    assert_eq!(value, Value::Object(want));
+    assert_eq!(
+        to_string(&value).unwrap(),
+        r#"{"a":{"k":true},"b":1,"c":null,"dyn":"x"}"#
+    );
+    assert_eq!(json!({}), Value::Object(Map::new()));
+    // More literal keys than the vector tier holds: built in the tree.
+    let wide = json!({
+        "k00": 0, "k01": 1, "k02": 2, "k03": 3, "k04": 4, "k05": 5, "k06": 6, "k07": 7,
+        "k08": 8, "k09": 9, "k10": 10, "k11": 11, "k12": 12, "k13": 13, "k14": 14, "k15": 15,
+        "k16": 16, "k17": 17, "k18": 18, "k19": 19, "k20": 20, "k21": 21, "k22": 22, "k23": 23,
+        "k24": 24, "k25": 25, "k26": 26, "k27": 27, "k28": 28, "k29": 29, "k30": 30, "k31": 31,
+        "k32": 32, "k33": 33, "k34": 34, "k35": 35, "k36": 36, "k37": 37, "k38": 38, "k39": 39,
+        "k40": 40, "k41": 41, "k42": 42, "k43": 43, "k44": 44, "k45": 45, "k46": 46, "k47": 47,
+        "k48": 48, "k49": 49, "k50": 50, "k51": 51, "k52": 52, "k53": 53, "k54": 54, "k55": 55,
+        "k56": 56, "k57": 57, "k58": 58, "k59": 59, "k60": 60, "k61": 61, "k62": 62, "k63": 63,
+        "k64": 64, "k65": 65
+    });
+    let wide = wide.as_object().unwrap();
+    assert_eq!(wide.len(), T + 2);
+    assert!(!wide.__is_small());
+    for (i, (key, value)) in wide.iter().enumerate() {
+        assert_eq!(key, format!("k{i:02}"));
+        assert_eq!(*value, Value::from(i));
+    }
+}
+
 /// `with_capacity` reserves room for up to T entries, and a larger map still
 /// starts in the vector tier and grows into the tree as it fills.
 #[test]

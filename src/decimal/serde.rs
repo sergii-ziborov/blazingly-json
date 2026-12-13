@@ -83,6 +83,10 @@ impl From<DecimalError> for crate::Error {
 
 /// A string in plain notation: the JSON number grammar without an exponent.
 pub(crate) fn parse_plain(text: &str) -> Result<Decimal, DecimalError> {
+    // The common shape has no exponent by construction.
+    if let Some(value) = Decimal::from_plain(text.as_bytes()) {
+        return Ok(value);
+    }
     if text.bytes().any(|byte| matches!(byte, b'e' | b'E')) {
         return Err(DecimalError::new(DecimalErrorKind::Syntax));
     }
@@ -121,7 +125,9 @@ const F64_EXACT_INTEGERS: f64 = 9_007_199_254_740_992.0;
 /// `0.1000000000000000000001`) cannot be detected: that is why this guard is
 /// only used where the caller asks for it.
 pub(crate) fn from_f64_guarded(value: f64) -> Result<Decimal, DecimalError> {
-    if value.abs() >= F64_EXACT_INTEGERS {
+    // Not `value.abs()`: `f64::abs` is in `core` only from Rust 1.85, and the MSRV
+    // is 1.78 without `std`. NaN is false either way.
+    if value >= F64_EXACT_INTEGERS || value <= -F64_EXACT_INTEGERS {
         return Err(DecimalError::new(DecimalErrorKind::InexactFloat));
     }
     let decimal =
@@ -451,7 +457,9 @@ impl Visitor<'_> for TokenKey {
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
-        if value == NUMBER_TOKEN {
+        // This crate hands over its own constant, so the pointer test usually
+        // settles it without comparing the text.
+        if core::ptr::eq(value, NUMBER_TOKEN) || value == NUMBER_TOKEN {
             Ok(())
         } else {
             Err(E::custom("expected a decimal number"))
@@ -480,5 +488,14 @@ impl Visitor<'_> for TokenText {
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<Decimal, E> {
         Decimal::from_json_number(value.as_bytes()).map_err(custom)
+    }
+
+    /// A number that this crate's deserializer has read already, packed into a
+    /// `u128` that carries a private tag. Any other `u128` is what it always
+    /// was here: the wrong type (named without its digits, which would link
+    /// 128-bit formatting into every firmware that reads a `Decimal`).
+    fn visit_u128<E: de::Error>(self, value: u128) -> Result<Decimal, E> {
+        Decimal::from_packed(value)
+            .ok_or_else(|| E::invalid_type(de::Unexpected::Other("128-bit integer"), &self))
     }
 }

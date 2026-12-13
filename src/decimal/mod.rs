@@ -32,6 +32,7 @@ mod wide;
 
 pub use error::{DecimalError, DecimalErrorKind};
 pub use format::DecimalText;
+pub(crate) use parse::scan_plain;
 pub use round::RoundingMode;
 
 pub(crate) use self::serde::{DECIMAL_NUMBER_TOKEN, DECIMAL_TOKEN};
@@ -136,6 +137,25 @@ impl Decimal {
     const fn from_parts(negative: bool, mag: u128, scale: u32) -> Self {
         let mantissa = mag as i128;
         Self::raw(if negative { -mantissa } else { mantissa }, scale)
+    }
+
+    /// [`from_parts`](Self::from_parts) for a magnitude of 64 bits, with the
+    /// two's complement done on the words (no 128-bit negation). `scale` is at
+    /// most 38.
+    const fn from_u64_parts(negative: bool, mag: u64, scale: u32) -> Self {
+        // All ones for a negative number, zero for the rest.
+        let sign = (negative as u64).wrapping_neg();
+        let low = (mag ^ sign).wrapping_sub(sign);
+        // The upper words of `-mag`: all ones, unless it is zero.
+        let high = ((mag != 0) as u32).wrapping_neg() & sign as u32;
+        let scale1 = match NonZeroU8::new((scale as u8).wrapping_add(1)) {
+            Some(scale1) => scale1,
+            None => NonZeroU8::MIN,
+        };
+        Self {
+            words: [low as u32, (low >> 32) as u32, high, high],
+            scale1,
+        }
     }
 
     /// The magnitude of the mantissa.

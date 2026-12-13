@@ -29,7 +29,10 @@ enum VacantRepr<'a> {
 pub struct OccupiedEntry<'a>(OccupiedRepr<'a>);
 
 enum OccupiedRepr<'a> {
-    /// An entry of a map in the small tier; the map is kept (not just its\n    /// Small) so that a removal can move it to the tree.
+    /// An entry of a map in the small tier; the map is kept (not just its
+    /// `Small`) so that a removal can move it to the tree. An entry of the
+    /// tree borrows only the tree, so a removal that leaves it small moves
+    /// the map back to the vector tier at the next `Map::entry`.
     Small {
         map: &'a mut Map,
         index: usize,

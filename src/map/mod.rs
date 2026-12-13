@@ -41,10 +41,13 @@ mod entry;
 mod iter;
 mod small;
 
-pub(crate) use build::ObjectBuilder;
+#[cfg(target_pointer_width = "64")]
+pub(crate) use build::KeySeed;
+pub(crate) use build::{ObjectBuilder, ParsedKey};
 pub use entry::{Entry, OccupiedEntry, VacantEntry};
 pub(crate) use iter::TransientKey;
 pub use iter::{IntoIter, IntoValues, Iter, IterMut, Keys, Values, ValuesMut};
+pub(crate) use small::Order;
 
 use small::Small;
 
@@ -135,6 +138,19 @@ impl Map {
         Self::from_repr(Repr::Small(Small::with_capacity(capacity, capacity * 8)))
     }
 
+    /// An empty map with room for exactly `entries` entries whose keys,
+    /// given as text, have `key_bytes` bytes in all: what `json!` makes for
+    /// an object literal. A map of more than 64 entries grows in a tree, so
+    /// none is reserved for it.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __with_capacity(entries: usize, key_bytes: usize) -> Self {
+        if entries > SMALL_MAX {
+            return Self::new();
+        }
+        Self::from_small(Small::with_capacity(entries, key_bytes))
+    }
+
     /// An empty map with room for `capacity` entries, for keys that arrive as
     /// `String`s (which the map keeps as they are, so it reserves no key text).
     pub(crate) fn with_entries(capacity: usize) -> Self {
@@ -175,9 +191,32 @@ impl Map {
         if pairs.len() > SMALL_MAX {
             return Self::from_repr(Repr::Large(tree(pairs.into_iter().collect())));
         }
-        let mut small = Small::from_pairs(pairs);
-        small.finish_parse();
-        Self::from_small(small)
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut small = Small::from_pairs(pairs);
+            small.finish_parse();
+            Self::from_small(small)
+        }
+        // Where flash is scarce, the sort of a parse handles only keys that
+        // are ranges of the key text: the pairs go in one by one.
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let mut map = Self::with_entries(pairs.len());
+            map.extend(pairs);
+            map
+        }
+    }
+
+    /// The entries, bytes of key text and [`Order`] of a map in the vector
+    /// tier, as the room for the next object of the same array; `None` for the
+    /// tree tier.
+    #[inline]
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) fn parse_room(&self) -> Option<(usize, usize, Order)> {
+        match &self.repr {
+            Repr::Small(small) => Some((small.len(), small.key_text_len(), small.order())),
+            Repr::Large(_) => None,
+        }
     }
 
     #[must_use]
@@ -457,6 +496,9 @@ impl Map {
     /// The entry of `key`, for in-place insertion or update.
     pub fn entry<S: Into<String>>(&mut self, key: S) -> Entry<'_> {
         let key = key.into();
+        // An entry of the tree borrows the tree, not the map, so removing it
+        // cannot move the map back to the vector tier: the next entry does.
+        self.shrink_if_small();
         let found = match &mut self.repr {
             Repr::Small(small) => Some(small.search_insert(key.as_bytes())),
             Repr::Large(_) => None,
@@ -526,6 +568,18 @@ impl Map {
         IntoValues(self.into_iter())
     }
 
+    /// The entry of a map of one entry, as a parse builds it: in the vector
+    /// tier (a parse puts a map in the tree only past 4 GiB of key text). One
+    /// length check, and no tree iterator is linked in for it.
+    #[cfg(not(feature = "arbitrary_precision"))]
+    #[inline]
+    pub(crate) fn only_parsed_entry(&self) -> Option<(&str, &Value)> {
+        match &self.repr {
+            Repr::Small(small) if small.len() == 1 => Some(small.entry(0)),
+            _ => None,
+        }
+    }
+
     /// Whether the map is in the small tier (for tests).
     #[doc(hidden)]
     #[must_use]
@@ -568,6 +622,17 @@ impl fmt::Debug for Map {
 impl PartialEq for Map {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for Map {}
+
+impl core::hash::Hash for Map {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for entry in self {
+            entry.hash(state);
+        }
     }
 }
 
@@ -761,6 +826,39 @@ mod tests {
         }
     }
 
+    /// The sort `sort_dedup` uses on 32-bit targets (a heap sort at every
+    /// size, after a check for input already in order), and whether it moved
+    /// anything.
+    #[test]
+    fn pair_sorts_sort_and_tell_moves() {
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        for len in [0usize, 1, 2, 3, 5, 16, 63, 64, 65, 200, 3000] {
+            for shape in 0..4 {
+                let items: Vec<(usize, usize)> = (0..len)
+                    .map(|i| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        match shape {
+                            0 => (i, i),
+                            1 => (len - i, i),
+                            2 => ((state % 8) as usize, i),
+                            _ => ((state % 100_000) as usize, i),
+                        }
+                    })
+                    .collect();
+                let mut expected = items.clone();
+                expected.sort_unstable();
+                let sorted_already = items == expected;
+
+                let mut heap = items.clone();
+                let moved = small::sort_small(&mut heap, Ord::cmp);
+                assert_eq!(heap, expected, "len {len}, shape {shape}");
+                assert_eq!(moved, !sorted_already, "len {len}, shape {shape}");
+            }
+        }
+    }
+
     #[test]
     fn sort_dedup_keeps_last_value() {
         let mut small = Small::new();
@@ -772,5 +870,28 @@ mod tests {
         let map = Map::from_small(small);
         let pairs: Vec<(&str, i64)> = map.iter().map(|(k, v)| (k, v.as_i64().unwrap())).collect();
         assert_eq!(pairs, [("a", 5), ("b", 6), ("c", 4)]);
+    }
+
+    /// A parsed map keeps the order of its keys in its header, where a map
+    /// past `SMALL_MAX` entries counts its changes in place: the order must
+    /// not read as changes left, or a map grown by `insert` would stay in the
+    /// vector tier.
+    #[test]
+    fn a_kept_order_is_not_changes_in_place() {
+        let object = r#"{"f":0,"e":1,"d":2,"c":3,"b":4,"a":5}"#;
+        let value: Value = crate::from_str(&format!("[{object},{object}]")).unwrap();
+        for element in value.as_array().unwrap() {
+            let mut map = element.as_object().unwrap().clone();
+            match &map.repr {
+                Repr::Small(small) => assert_eq!(small.order().len(), 6),
+                Repr::Large(_) => panic!("six entries are in the vector tier"),
+            }
+            for at in 0..SMALL_MAX {
+                map.insert(format!("k{at:03}"), Value::Null);
+            }
+            assert!(matches!(map.repr, Repr::Large(_)));
+            assert_eq!(map.len(), 6 + SMALL_MAX);
+            assert_eq!(map.keys().next(), Some("a"));
+        }
     }
 }

@@ -162,6 +162,41 @@ macro_rules! __json_object {
     };
 }
 
+/// The entries of a `json!` object and the bytes of its literal keys, as
+/// `(entries, key_bytes)`, so the map is made with exactly that room. The
+/// arms are those of `__json_object`, one entry per recursion as there.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __json_object_size {
+    () => {
+        (0usize, 0usize)
+    };
+    (($key:expr) : null $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes) }
+    };
+    (($key:expr) : [$($array:tt)*] $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes) }
+    };
+    (($key:expr) : {$($nested:tt)*} $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes) }
+    };
+    (($key:expr) : $value:expr $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes) }
+    };
+    ($key:literal : null $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes + $key.len()) }
+    };
+    ($key:literal : [$($array:tt)*] $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes + $key.len()) }
+    };
+    ($key:literal : {$($nested:tt)*} $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes + $key.len()) }
+    };
+    ($key:literal : $value:expr $(, $($rest:tt)*)?) => {
+        { let (entries, bytes): (usize, usize) = $crate::__json_object_size!($($($rest)*)?); (entries + 1, bytes + $key.len()) }
+    };
+}
+
 /// Constructs a [`Value`] with JSON-like syntax.
 #[macro_export]
 macro_rules! json {
@@ -174,7 +209,8 @@ macro_rules! json {
         $crate::Value::Array(values)
     }};
     ({$($tokens:tt)*}) => {{
-        let mut object = $crate::Map::new();
+        let (entries, key_bytes) = $crate::__json_object_size!($($tokens)*);
+        let mut object = $crate::Map::__with_capacity(entries, key_bytes);
         $crate::__json_object!(object; $($tokens)*);
         $crate::Value::Object(object)
     }};

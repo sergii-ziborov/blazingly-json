@@ -569,12 +569,14 @@ impl<'d> DocValue<'d> {
     /// Converts this value into an owned [`Value`].
     #[must_use]
     pub fn to_value(&self) -> Value {
-        self.doc.build_value(self.index).0
+        self.doc.build_value(self.index, None).0
     }
 }
 
 impl Document<'_> {
-    fn build_value(&self, index: usize) -> (Value, usize) {
+    /// `order` is set for an element of an array: the order the object before
+    /// it was sorted into (see `ObjectBuilder::finish_ordered`).
+    fn build_value(&self, index: usize, order: Option<&mut crate::map::Order>) -> (Value, usize) {
         match self.nodes[index] {
             Node::Null => (Value::Null, index + 1),
             Node::True => (Value::Bool(true), index + 1),
@@ -593,8 +595,9 @@ impl Document<'_> {
             Node::Array { len, end } => {
                 let mut values = Vec::with_capacity(len as usize);
                 let mut next = index + 1;
+                let mut order = crate::map::Order::default();
                 for _ in 0..len {
-                    let (value, after) = self.build_value(next);
+                    let (value, after) = self.build_value(next, Some(&mut order));
                     values.push(value);
                     next = after;
                 }
@@ -616,11 +619,14 @@ impl Document<'_> {
                 let mut next = index + 1;
                 for _ in 0..len {
                     let key = self.str_of(self.nodes[next]).unwrap_or_default();
-                    let (value, after) = self.build_value(next + 1);
+                    let (value, after) = self.build_value(next + 1, None);
                     builder.push_str(key, value);
                     next = after;
                 }
-                let map: Map<String, Value> = builder.finish();
+                let map: Map<String, Value> = match order {
+                    Some(order) => builder.finish_ordered(order),
+                    None => builder.finish(),
+                };
                 // `Value` reads the number token alone as a number when its
                 // text is an integer outside i64/u64 (without
                 // `arbitrary_precision`). The document keeps it as an object,

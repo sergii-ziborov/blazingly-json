@@ -15,22 +15,49 @@ sorted by their bytes in every map, as in 0.2 and as in `serde_json` without
   every key of the map shares (`customer_` in `customer_id`, `customer_name`;
   `x-amz-meta-`), as one machine word, so most comparisons are one integer
   comparison; keys that still tie are found by binary search inside the run
-  of equal words. A lookup scans in order up to 64 entries and binary-searches
-  above that.
+  of equal words. A lookup scans the words in order up to 16 entries; above
+  that it binary-searches them without a branch on the comparison (the next
+  half is picked by a conditional move), then settles a tie as before.
+  Targets with 32-bit pointers, where flash is scarce, keep no head and no
+  words: a lookup there is a binary search over the key bytes, and the sort
+  of a parse is a heap sort of the entries themselves.
 - **Parsed objects stay in the vector tier at any size.** `from_str`,
   `from_slice`, `from_reader`, `Value::deserialize`, `Document::to_value`
-  and `collect()` of up to 64 pairs append the entries, then sort once
+  and `collect()` of up to 64 pairs (on 64-bit targets; on 32-bit ones
+  `collect()` inserts the pairs one by one) append the entries, then sort once
   (binary insertion up to 64 entries, then the standard library sort on
   64-bit targets and a heap sort on 32-bit ones) and keep the last value of a
   repeated key, whose text is dropped at once. `Document::to_value` sizes both
   buffers exactly from the tape. A `collect()` of more than 64 pairs builds
   the tree directly.
+- **The elements of an array are sized like the one before.** When `Value`
+  is read from a parser (`from_str`, `from_slice`, `from_reader`, any
+  `Deserializer` that does not give sizes), an object that is an element of
+  an array reserves room for as many entries and as much key text as the
+  element before it, and an array in an array for as many elements: records
+  and rows of one shape are allocated once, at the right size, instead of
+  being grown and then trimmed. The keys of such an object are first tried in
+  the order the keys of the element before were sorted into (one comparison
+  per key; any change of keys falls back to the sort); a parsed map keeps
+  that order in a word its header already had. A guess that turns out too big
+  is given back as before, and a guess is at most 64 entries or elements and
+  1 KiB of keys. Targets with 32-bit pointers, where flash is scarce, read each
+  element on its own. `Document::to_value` sizes from the tape as before and
+  reuses the key order too (64-bit targets). A parse of records of 11 keys
+  makes 25% fewer allocations and requests 60% fewer bytes, and holds the same memory at the
+  end; of rows of 40 keys, 37% fewer allocations and 8% less memory held. The
+  stack a level of a parse takes does not change.
 - **Tree tier.** A map grown by `insert` moves to a `BTreeMap<String, Value>`
   past 64 entries, and back to the vector tier when removals bring it to 32
   or fewer. A parsed map with more than 64 entries changes in place for its
   first eight inserts or removals of keys (`Vec::insert`/`remove`) and moves
   to the tree, once, on the ninth; changing the value of a key that is there
-  (`map[key] = x`, `get_mut`, `entry().or_insert`) never moves it.
+  (`map[key] = x`, `get_mut`, `entry().or_insert`) never moves it. Removals
+  through `entry().remove()` also move a tree back: at the next call of
+  `entry`, since an entry of the tree borrows only the tree.
+- **`json!` makes each object with exactly the room it needs:** the macro
+  counts the entries and the bytes of the literal keys, so the map
+  allocates once, for exactly that, and holds no spare room.
 - **No new cost elsewhere:** no `unsafe`, no new dependency. `Value` stays
   32 bytes on 64-bit targets and 16 bytes on 32-bit ones (the tree tier is
   boxed there so that `Map` stays three words).
@@ -48,30 +75,45 @@ to run with the heap layout of the process.
 | Parse to `Value`: 10,000 keys | 2.5x to 2.6x faster |
 | Parse to `Value`: `medium.json` (many 5-to-15-key objects) | a tie (0.97x to 1.02x) |
 | `Document::to_value`, same inputs | 1.07x to 2.8x faster |
-| `get`, 20 to 64 keys | 1.02x to 1.22x faster |
-| `get`, 10,000 keys | 1.33x faster |
-| `get`, 5 to 15 keys | a tie (0.94x to 1.01x, noisy) |
-| `get`, keys that share a head (`customer_*`, `x-amz-meta-*`) | 1.14x to 1.34x faster |
+| `get`, 20 to 64 keys | 1.46x to 2.0x faster |
+| `get`, 10,000 keys | 1.49x faster |
+| `get`, 5 to 15 keys (`medium.json`, 12 keys) | 1.13x to 1.22x faster |
+| `get`, keys that share a head (`customer_*`, `x-amz-meta-*`, 64 keys that share 8 or 42 bytes) | 1.22x to 1.93x faster |
 | `to_string` / `to_vec` | a tie on small objects, 1.2x to 1.4x faster on big ones |
-| `json!` | 1.13x faster |
+| `json!` | 1.16x faster |
 | `to_value(&struct)` | 1.28x faster |
 | Parse a big object, then change it | 2.2x to 3.9x faster |
-| Repeated insert and remove, 8 to 64 keys | 1.03x to 1.18x faster |
-| Repeated insert and remove, 1,000 keys | 0.99x |
+| Repeated insert and remove, 8 to 64 keys | 1.01x to 1.17x faster |
+| Repeated insert and remove, 1,000 keys | 1.01x |
 | Repeated insert and remove, 100,000 and 300,000 keys | 0.95x to 0.97x (3% to 5% slower) |
-| Build by `insert`, 20 keys | 1.08x faster |
-| Build by `insert`, 8 and 64 keys | 0.95x to 0.97x (3% to 5% slower) |
-| Build by `insert`, 1,000 keys | 0.98x |
-| Build by `insert`, 100,000 and 300,000 keys | 1.02x to 1.03x |
-| `collect()`, 64 to 100,000 pairs | 0.99x to 1.07x |
+| Remove 190 of 200 keys through `entry`, then look keys up | 1.44x faster |
+| Build by `insert`, 20 and 64 keys | 1.06x to 1.09x faster |
+| Build by `insert`, 8 keys | 0.97x (3% slower) |
+| Build by `insert`, 1,000 keys | 0.99x |
+| Build by `insert`, 100,000 and 300,000 keys | 1.01x to 1.03x |
+| `collect()`, 8 pairs | 0.99x |
+| `collect()`, 20 to 1,000 pairs | 1.01x to 1.11x faster |
 | Memory a parsed `Value` holds (bytes requested) | 20% to 46% less, except records (11 keys each): 6.6% more |
 | Memory a parsed `Value` holds (private bytes of the process) | 45% less for `medium.json`, 6.5% less for records |
 | Allocations per parse | 39% to 77% fewer |
-| Memory a small `json!` object holds | 23% more (the first insert reserves room for 12 entries) |
+| Memory a small `json!` object holds | 58% less |
 
-Building a small map by `insert` is 3% to 5% slower: the first insert
-reserves room for 12 entries and the entries (56 bytes each on 64-bit
-targets) move as the map grows, where a `BTreeMap` leaf is allocated once.
+Building a map of 8 keys by `insert` is 3% slower: the first insert reserves
+room for 12 entries and the entries (56 bytes each on 64-bit targets) move as
+the map grows, where a `BTreeMap` leaf is allocated once; the time is mostly
+the allocator's (one allocation per key in both). Repeated insert and remove
+on 100,000 keys is the tree tier, a `BTreeMap<String, Value>` as in 0.2, with
+the same code on that path; the 3% to 5% there moves with the heap layout.
+
+The rows for `get`, `json!`, removal through `entry`, build by `insert` of
+20 and 64 keys, repeated insert and remove of 8 to 1,000 keys, and
+`collect()` were measured again after those changes: one run of 21 rounds on
+one core. The rest are from the runs above.
+
+Flash, linked firmware-shaped probes at opt-level z with LTO: a parse into
+`Value` with three lookups is 35,494 bytes on `riscv32imc` (0.2.1: 35,058)
+and 30,552 on `thumbv7em` (0.2.1: 30,696).
+
 ### Breaking changes
 
 - **No more `Deref` / `DerefMut` to `BTreeMap<String, Value>`.** The methods
@@ -104,9 +146,10 @@ targets) move as the map grows, where a `BTreeMap` leaf is allocated once.
   `serde_json::Map` does; JSON `null` into a `Map` is still an error.
 - **The error for an object key that is not a string** now reads
   "expected a string key" (it was "expected a string").
-- **Hidden helpers** `__insert_str`, `__is_small` and `__SMALL_MAX` were added
-  to `Map` and the `map` module for `json!` and the tests; they are
-  `#[doc(hidden)]` and not part of the API.
+- **Hidden helpers** `__insert_str`, `__with_capacity`, `__is_small` and
+  `__SMALL_MAX` were added to `Map` and the `map` module, and the macro
+  `__json_object_size!` to the crate root, for `json!` and the tests; they
+  are `#[doc(hidden)]` and not part of the API.
 
 ### Added
 
@@ -114,12 +157,22 @@ targets) move as the map grows, where a `BTreeMap` leaf is allocated once.
   (`map["key"] = value`). `Index`, `contains_key`, `get_key_value`, `remove_entry`, `append`,
   `retain`, `values_mut`, `iter_mut` and `clear` are now methods of `Map`
   itself; before, they were reached through `Deref`.
+
+### Fixed
+
+- `Map` and `Value` support `Eq` and `Hash` on both storage tiers. Number
+  equality keeps the `arbitrary_precision` signed-zero behavior of 0.2.1.
+
 ## 0.2.1 (unreleased)
 
 Big integers are a real feature: an integer outside `i64`/`u64` is read and
 written exactly in every build, not only with `arbitrary_precision`. The
 release is source-compatible with 0.2.0: nothing is removed or renamed, and
-no trait bound is added.
+no trait bound is added. One consequence of adding public names, which Rust
+counts as a minor change: code that glob-imports `blazingly_json::*` next to
+another glob that exports the same name now fails with E0659 ("is ambiguous"),
+for `Decimal` (for example `rust_decimal::prelude::*`) and `RoundingMode` (for
+example `bigdecimal`'s). Import the name explicitly, or name the crate's.
 
 ### Added
 
@@ -204,11 +257,15 @@ no trait bound is added.
   `Vec`, with no attribute). A field typed with the bare name `Decimal` is
   either this crate's type (strict, through serde) or your own
   `#[derive(JsonObject)]` type of that name, a nested object with exactly the
-  0.2.0 behaviour and output: the derive cannot resolve types, so it generates
-  code that dispatches through a hidden trait and the compiler picks, and no
-  `#[blazingly(nested)]` is needed (a path through `blazingly_json` is always
-  this crate's type, `money::Decimal` through any other module always your own
-  object). A map key is the
+  0.2.0 behaviour and output: the derive cannot resolve types, so for every
+  path ending in `Decimal` except one through `blazingly_json` (which is always
+  this crate's type) it generates code that dispatches through a hidden trait
+  and the compiler picks, so `Decimal`, `money::Decimal`, a re-export
+  (`types::Decimal`) and `crate::Decimal` all work and no
+  `#[blazingly(nested)]` is needed. Another crate's `Decimal` (`rust_decimal`,
+  `bigdecimal`) needs `#[blazingly(serde)]`, and a field without it gets an
+  error that says so. A struct with a `Decimal` value present leaves the
+  canonical fast path; an absent or `null` `Option<Decimal>` does not. A map key is the
   plain-notation string, and keys equal by value (`1.5`, `1.50`) collide. The
   deserializer's number scan is not generic, so newtype structs that are not a
   `Decimal` pay nothing: a new `newtype` size probe is smaller than before
@@ -249,8 +306,10 @@ no trait bound is added.
   the streams, `Number::from_str` and `Document::parse` keep an integer outside
   `i64`/`u64` as its exact decimal digits (any length; `Limits::max_number`
   bounds untrusted input) instead of failing with "integer is out of range".
-  `Number` holds the digits (one allocation), `Document` points into the input
-  (none). Integers that fit 64 bits take the same path as before.
+  `Number` holds an integer below 2^120 itself (no allocation) and a larger one as
+  its digits (one 48-byte box, and a second allocation beyond 46 digits);
+  `Document` points into the input (none). Integers that fit 64 bits take the
+  same path as before.
 - `Number::as_u128`/`as_i128`, `Value::as_u128`/`as_i128` and the new
   `DocValue::as_u128`/`as_i128` read an integer of up to 128 bits however it
   is stored; `as_f64` rounds a wider one correctly (`None` beyond `f64`);
@@ -277,6 +336,57 @@ no trait bound is added.
   error messages.
 ### Changed
 
+- Parsing an array of wide integers (20 to 40 digits) into a `Value` is
+  faster: the digits are read once straight from the parser instead of through
+  the number token map (five allocations per number), and an integer below
+  2^120 (36 digits and some of 37) is held in the `Number` itself, with no
+  allocation. `Number` is still 16 bytes and every integer is still exact.
+  Measured two ways, which differ because of what they do with the result.
+  In one process, parsing 100,000 such integers and dropping the `Value`
+  (14 rounds, one core): 0.25x the time of 0.2.0, 4 times faster (faster in 14
+  of 14); an earlier build of this release, before the stack changes below, was
+  0.22x and 0.72x the time of `jiter`'s `JsonValue` (16 of 16), and the final
+  code is about 6% slower than that build. By an
+  independent harness (15 rounds, a process per build and row, pinned to one
+  core, paired per round) that also reads every number back with
+  `Number::as_str`: 17.5 ms against 52.6 ms, 0.35x (faster in 15 of 15), with
+  a peak working set of 13.5 MiB against 17.7, and 0.38x `serde_json` with
+  `arbitrary_precision` (15 of 15). That row is still 1.23x `jiter`'s time
+  (this crate faster in 1 round of 15) and 2.7x `serde_json`'s `Value`, which
+  rounds each integer to an `f64`: `Number::as_str` of an integer below 2^120
+  now returns a formatted `Cow::Owned` string (it borrowed before), one
+  allocation per call, so a loop that reads the text of every wide integer pays
+  for it; `as_u128`, `as_i128`, `Display` and serialization read the integer
+  directly and pay nothing. An integer of 2^120 or more still keeps its digits
+  (one 48-byte box, and a second allocation for more than 46 digits).
+- Reading a `Decimal` from a plain number token (up to 19 digits, no exponent:
+  nearly every amount) takes one word-at-a-time scan instead of a digit loop and
+  a second pass, and hands the number over packed instead of as text. Measured
+  by the same independent harness, on 200,000 `{"id":..,"price":x}` records:
+  14.8 ms against 18.8 ms, 0.76x (faster in 14 of 15 rounds); the `Decimal`
+  read is 1.25x the time of reading the same field as an `f64` (it was 1.78x),
+  and 0.93x that of `serde_json` reading an `f64` (it was 1.19x). Digits and
+  scale are exactly as before, as is every error and its position, checked by
+  the differential tests against `bigdecimal` and `rust_decimal`. Peak memory is
+  unchanged.
+- Parsing into a `Value` takes less stack per nesting level than 0.2.0, about
+  11% less (x86_64 Windows, optimized: a thread with a 1 MiB stack parses about
+  2,760 levels of objects or arrays against 2,442 with 0.2.0; 380 bytes a level
+  against 429; with `arbitrary_precision` 3,020 against 2,266). Number and
+  string values, and the keys and entries of an object, are read in functions
+  of their own, so none of them adds to the frame of every level. Earlier
+  builds of this release took 23% more than 0.2.0 (1,985 levels, 529 bytes),
+  and 47% more before that (1,655 levels), because the visitor that keeps a
+  wide integer out of the token map sat in that frame. On `riscv32imc`
+  (`opt-level = "z"`) a level still takes 144 bytes against 0.2.0's 128.
+  `tests/stack_depth.rs` pins a per-level budget so that it cannot grow again
+  unnoticed: the optimized one (`cargo test --release`, which CI now runs) is
+  overflowed by those builds for objects and arrays, the unoptimized one for
+  arrays. At the default `max_depth` of 128 the
+  parser needs about 49 KB (0.2.0: 55 KB). Speed elsewhere is level with 0.2.0:
+  parsing a 76 KB document, a 15 MB array of records and 10 MB of mixed numbers
+  into a `Value` is within 4% of it in the same process (medians of 14 rounds,
+  the numbers file 1.04x, which is inside what a rebuild alone moves).
 - Inputs that used to fail with `integer is out of range` now succeed for
   `Value`, `Number` and `Document`: `from_str::<Value>("18446744073709551616")`,
   `-9223372036854775809`, `2^127 - 1`, and any wider integer. Typed `u64`/`i64`
@@ -403,7 +513,8 @@ no trait bound is added.
   other code in the binary changes, so it is code layout and not a regression. These
   two figures should be read as plus or minus 5%.
 - `tests/stack_depth.rs` pins that the default `max_depth` (128) parses into a `Value`
-  on a 512 KiB thread stack, for arrays and objects.
+  on a 512 KiB thread stack, for arrays and objects, and (in the unoptimized test
+  profile) a budget of 3 KB a level for 400 levels of either.
 
 ### Fixed
 

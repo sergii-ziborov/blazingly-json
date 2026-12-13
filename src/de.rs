@@ -1649,16 +1649,22 @@ impl<'de> Deserializer<'de> {
                 }
             }
             Some(first @ b'1'..=b'9') => {
-                magnitude = Some(u64::from(first - b'0'));
                 self.index += 1;
-                while let Some(digit @ b'0'..=b'9') = self.input.get(self.index).copied() {
-                    magnitude = magnitude.and_then(|value| {
-                        value
-                            .checked_mul(10)
-                            .and_then(|value| value.checked_add(u64::from(digit - b'0')))
-                    });
-                    self.index += 1;
-                }
+                // The run of digits is found first, a word at a time, then read
+                // only when it can fit a `u64` (20 digits at most): a wide
+                // integer is skipped rather than checked at each digit.
+                let rest = self.input.get(self.index..).unwrap_or_default();
+                let run = crate::swar::digit_run(rest);
+                magnitude = if run < 20 {
+                    rest[..run]
+                        .iter()
+                        .try_fold(u64::from(first - b'0'), |value, &digit| {
+                            value.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+                        })
+                } else {
+                    None
+                };
+                self.index += run;
             }
             _ if !negative => return Err(self.type_mismatch("expected a number")),
             _ => return Err(self.error("invalid number")),
@@ -1722,6 +1728,22 @@ impl<'de> Deserializer<'de> {
         })
     }
 
+    /// The string branch of `deserialize_any`, out of line (a tail call): the
+    /// string reader's state is then not part of the frame of
+    /// `deserialize_any`, which a `Value` parse takes once per nesting level.
+    #[inline(never)]
+    fn visit_any_string<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        self.visit_json_string(visitor)
+    }
+
+    /// Reads and visits the number tokens [`Self::plain_number`] leaves, out
+    /// of line for the same reason as [`Self::visit_any_string`].
+    #[inline(never)]
+    fn visit_parsed_number<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        let number = self.parse_number()?;
+        self.located(number.visit_any(visitor))
+    }
+
     /// A number token at the cursor that needs no text and no error: an
     /// integer of 1 to 18 digits (read with no checks per digit) or a float
     /// whose integer part is that short, and the cursor moved past it.
@@ -1743,8 +1765,11 @@ impl<'de> Deserializer<'de> {
             return None;
         }
         index += 1;
-        while let Some(&byte) = input.get(index) {
-            let digit = byte.wrapping_sub(b'0');
+        // At most 19 digits are looked at: a longer integer is not this
+        // token's to read, so it is not walked to its end only to be handed on.
+        let limit = input.len().min(begin + 19);
+        while index < limit {
+            let digit = input[index].wrapping_sub(b'0');
             if digit > 9 {
                 break;
             }
@@ -1786,8 +1811,33 @@ impl<'de> Deserializer<'de> {
         })
     }
 
-    /// The text of the number token that ends at the cursor. A cursor made
-    /// from a string already holds valid UTF-8, so only `from_slice` checks.
+    /// Reads a number token of the common shape (at most 19 digits and no
+    /// exponent, within the limits) in one word-at-a-time pass and returns it
+    /// packed (`Plain::pack`), or `0` and no change at all for anything else:
+    /// every other token, every malformed one and every limit error is left to
+    /// [`scan_decimal_input`](Self::scan_decimal_input), so each error keeps
+    /// its text and position. The number is in the result as bits, not text,
+    /// which is what makes this cheaper than that function.
+    #[inline(never)]
+    fn scan_decimal_plain(&mut self) -> u128 {
+        if !(self.open_limits || self.input.len() <= self.limits.max_input) {
+            return 0;
+        }
+        let bytes = self.input;
+        let mut start = self.index;
+        while let Some(b' ' | b'\n' | b'\r' | b'\t') = bytes.get(start) {
+            start += 1;
+        }
+        let Some(plain) = bytes.get(start..).and_then(crate::decimal::scan_plain) else {
+            return 0;
+        };
+        if !(self.open_limits || plain.len <= self.limits.max_number) {
+            return 0;
+        }
+        self.index = start + plain.len;
+        plain.pack()
+    }
+
     /// Reads the value a `Decimal` asks for: a number token (checked against
     /// the grammar and `max_number`, never converted to a float) or a string.
     /// Anything else, an object shaped like the number token included, is a
@@ -1807,6 +1857,8 @@ impl<'de> Deserializer<'de> {
         }
     }
 
+    /// The text of the number token that ends at the cursor. A cursor made
+    /// from a string already holds valid UTF-8, so only `from_slice` checks.
     #[inline]
     fn number_text(&self, start: usize) -> Result<&'de str> {
         if let Some(source) = self.source {
@@ -2159,7 +2211,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                 let value = self.parse_bool()?;
                 self.located(visitor.visit_bool(value))
             }
-            Some(b'"') => self.visit_json_string(visitor),
+            Some(b'"') => self.visit_any_string(visitor),
             Some(b'[') => self.deserialize_seq(visitor),
             Some(b'{') => self.deserialize_map(visitor),
             Some(b'-' | b'0'..=b'9') => {
@@ -2177,8 +2229,7 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
                     }
                     None => {}
                 }
-                let number = self.parse_number()?;
-                self.located(number.visit_any(visitor))
+                self.visit_parsed_number(visitor)
             }
             Some(_) => Err(self.error("expected a JSON value")),
             None => Err(self.eof("unexpected end of input")),
@@ -2330,6 +2381,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         } else if name == DECIMAL_TOKEN {
             // The scan is not generic, so a newtype struct that is not a
             // `Decimal` pays only for this branch.
+            let packed = self.scan_decimal_plain();
+            if packed != 0 {
+                let result = visitor.visit_map(crate::number::PackedTokenMap::new(packed));
+                return self.located(result);
+            }
             let result = match self.scan_decimal_input()? {
                 DecimalInput::Token(text) => {
                     visitor.visit_map(crate::number::NumberTokenMap::new(Cow::Borrowed(text)))

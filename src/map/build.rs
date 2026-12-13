@@ -4,7 +4,7 @@
 use core::fmt;
 use serde::de::{DeserializeSeed, Visitor};
 
-use super::small::{fits, Small};
+use super::small::{fits, Order, Small};
 use super::Map;
 use crate::prelude::*;
 use crate::Value;
@@ -63,16 +63,35 @@ impl ObjectBuilder {
         }
     }
 
-    /// The text of a key from [`ObjectBuilder::key_seed`].
-    #[cfg(feature = "arbitrary_precision")]
-    pub(crate) fn key_str<'k>(&'k mut self, key: &'k ParsedKey) -> &'k str {
+    /// The seed for the first key, which makes the room to hold `room`
+    /// (entries, bytes of key text) at once when it is given, instead of the
+    /// usual first room, and keeps its [`Order`] to try first: the size and
+    /// order of the object before this one in the same array.
+    #[inline]
+    #[cfg(target_pointer_width = "64")]
+    pub(crate) fn first_key_seed(&mut self, room: Option<(usize, usize, Order)>) -> KeySeed<'_> {
+        if self.spill.is_some() {
+            KeySeed::Owned
+        } else {
+            KeySeed::Append(match room {
+                Some(room) => self.small.key_text_room(room),
+                None => self.small.key_text(),
+            })
+        }
+    }
+
+    /// Whether `key`, the first key read with `first_key_seed` or `key_seed`,
+    /// is the number token of a number kept as text. Any other key costs a
+    /// length comparison. (A first key is owned only when it alone outgrows
+    /// `u32` offsets, so it is not the token.)
+    #[inline]
+    pub(crate) fn is_token(&self, key: &ParsedKey) -> bool {
         match key {
-            ParsedKey::Span(start, len) => self
-                .small
-                .key_text()
-                .get(*start..*start + *len)
-                .unwrap_or_default(),
-            ParsedKey::Owned(key) => key,
+            ParsedKey::Span(start, len) => {
+                *len == crate::number::NUMBER_TOKEN.len()
+                    && self.small.last_key_is(*start, crate::number::NUMBER_TOKEN)
+            }
+            ParsedKey::Owned(_) => false,
         }
     }
 
@@ -130,6 +149,20 @@ impl ObjectBuilder {
             return tree.finish();
         }
         self.small.finish_parse();
+        Map::from_small(self.small)
+    }
+
+    /// [`ObjectBuilder::finish`] for an object of an array: `order` is the
+    /// order the object before it was sorted into, tried first, and is left
+    /// holding this one's.
+    #[inline]
+    pub(crate) fn finish_ordered(mut self, order: &mut Order) -> Map {
+        if let Some(tree) = self.spill {
+            return tree.finish();
+        }
+        self.small.set_order(*order);
+        self.small.finish_parse();
+        *order = self.small.order();
         Map::from_small(self.small)
     }
 }
