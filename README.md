@@ -851,22 +851,21 @@ What it does that `num_complex` with `serde_json` does not:
 leaves out the code that dispatches on every JSON type (11 KB of flash less
 than the default in the `complex_pair` probe on `riscv32imc`).
 
-Measured (Windows, x86-64, one pinned core, 21 interleaved rounds; ratio is
+Measured (Windows, x86-64, one pinned core, 11 interleaved rounds; ratio is
 this crate's time over the other's, the median of the per-round ratios;
 `ci/complex-bench`), reading and writing 100 000 values as `[[re, im], ...]`:
 
 | | serde_json + num-complex | sonic-rs + num-complex | simd-json + num-complex |
 |---|---:|---:|---:|
-| read `Complex<f64>` | 1.19 (slower) | 1.14 (slower) | 0.83 |
-| write `Complex<f64>` | 1.01 | 1.00 | 0.66 |
-| read `Complex<f32>` | 0.96 | 0.84 | 0.70 |
-| write `Complex<f32>` | 1.02 | 1.01 | 0.70 |
+| read `Complex<f64>` | 0.914 | 0.886 | 0.640 |
+| write `Complex<f64>` | 1.020 | 1.003 | 0.674 |
+| read `Complex<f32>` | 0.967 | 0.843 | 0.701 |
+| write `Complex<f32>` | 1.019 | 1.004 | 0.704 |
 
-Reading `Complex<f64>` is slower because a part can be a number or a string
-(`"NaN"`), so each part is read through `deserialize_any`, whose number path
-costs more per token than `deserialize_f64`; `serde_json` without its
-`float_roundtrip` feature also misreads the last bit of about 1 in 6 values
-in that data, which this crate and sonic-rs read exactly. The sizes in flash
+The `simd-json` read includes copying the input into a mutable buffer.
+For the `f64` input, `serde_json` with its default float parser read back
+17,016 of the 100,000 pairs with a different bit pattern. This crate,
+`sonic-rs` and `simd-json` read back every pair exactly. The sizes in flash
 are in "Embedded targets".
 ## Features and `no_std`
 
