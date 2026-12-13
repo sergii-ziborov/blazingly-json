@@ -50,14 +50,14 @@ mod map_key;
 mod number;
 mod raw;
 mod raw_value;
-#[cfg(feature = "std")]
 mod read;
-mod ser;
+pub mod ser;
 mod stream;
 mod swar;
 mod utf8;
 pub mod value;
 mod value_de;
+mod value_ref;
 
 pub use array::{array_from_reader, array_from_reader_with, ArrayStream};
 pub use canonical::{CanonicalBytesScanner, CanonicalScanner};
@@ -75,14 +75,13 @@ pub use map::Map;
 pub use number::Number;
 pub use raw::RawJson;
 pub use raw_value::{to_raw_value, RawValue};
-#[cfg(feature = "std")]
 pub use read::{
     from_reader, from_reader_with, json_lines, json_lines_with, stream_from_reader,
     stream_from_reader_with, JsonLines, ReaderStream,
 };
 pub use ser::{
-    append_to_vec, limit_capacity, to_string, to_string_pretty, to_value, to_vec, to_vec_pretty,
-    to_vec_reuse, to_writer, Serializer,
+    append_to_vec, limit_capacity, to_slice, to_slice_pretty, to_string, to_string_pretty,
+    to_value, to_vec, to_vec_pretty, to_vec_reuse, to_writer, to_writer_pretty, Serializer,
 };
 pub use stream::StreamDeserializer;
 pub use value::{from_value, Value, ValueIndex};
@@ -161,6 +160,25 @@ macro_rules! __json_object {
         );
         $crate::__json_object!($object; $($($rest)*)?);
     };
+    // Any other key is an expression, as in `serde_json` (`KEY: 1`,
+    // `names[0]: 1`, `prefix.to_owned() + "_id": 1`): its tokens are collected
+    // up to the first `:` outside a group, then the entry is read as if the key
+    // had been written in parentheses.
+    ($object:ident; $($tokens:tt)+) => {
+        $crate::__json_object!(@key $object () ($($tokens)+));
+    };
+    (@key $object:ident ($($key:tt)+) (: $($rest:tt)+)) => {
+        $crate::__json_object!($object; ($($key)+) : $($rest)+);
+    };
+    (@key $object:ident ($($key:tt)*) (, $($rest:tt)*)) => {
+        ::core::compile_error!("json!: a `,` where an object key's `:` was expected");
+    };
+    (@key $object:ident ($($key:tt)*) ($token:tt $($rest:tt)*)) => {
+        $crate::__json_object!(@key $object ($($key)* $token) ($($rest)*));
+    };
+    (@key $object:ident ($($key:tt)*) ()) => {
+        ::core::compile_error!("json!: an object key without `:` and a value");
+    };
 }
 
 /// Constructs a [`Value`] with JSON-like syntax.
@@ -183,3 +201,7 @@ macro_rules! json {
         $crate::to_value(&$value).expect("JSON value serialization failed")
     };
 }
+
+// Complex numbers, declared last so that no line above moves.
+pub mod complex;
+pub use complex::{Complex, Complex32, Complex64, ComplexPart, ParseComplexError};

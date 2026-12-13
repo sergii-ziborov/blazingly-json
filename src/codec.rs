@@ -16,6 +16,56 @@ use crate::{CanonicalBytesScanner, CanonicalScanner, Error, Limits, Result};
 /// same `Limits`, including `max_string` on known keys. Key order changes,
 /// escapes in borrowed strings, or a near-miss fall back to the
 /// order-independent decoder.
+///
+/// # Writing follows serde
+///
+/// With the `derive` feature, `#[derive(JsonObject)]` writes the same bytes as
+/// `serde_json::to_string` would for the same struct and `serde` attributes. A
+/// `None` field is written as `null`; `#[serde(skip_serializing_if = "path")]`
+/// calls `path(&self.field)` and leaves the member out (comma included) when it
+/// returns `true`. The `blazingly` container attribute `omit_none` leaves every
+/// `None` out instead, and `crate = "path"` names the path to this crate in the
+/// generated code, for a dependency renamed in `Cargo.toml`.
+///
+/// ```
+/// # #[cfg(feature = "derive")]
+/// # {
+/// use blazingly_json::JsonObject;
+///
+/// #[derive(JsonObject)]
+/// struct Request<'a> {
+///     jsonrpc: &'a str,
+///     // A notification has no `id` member at all.
+///     #[serde(skip_serializing_if = "Option::is_none")]
+///     id: Option<u64>,
+///     method: &'a str,
+///     // Not skipped: a `None` is `null`, as in serde.
+///     params: Option<u64>,
+/// }
+///
+/// let call = Request { jsonrpc: "2.0", id: Some(1), method: "ping", params: None };
+/// assert_eq!(
+///     call.encode_string()?,
+///     r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":null}"#
+/// );
+/// let notification = Request { id: None, ..call };
+/// assert_eq!(
+///     notification.encode_string()?,
+///     r#"{"jsonrpc":"2.0","method":"ping","params":null}"#
+/// );
+///
+/// // Every `None` left out, and the crate path spelled out (it is the default,
+/// // written here as a renamed dependency would write its own name).
+/// #[derive(JsonObject)]
+/// #[blazingly(omit_none, crate = "blazingly_json")]
+/// struct Compact {
+///     id: u64,
+///     note: Option<String>,
+/// }
+/// assert_eq!(Compact { id: 2, note: None }.encode_string()?, r#"{"id":2}"#);
+/// # }
+/// # Ok::<(), blazingly_json::Error>(())
+/// ```
 pub trait JsonObject<'de>: Sized {
     /// Decodes one complete object, using the exact-layout recognizer when it
     /// matches and the order-independent decoder otherwise.

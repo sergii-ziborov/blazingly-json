@@ -2,12 +2,32 @@
 //!
 //! Supported container attributes: `deny_unknown_fields`, `rename_all`.
 //! Supported field attributes: `rename`, `alias`, `default`, `borrow`, `skip`,
-//! `skip_deserializing`, `skip_serializing`.
+//! `skip_deserializing`, `skip_serializing`, `skip_serializing_if`.
 //!
 //! Extra `blazingly` field attributes: `nested` (require a nested
 //! `JsonObject`) and `serde` (force the Serde fallback).
 //!
+//! Extra `blazingly` container attributes: `crate = "path"` (the path to this
+//! crate in the generated code, for a dependency renamed in `Cargo.toml` or
+//! re-exported by another crate; `blazingly_json` by default) and `omit_none`
+//! (leave a `None` field out of the encoded object instead of writing `null`).
+//!
 //! Any other `serde` or `blazingly` attribute is a compile error.
+//!
+//! # Encoding follows serde
+//!
+//! `encode_to` writes the same bytes as `serde_json::to_string` for the same
+//! struct (and the same `serde` attributes): a `None` field is written as
+//! `null`, unless it carries `#[serde(skip_serializing_if = "Option::is_none")]`
+//! (or the container carries `#[blazingly(omit_none)]`), and
+//! `skip_serializing_if = "path"` calls `path(&self.field)` and leaves the
+//! member out, comma included, when it returns `true`.
+//!
+//! # Limits
+//!
+//! A struct has at most 64 fields (duplicates are tracked in a 64-bit mask),
+//! serde has no such cap; a larger struct needs the serde path
+//! (`from_str`, `to_string`), which every `serde` attribute works through.
 //!
 //! A field typed `Decimal`, or by a path ending in `Decimal` that does not go
 //! through `blazingly_json` (`money::Decimal`, `types::Decimal`,
@@ -19,7 +39,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
@@ -37,7 +57,9 @@ const FIELD_SERDE: &[&str] = &[
     "skip",
     "skip_deserializing",
     "skip_serializing",
+    "skip_serializing_if",
 ];
+const CONTAINER_BLAZINGLY: &[&str] = &["deny_unknown_fields", "rename_all", "omit_none", "crate"];
 const FIELD_BLAZINGLY: &[&str] = &[
     "rename",
     "alias",
@@ -46,6 +68,7 @@ const FIELD_BLAZINGLY: &[&str] = &[
     "skip",
     "skip_deserializing",
     "skip_serializing",
+    "skip_serializing_if",
     "nested",
     "serde",
 ];
@@ -101,13 +124,14 @@ fn expand(input: DeriveInput) -> Result<TokenStream2> {
     let de_lifetime = lifetime.unwrap_or_else(|| Lifetime::new("'de", Span::call_site()));
     let extra_lifetime = extra_lifetime.then(|| quote!(<#de_lifetime>));
 
-    let decode = decode_object_fn(&fields, container.deny_unknown, &de_lifetime);
-    let recognize_str = recognize_fn(&fields, true, &de_lifetime, container.deny_unknown);
-    let recognize_slice = recognize_fn(&fields, false, &de_lifetime, container.deny_unknown);
-    let encode = encode_fn(&fields);
+    let krate = &container.krate;
+    let decode = decode_object_fn(krate, &fields, container.deny_unknown, &de_lifetime);
+    let recognize_str = recognize_fn(krate, &fields, true, &de_lifetime, container.deny_unknown);
+    let recognize_slice = recognize_fn(krate, &fields, false, &de_lifetime, container.deny_unknown);
+    let encode = encode_fn(krate, &fields, container.omit_none);
 
     Ok(quote! {
-        impl #extra_lifetime #impl_generics blazingly_json::JsonObject<#de_lifetime>
+        impl #extra_lifetime #impl_generics #krate::JsonObject<#de_lifetime>
             for #ident #ty_generics
             #where_clause
         {
@@ -235,10 +259,26 @@ fn json_encode_string(value: &str) -> String {
     out
 }
 
-#[derive(Default)]
 struct ContainerAttrs {
     deny_unknown: bool,
     rename_all: Option<RenameAll>,
+    /// Leave an `Option` field that is `None` out of the encoded object
+    /// instead of writing `null` (`#[blazingly(omit_none)]`).
+    omit_none: bool,
+    /// The path the generated code uses for this crate: `blazingly_json`
+    /// unless `#[blazingly(crate = "path")]` renames it.
+    krate: TokenStream2,
+}
+
+impl Default for ContainerAttrs {
+    fn default() -> Self {
+        Self {
+            deny_unknown: false,
+            rename_all: None,
+            omit_none: false,
+            krate: quote!(blazingly_json),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -250,6 +290,7 @@ struct FieldAttrs {
     skip: bool,
     skip_de: bool,
     skip_ser: bool,
+    skip_ser_if: Option<syn::Path>,
     nested: bool,
     serde: bool,
 }
@@ -264,6 +305,7 @@ struct ParsedField {
     default: TokenStream2,
     skip_de: bool,
     skip_ser: bool,
+    skip_ser_if: Option<syn::Path>,
     kind: FieldKind,
 }
 
@@ -283,6 +325,11 @@ enum FieldKind {
     /// `JsonObject` type, told apart by the type checker through
     /// `__private::DecimalOrObject`.
     BareDecimal,
+    /// A field typed `Complex<..>` by a path that does not go through
+    /// `blazingly_json`: the crate's `Complex`, `num_complex::Complex` (with
+    /// the `num-complex` feature) or a user's own `JsonObject` type, told
+    /// apart through the hidden `complex::ComplexOrObject`.
+    BareComplex,
 }
 
 fn parse_container_attrs(attrs: &[Attribute]) -> Result<ContainerAttrs> {
@@ -292,7 +339,7 @@ fn parse_container_attrs(attrs: &[Attribute]) -> Result<ContainerAttrs> {
             attr.parse_nested_meta(|meta| parse_container_meta(&mut out, &meta, CONTAINER_SERDE))?;
         } else if attr.path().is_ident("blazingly") {
             attr.parse_nested_meta(|meta| {
-                parse_container_meta(&mut out, &meta, &["deny_unknown_fields", "rename_all"])
+                parse_container_meta(&mut out, &meta, CONTAINER_BLAZINGLY)
             })?;
         }
     }
@@ -314,6 +361,15 @@ fn parse_container_meta(
     }
     if name == "deny_unknown_fields" {
         out.deny_unknown = true;
+        return Ok(());
+    }
+    if name == "omit_none" {
+        out.omit_none = true;
+        return Ok(());
+    }
+    if name == "crate" {
+        let path = meta.value()?.parse::<LitStr>()?.parse::<syn::Path>()?;
+        out.krate = quote!(#path);
         return Ok(());
     }
     if name == "rename_all" {
@@ -365,6 +421,7 @@ fn parsed_field(field: &syn::Field, rename_all: Option<RenameAll>) -> Result<Par
         default,
         skip_de,
         skip_ser: attrs.skip || attrs.skip_ser,
+        skip_ser_if: attrs.skip_ser_if,
         kind,
     })
 }
@@ -411,6 +468,10 @@ fn parse_field_meta(
         "skip" => out.skip = true,
         "skip_deserializing" => out.skip_de = true,
         "skip_serializing" => out.skip_ser = true,
+        "skip_serializing_if" => {
+            let lit = meta.value()?.parse::<LitStr>()?;
+            out.skip_ser_if = Some(lit.parse::<syn::Path>()?);
+        }
         "nested" => out.nested = true,
         "serde" => out.serde = true,
         _ => {}
@@ -508,6 +569,16 @@ fn classify(ty: &Type, nested: bool, serde: bool) -> Result<FieldKind> {
                 FieldKind::BareDecimal
             }
         }
+        // The same for `Complex` and its aliases: the crate's type,
+        // `num_complex::Complex` (and its `Complex32`/`Complex64`), or the
+        // user's own `JsonObject` type of that name.
+        "Complex" | "Complex32" | "Complex64" => {
+            if path_through_crate(&path.path) {
+                FieldKind::Deserialize
+            } else {
+                FieldKind::BareComplex
+            }
+        }
         _ => FieldKind::Object,
     })
 }
@@ -531,10 +602,12 @@ fn exact_capable(field: &ParsedField) -> bool {
             | FieldKind::CowStr
             | FieldKind::Object
             | FieldKind::BareDecimal
+            | FieldKind::BareComplex
     )
 }
 
 fn decode_object_fn(
+    krate: &TokenStream2,
     fields: &[ParsedField],
     deny_unknown: bool,
     de_lifetime: &Lifetime,
@@ -555,13 +628,13 @@ fn decode_object_fn(
             continue;
         }
         bindings.push(quote! { let mut #var = None; });
-        let read = read_value(field);
+        let read = read_value(krate, field);
         let bit = 1_u64 << index;
         arms.push(quote! {
             #(#names)|* => {
                 const BIT: u64 = #bit;
                 if seen & BIT != 0 {
-                    return Err(blazingly_json::duplicate_field(#key));
+                    return Err(#krate::duplicate_field(#key));
                 }
                 seen |= BIT;
                 #var = Some(#read);
@@ -572,21 +645,21 @@ fn decode_object_fn(
             construct.push(quote! { #ident: #var.unwrap_or_else(|| #default) });
         } else {
             construct.push(quote! {
-                #ident: #var.ok_or_else(|| blazingly_json::missing_field(#key))?
+                #ident: #var.ok_or_else(|| #krate::missing_field(#key))?
             });
         }
     }
 
     let unknown = if deny_unknown {
-        quote! { other => return Err(blazingly_json::unknown_field(other)), }
+        quote! { other => return Err(#krate::unknown_field(other)), }
     } else {
         quote! { _ => field.skip()?, }
     };
 
     quote! {
         fn decode_object(
-            object: &mut blazingly_json::Object<'_, #de_lifetime>,
-        ) -> blazingly_json::Result<Self> {
+            object: &mut #krate::Object<'_, #de_lifetime>,
+        ) -> #krate::Result<Self> {
             let mut seen = 0_u64;
             #(#bindings)*
             while let Some(field) = object.next_field()? {
@@ -600,27 +673,27 @@ fn decode_object_fn(
     }
 }
 
-fn read_required(field: &ParsedField) -> TokenStream2 {
+fn read_required(krate: &TokenStream2, field: &ParsedField) -> TokenStream2 {
     match field.kind {
         FieldKind::Bool => quote!(field.boolean()),
         FieldKind::U64 => quote!(field.unsigned()),
         FieldKind::I64 => quote!(field.signed()),
         FieldKind::Str => quote! {
             match field.string()? {
-                blazingly_json::__private::Cow::Borrowed(value) => ::core::result::Result::Ok(value),
-                blazingly_json::__private::Cow::Owned(_) => {
-                    ::core::result::Result::Err(blazingly_json::expected_borrowed_string())
+                #krate::__private::Cow::Borrowed(value) => ::core::result::Result::Ok(value),
+                #krate::__private::Cow::Owned(_) => {
+                    ::core::result::Result::Err(#krate::expected_borrowed_string())
                 }
             }
         },
         FieldKind::String => quote!(field
             .string()
-            .map(blazingly_json::__private::Cow::into_owned)),
+            .map(#krate::__private::Cow::into_owned)),
         FieldKind::CowStr => quote!(field.string()),
         FieldKind::RawJson => quote!(field.raw()),
         FieldKind::Object => {
             let ty = inner_type(field);
-            quote!(field.object(<#ty as blazingly_json::JsonObject>::decode_object))
+            quote!(field.object(<#ty as #krate::JsonObject>::decode_object))
         }
         FieldKind::Deserialize => {
             let ty = inner_type(field);
@@ -628,13 +701,17 @@ fn read_required(field: &ParsedField) -> TokenStream2 {
         }
         FieldKind::BareDecimal => {
             let ty = inner_type(field);
-            quote!(<#ty as blazingly_json::__private::DecimalOrObject>::read_field(field))
+            quote!(<#ty as #krate::__private::DecimalOrObject>::read_field(field))
+        }
+        FieldKind::BareComplex => {
+            let ty = inner_type(field);
+            quote!(<#ty as #krate::complex::ComplexOrObject>::read_field(field))
         }
     }
 }
 
-fn read_value(field: &ParsedField) -> TokenStream2 {
-    let inner = read_required(field);
+fn read_value(krate: &TokenStream2, field: &ParsedField) -> TokenStream2 {
+    let inner = read_required(krate, field);
     if field.optional {
         quote!(field.optional(|field| #inner)?)
     } else {
@@ -647,32 +724,44 @@ fn inner_type(field: &ParsedField) -> TokenStream2 {
     quote!(#inner)
 }
 
-fn recognize_extract(field: &ParsedField, string_scanner: bool) -> TokenStream2 {
+fn recognize_extract(
+    krate: &TokenStream2,
+    field: &ParsedField,
+    string_scanner: bool,
+) -> TokenStream2 {
     match field.kind {
         FieldKind::Bool => quote!(scanner.boolean()?),
         FieldKind::U64 => quote!(scanner.unsigned()?),
         FieldKind::I64 => quote!(scanner.signed()?),
         FieldKind::Str => quote!(scanner.plain_string()?),
-        FieldKind::String => quote!(blazingly_json::__private::ToOwned::to_owned(
+        FieldKind::String => quote!(#krate::__private::ToOwned::to_owned(
             scanner.plain_string()?
         )),
-        FieldKind::CowStr => quote!(blazingly_json::__private::Cow::Borrowed(
+        FieldKind::CowStr => quote!(#krate::__private::Cow::Borrowed(
             scanner.plain_string()?
         )),
         FieldKind::Object => {
             let ty = inner_type(field);
             if string_scanner {
-                quote!(<#ty as blazingly_json::JsonObject>::recognize_value_str(scanner)?)
+                quote!(<#ty as #krate::JsonObject>::recognize_value_str(scanner)?)
             } else {
-                quote!(<#ty as blazingly_json::JsonObject>::recognize_value_slice(scanner)?)
+                quote!(<#ty as #krate::JsonObject>::recognize_value_slice(scanner)?)
             }
         }
         FieldKind::BareDecimal => {
             let ty = inner_type(field);
             if string_scanner {
-                quote!(<#ty as blazingly_json::__private::DecimalOrObject>::scan_str(scanner)?)
+                quote!(<#ty as #krate::__private::DecimalOrObject>::scan_str(scanner)?)
             } else {
-                quote!(<#ty as blazingly_json::__private::DecimalOrObject>::scan_slice(scanner)?)
+                quote!(<#ty as #krate::__private::DecimalOrObject>::scan_slice(scanner)?)
+            }
+        }
+        FieldKind::BareComplex => {
+            let ty = inner_type(field);
+            if string_scanner {
+                quote!(<#ty as #krate::complex::ComplexOrObject>::scan_str(scanner)?)
+            } else {
+                quote!(<#ty as #krate::complex::ComplexOrObject>::scan_slice(scanner)?)
             }
         }
         FieldKind::RawJson | FieldKind::Deserialize => quote!({
@@ -682,6 +771,7 @@ fn recognize_extract(field: &ParsedField, string_scanner: bool) -> TokenStream2 
 }
 
 fn recognize_fn(
+    krate: &TokenStream2,
     fields: &[ParsedField],
     string_scanner: bool,
     de_lifetime: &Lifetime,
@@ -693,9 +783,9 @@ fn recognize_fn(
         format_ident!("recognize_value_slice")
     };
     let scanner_ty = if string_scanner {
-        quote!(blazingly_json::CanonicalScanner<#de_lifetime>)
+        quote!(#krate::CanonicalScanner<#de_lifetime>)
     } else {
-        quote!(blazingly_json::CanonicalBytesScanner<#de_lifetime>)
+        quote!(#krate::CanonicalBytesScanner<#de_lifetime>)
     };
 
     let required_ok = fields
@@ -712,8 +802,8 @@ fn recognize_fn(
         };
     }
 
-    let compact = recognize_try(fields, string_scanner, deny_unknown, false);
-    let spaced = recognize_try(fields, string_scanner, deny_unknown, true);
+    let compact = recognize_try(krate, fields, string_scanner, deny_unknown, false);
+    let spaced = recognize_try(krate, fields, string_scanner, deny_unknown, true);
 
     quote! {
         #[allow(clippy::inline_always)]
@@ -729,6 +819,7 @@ fn recognize_fn(
 }
 
 fn recognize_try(
+    krate: &TokenStream2,
     fields: &[ParsedField],
     string_scanner: bool,
     deny_unknown: bool,
@@ -742,7 +833,7 @@ fn recognize_try(
     } else {
         TokenStream2::new()
     };
-    let mut key_payloads = HashSet::new();
+    let mut key_payloads = BTreeSet::new();
     for field in fields {
         key_payloads.insert(field.key_json.len().saturating_sub(2));
         for alias in &field.aliases {
@@ -758,12 +849,19 @@ fn recognize_try(
     let exact_guards = fields
         .iter()
         .filter(|field| {
-            !field.skip_de && !field.optional && matches!(field.kind, FieldKind::BareDecimal)
+            !field.skip_de
+                && !field.optional
+                && matches!(field.kind, FieldKind::BareDecimal | FieldKind::BareComplex)
         })
         .map(|field| {
             let ty = inner_type(field);
+            let bridge = if matches!(field.kind, FieldKind::BareComplex) {
+                quote!(complex::ComplexOrObject)
+            } else {
+                quote!(__private::DecimalOrObject)
+            };
             quote! {
-                if !<#ty as blazingly_json::__private::DecimalOrObject>::EXACT {
+                if !<#ty as #krate::#bridge>::EXACT {
                     return None;
                 }
             }
@@ -782,7 +880,7 @@ fn recognize_try(
         let key_json = &field.key_json;
         let fused_key = format!("{key_json}:");
         let fused_comma_key = format!(",{key_json}:");
-        let extract = recognize_extract(field, string_scanner);
+        let extract = recognize_extract(krate, field, string_scanner);
 
         if field.optional {
             let default = &field.default;
@@ -931,7 +1029,7 @@ fn recognize_try(
     }
 }
 
-fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
+fn encode_fn(krate: &TokenStream2, fields: &[ParsedField], omit_none: bool) -> TokenStream2 {
     let mut stmts = Vec::new();
     for field in fields.iter().filter(|field| !field.skip_ser) {
         let ident = &field.ident;
@@ -944,28 +1042,40 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
                 writer.extend_from_slice(value.get().as_bytes());
             },
             (false, FieldKind::Object) => quote! {
-                blazingly_json::JsonObject::encode_to(&self.#ident, writer)?;
+                #krate::JsonObject::encode_to(&self.#ident, writer)?;
             },
             (true, FieldKind::Object) => quote! {
-                blazingly_json::JsonObject::encode_to(value, writer)?;
+                #krate::JsonObject::encode_to(value, writer)?;
             },
             (false, FieldKind::BareDecimal) => {
                 let ty = inner_type(field);
                 quote! {
-                    <#ty as blazingly_json::__private::DecimalOrObject>::write_value(&self.#ident, writer)?;
+                    <#ty as #krate::__private::DecimalOrObject>::write_value(&self.#ident, writer)?;
                 }
             }
             (true, FieldKind::BareDecimal) => {
                 let ty = inner_type(field);
                 quote! {
-                    <#ty as blazingly_json::__private::DecimalOrObject>::write_value(value, writer)?;
+                    <#ty as #krate::__private::DecimalOrObject>::write_value(value, writer)?;
+                }
+            }
+            (false, FieldKind::BareComplex) => {
+                let ty = inner_type(field);
+                quote! {
+                    <#ty as #krate::complex::ComplexOrObject>::write_value(&self.#ident, writer)?;
+                }
+            }
+            (true, FieldKind::BareComplex) => {
+                let ty = inner_type(field);
+                quote! {
+                    <#ty as #krate::complex::ComplexOrObject>::write_value(value, writer)?;
                 }
             }
             (false, _) => quote! {
-                blazingly_json::to_writer(&mut *writer, &self.#ident)?;
+                #krate::to_writer(&mut *writer, &self.#ident)?;
             },
             (true, _) => quote! {
-                blazingly_json::to_writer(&mut *writer, value)?;
+                #krate::to_writer(&mut *writer, value)?;
             },
         };
         let header = quote! {
@@ -976,8 +1086,16 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
             writer.extend_from_slice(#key_json.as_bytes());
             writer.push(b':');
         };
-        if field.optional {
-            stmts.push(quote! {
+        // serde writes a `None` as `null`; `omit_none` leaves it out instead.
+        let stmt = if field.optional && omit_none {
+            quote! {
+                if let Some(ref value) = self.#ident {
+                    #header
+                    #write_value
+                }
+            }
+        } else if field.optional {
+            quote! {
                 if let Some(ref value) = self.#ident {
                     #header
                     #write_value
@@ -985,22 +1103,112 @@ fn encode_fn(fields: &[ParsedField]) -> TokenStream2 {
                     #header
                     writer.extend_from_slice(b"null");
                 }
-            });
+            }
         } else {
-            stmts.push(quote! {
+            quote! {
                 #header
                 #write_value
-            });
-        }
+            }
+        };
+        // `skip_serializing_if` is called with a reference to the field, like
+        // serde does, and the member (key and comma included) is left out when
+        // it returns true.
+        stmts.push(match &field.skip_ser_if {
+            Some(path) => quote! {
+                if !#path(&self.#ident) {
+                    #stmt
+                }
+            },
+            None => stmt,
+        });
     }
 
     quote! {
-        fn encode_to(&self, writer: &mut blazingly_json::__private::Vec<u8>) -> blazingly_json::Result<()> {
+        fn encode_to(&self, writer: &mut #krate::__private::Vec<u8>) -> #krate::Result<()> {
             writer.push(b'{');
             let mut first = true;
             #(#stmts)*
             writer.push(b'}');
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand;
+
+    fn run(source: &str) -> Result<String, String> {
+        let input: syn::DeriveInput = syn::parse_str(source).unwrap();
+        expand(input)
+            .map(|tokens| tokens.to_string())
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn the_default_crate_path_is_blazingly_json() {
+        let out = run("struct A { id: u64, n: Option<String>, #[blazingly(nested)] o: Option<B> }")
+            .unwrap();
+        assert!(
+            out.contains("blazingly_json :: JsonObject < 'de > for A"),
+            "{out}"
+        );
+        assert!(out.contains("blazingly_json :: to_writer"), "{out}");
+        assert!(!out.contains(":: blazingly_json"), "{out}");
+    }
+
+    #[test]
+    fn a_renamed_crate_path_replaces_every_use_of_the_default() {
+        let out = run(
+            r#"#[blazingly(crate = "bj")] struct A<'a> { id: u64, s: &'a str, c: Cow<'a, str>,
+               r: RawJson<'a>, v: Vec<u8>, n: Option<String>, d: Decimal, #[blazingly(nested)] o: B }"#,
+        )
+        .unwrap();
+        assert!(out.contains("bj :: JsonObject < 'a > for A"), "{out}");
+        assert!(!out.contains("blazingly_json"), "{out}");
+        let out = run(r#"#[blazingly(crate = "::my::bj")] struct A { id: u64 }"#).unwrap();
+        assert!(out.contains(":: my :: bj :: JsonObject"), "{out}");
+        assert!(!out.contains("blazingly_json"), "{out}");
+    }
+
+    #[test]
+    fn skip_serializing_if_calls_the_path_with_a_reference() {
+        for attr in ["serde", "blazingly"] {
+            let out = run(&format!(
+                r#"struct A {{ #[{attr}(skip_serializing_if = "Option::is_none")] id: Option<u64> }}"#
+            ))
+            .unwrap();
+            assert!(out.contains("Option :: is_none (& self . id)"), "{out}");
+        }
+    }
+
+    #[test]
+    fn omit_none_leaves_a_none_out() {
+        let with = run(r#"#[blazingly(omit_none)] struct A { id: Option<u64> }"#).unwrap();
+        let without = run(r#"struct A { id: Option<u64> }"#).unwrap();
+        assert!(without.contains(r#"b"null""#), "{without}");
+        assert!(!with.contains(r#"b"null""#), "{with}");
+    }
+
+    #[test]
+    fn misuse_is_a_compile_error() {
+        for source in [
+            // `crate` and `omit_none` are container attributes of `blazingly` only.
+            r#"#[serde(crate = "bj")] struct A { id: u64 }"#,
+            r#"#[serde(omit_none)] struct A { id: u64 }"#,
+            r#"struct A { #[blazingly(omit_none)] id: Option<u64> }"#,
+            r#"struct A { #[blazingly(crate = "bj")] id: u64 }"#,
+            // The value must be a string holding a path.
+            r#"#[blazingly(crate = 5)] struct A { id: u64 }"#,
+            r#"#[blazingly(crate)] struct A { id: u64 }"#,
+            r#"#[blazingly(crate = "not a path")] struct A { id: u64 }"#,
+            r#"struct A { #[serde(skip_serializing_if = 5)] id: u64 }"#,
+            r#"struct A { #[serde(skip_serializing_if)] id: u64 }"#,
+            r#"struct A { #[serde(skip_serializing_if = "a b")] id: u64 }"#,
+            // Still unsupported.
+            r#"struct A { #[serde(serialize_with = "f")] id: u64 }"#,
+        ] {
+            assert!(run(source).is_err(), "{source}");
         }
     }
 }

@@ -8,7 +8,7 @@ use serde::ser::{
 };
 use serde::Serialize;
 
-use crate::io::Write;
+use crate::io::{SliceWriter, Write};
 use crate::prelude::*;
 
 /// The escape for every byte a JSON string cannot carry literally, indexed by
@@ -31,18 +31,31 @@ fn escape_for(byte: u8) -> &'static str {
     }
 }
 
-/// Destination of the serializer's output.
+/// Keeps [`Output`] and [`Formatter`] closed: this crate's own writers and
+/// formatters are the only implementations, so a fast path that trusts
+/// `Formatter::COMPACT` cannot be fooled by outside code, and later changes
+/// to either trait are not breaking.
+pub(crate) mod sealed {
+    pub trait Sealed {}
+}
+
+/// Destination of the serializer's output: every [`io::Write`](crate::io::Write).
 ///
 /// The serializer only emits whole `str` pieces (punctuation, escapes, number
 /// text and slices of the input strings cut at ASCII bytes), so a `String`
-/// sink can take them as they are. Every [`crate::io::Write`] is an output.
-#[doc(hidden)]
-pub trait Output {
+/// sink can take them as they are.
+///
+/// This trait is sealed: it is implemented for every `io::Write` (and for this
+/// crate's in-memory sinks) and cannot be implemented elsewhere. It only
+/// appears in the bounds of [`Serializer`]; implement `io::Write` for your
+/// sink instead.
+pub trait Output: sealed::Sealed {
     /// Appends `text` to the output.
     ///
     /// # Errors
     ///
     /// Returns the writer's error.
+    #[doc(hidden)]
     fn write_str(&mut self, text: &str) -> crate::io::Result<()>;
 
     /// Appends `text` between double quotes. `text` needs no escaping.
@@ -50,6 +63,7 @@ pub trait Output {
     /// # Errors
     ///
     /// Returns the writer's error.
+    #[doc(hidden)]
     #[inline]
     fn write_quoted(&mut self, text: &str) -> crate::io::Result<()> {
         self.write_str("\"")?;
@@ -58,6 +72,8 @@ pub trait Output {
     }
 }
 
+impl<W: Write + ?Sized> sealed::Sealed for W {}
+
 impl<W: Write + ?Sized> Output for W {
     #[inline]
     fn write_str(&mut self, text: &str) -> crate::io::Result<()> {
@@ -65,18 +81,31 @@ impl<W: Write + ?Sized> Output for W {
     }
 }
 
-#[doc(hidden)]
-pub trait Formatter {
+/// How a [`Serializer`] lays out its output: [`CompactFormatter`] (no
+/// whitespace) or [`PrettyFormatter`] (one element per line, indented).
+///
+/// This trait is sealed and has no methods to call. Its two implementations
+/// keep the serializer's fast paths (which rely on the compact layout being
+/// exactly `,"key":value`) correct; a layout of your own would have to be
+/// added to this crate.
+pub trait Formatter: sealed::Sealed {
     /// True when `indent` writes nothing and `write_colon` writes `:`.
+    #[doc(hidden)]
     const COMPACT: bool = false;
 
+    #[doc(hidden)]
     fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> crate::io::Result<()>;
+    #[doc(hidden)]
     fn write_colon<W: Output>(&mut self, writer: &mut W) -> crate::io::Result<()>;
 }
 
-#[doc(hidden)]
-#[derive(Default)]
+/// Writes JSON with no whitespace at all: `{"a":[1,2]}`. This is the layout of
+/// [`to_vec`], [`to_string`] and [`to_writer`], and the default of
+/// [`Serializer`].
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CompactFormatter;
+
+impl sealed::Sealed for CompactFormatter {}
 
 impl Formatter for CompactFormatter {
     const COMPACT: bool = true;
@@ -92,16 +121,173 @@ impl Formatter for CompactFormatter {
     }
 }
 
-#[doc(hidden)]
-#[derive(Default)]
-pub struct PrettyFormatter;
+/// Writes JSON one element per line, nested one level deeper per indent, and
+/// `": "` after a key. Output is byte-identical to `serde_json`'s
+/// `PrettyFormatter`: two spaces by default, empty arrays and objects as `[]`
+/// and `{}`, no trailing newline.
+///
+/// ```
+/// use blazingly_json::ser::{PrettyFormatter, Serializer};
+/// use serde::Serialize;
+///
+/// let mut out = Vec::new();
+/// let formatter = PrettyFormatter::with_indent(b"\t");
+/// let mut serializer = Serializer::with_formatter(&mut out, formatter);
+/// blazingly_json::json!({"a": [1, 2]}).serialize(&mut serializer).unwrap();
+/// assert_eq!(out, b"{\n\t\"a\": [\n\t\t1,\n\t\t2\n\t]\n}");
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct PrettyFormatter<'a> {
+    indent: &'a str,
+    /// `b' '` or `b'\t'` when `indent` is a run of that one byte, else 0: such
+    /// an indent is written as one slice of a table, newline included.
+    fill: u8,
+}
 
-impl Formatter for PrettyFormatter {
+/// A newline and 64 spaces, or tabs: the longest line start written in one go.
+const NEWLINE_SPACES: &str = concat!(
+    "\n", "        ", "        ", "        ", "        ", "        ", "        ", "        ",
+    "        "
+);
+const NEWLINE_TABS: &str = concat!(
+    "\n",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t",
+    "\t\t\t\t\t\t\t\t"
+);
+
+/// The byte `indent` repeats, when it is only spaces or only tabs.
+const fn fill_of(indent: &str) -> u8 {
+    let bytes = indent.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let first = bytes[0];
+    if first != b' ' && first != b'\t' {
+        return 0;
+    }
+    let mut index = 1;
+    while index < bytes.len() {
+        if bytes[index] != first {
+            return 0;
+        }
+        index += 1;
+    }
+    first
+}
+
+impl PrettyFormatter<'_> {
+    /// Two spaces per level, like `serde_json::to_string_pretty`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            indent: "  ",
+            fill: b' ',
+        }
+    }
+}
+
+impl<'a> PrettyFormatter<'a> {
+    /// A layout that indents each level with `indent`, for example `b"\t"` or
+    /// `b"    "`. Same signature as `serde_json`'s.
+    ///
+    /// `indent` should be JSON whitespace; nothing checks that, as in
+    /// `serde_json`, and other text makes the output invalid JSON.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `indent` is not valid UTF-8: the serializer's sinks (a
+    /// `String` among them) take only text. [`Self::with_indent_str`] cannot
+    /// fail. In a `const` item the panic is a compile-time error.
+    #[must_use]
+    pub const fn with_indent(indent: &'a [u8]) -> Self {
+        match core::str::from_utf8(indent) {
+            Ok(indent) => Self::with_indent_str(indent),
+            Err(_) => panic!("PrettyFormatter indent is not valid UTF-8"),
+        }
+    }
+
+    /// Like [`Self::with_indent`], from text: it cannot fail.
+    #[must_use]
+    pub const fn with_indent_str(indent: &'a str) -> Self {
+        Self {
+            indent,
+            fill: fill_of(indent),
+        }
+    }
+}
+
+impl Default for PrettyFormatter<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl sealed::Sealed for PrettyFormatter<'_> {}
+
+/// The default pretty layout as a zero-sized type: what `to_vec_pretty` and
+/// the other free functions use, so that their code is as it was before the
+/// indent could be chosen (a layout held in a field is read on every line).
+#[derive(Clone, Copy)]
+struct TwoSpaces;
+
+impl sealed::Sealed for TwoSpaces {}
+
+impl Formatter for TwoSpaces {
     #[inline]
     fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> crate::io::Result<()> {
         writer.write_str("\n")?;
         for _ in 0..depth {
             writer.write_str("  ")?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn write_colon<W: Output>(&mut self, writer: &mut W) -> crate::io::Result<()> {
+        writer.write_str(": ")
+    }
+}
+
+impl Formatter for PrettyFormatter<'_> {
+    #[inline]
+    fn indent<W: Output>(&mut self, writer: &mut W, depth: usize) -> crate::io::Result<()> {
+        // The default indent keeps the constant 2-byte writes the compiler
+        // turns into plain stores; a variable-length copy is slower for the
+        // shallow nesting that is typical.
+        if self.fill == b' ' && self.indent.len() == 2 {
+            writer.write_str("\n")?;
+            for _ in 0..depth {
+                writer.write_str("  ")?;
+            }
+            return Ok(());
+        }
+        let table = match self.fill {
+            b' ' => NEWLINE_SPACES,
+            b'\t' => NEWLINE_TABS,
+            _ => {
+                writer.write_str("\n")?;
+                for _ in 0..depth {
+                    writer.write_str(self.indent)?;
+                }
+                return Ok(());
+            }
+        };
+        // The newline and the whole indent in one write; deeper than the
+        // table, the rest in further writes.
+        let mut left = depth.saturating_mul(self.indent.len());
+        let first = left.min(table.len() - 1);
+        writer.write_str(&table[..=first])?;
+        left -= first;
+        while left > 0 {
+            let part = left.min(table.len() - 1);
+            writer.write_str(&table[1..=part])?;
+            left -= part;
         }
         Ok(())
     }
@@ -142,6 +328,8 @@ impl StringWriter {
 
 // `VecWriter` and `StringWriter` do not implement `io::Write`, so these impls
 // do not overlap the blanket one.
+impl sealed::Sealed for VecWriter {}
+
 impl Output for VecWriter {
     #[inline]
     fn write_str(&mut self, text: &str) -> crate::io::Result<()> {
@@ -158,6 +346,8 @@ impl Output for VecWriter {
         Ok(())
     }
 }
+
+impl sealed::Sealed for StringWriter {}
 
 impl Output for StringWriter {
     #[inline]
@@ -177,6 +367,21 @@ impl Output for StringWriter {
 }
 
 /// Streaming JSON serializer.
+///
+/// It writes into any [`io::Write`](crate::io::Write) with a layout chosen by
+/// its [`Formatter`]: [`Serializer::new`] is compact, [`Serializer::pretty`]
+/// is indented, and [`Serializer::with_formatter`] takes a
+/// [`PrettyFormatter`] with a custom indent. Serialize through a mutable
+/// reference, as with `serde_json`:
+///
+/// ```
+/// use blazingly_json::ser::Serializer;
+/// use serde::Serialize;
+///
+/// let mut serializer = Serializer::pretty(Vec::new());
+/// [1, 2].serialize(&mut serializer).unwrap();
+/// assert_eq!(serializer.into_inner(), b"[\n  1,\n  2\n]");
+/// ```
 pub struct Serializer<W, F = CompactFormatter> {
     writer: W,
     formatter: F,
@@ -184,6 +389,7 @@ pub struct Serializer<W, F = CompactFormatter> {
 }
 
 impl<W> Serializer<W, CompactFormatter> {
+    /// A compact serializer: no whitespace between tokens.
     #[must_use]
     pub const fn new(writer: W) -> Self {
         Self {
@@ -194,22 +400,56 @@ impl<W> Serializer<W, CompactFormatter> {
     }
 }
 
-impl<W> Serializer<W, PrettyFormatter> {
+impl<W> Serializer<W, PrettyFormatter<'static>> {
+    /// A pretty serializer with two spaces per level, like
+    /// [`to_writer_pretty`]. Use [`Serializer::with_formatter`] for another
+    /// indent.
     #[must_use]
     pub const fn pretty(writer: W) -> Self {
+        Self::with_formatter(writer, PrettyFormatter::new())
+    }
+}
+
+impl<W, F: Formatter> Serializer<W, F> {
+    /// A serializer with the given layout.
+    ///
+    /// ```
+    /// use blazingly_json::ser::{PrettyFormatter, Serializer};
+    /// use serde::Serialize;
+    ///
+    /// let formatter = PrettyFormatter::with_indent(b"    ");
+    /// let mut serializer = Serializer::with_formatter(Vec::new(), formatter);
+    /// [[1]].serialize(&mut serializer).unwrap();
+    /// assert_eq!(serializer.into_inner(), b"[\n    [\n        1\n    ]\n]");
+    /// ```
+    #[must_use]
+    pub const fn with_formatter(writer: W, formatter: F) -> Self {
         Self {
             writer,
-            formatter: PrettyFormatter,
+            formatter,
             depth: 0,
         }
+    }
+
+    /// The writer, for reading what it holds.
+    #[must_use]
+    pub const fn get_ref(&self) -> &W {
+        &self.writer
+    }
+
+    /// The writer, mutably. Writing to it between values is possible but the
+    /// result is only JSON when what is written keeps the document valid.
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.writer
+    }
+
+    /// Gives back the writer.
+    pub fn into_inner(self) -> W {
+        self.writer
     }
 }
 
 impl<W: Output, F: Formatter> Serializer<W, F> {
-    pub fn into_inner(self) -> W {
-        self.writer
-    }
-
     #[inline]
     fn write(&mut self, text: &str) -> Result<()> {
         self.writer.write_str(text).map_err(Error::from)
@@ -336,13 +576,17 @@ pub fn to_string<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     Ok(serializer.into_inner().text)
 }
 
-/// Serializes a value into a pretty-printed byte vector.
+/// Serializes a value into a pretty-printed byte vector: two spaces per level,
+/// byte-identical to `serde_json::to_vec_pretty`.
 ///
 /// # Errors
 ///
 /// Returns an error when `value` cannot be represented as supported JSON.
 pub fn to_vec_pretty<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
-    let mut serializer = Serializer::pretty(VecWriter::with_capacity(initial_capacity(value, 256)));
+    let mut serializer = Serializer::with_formatter(
+        VecWriter::with_capacity(initial_capacity(value, 256)),
+        TwoSpaces,
+    );
     value.serialize(&mut serializer)?;
     Ok(serializer.into_inner().bytes)
 }
@@ -353,8 +597,10 @@ pub fn to_vec_pretty<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 ///
 /// Returns an error when `value` cannot be represented as supported JSON.
 pub fn to_string_pretty<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    let mut serializer =
-        Serializer::pretty(StringWriter::with_capacity(initial_capacity(value, 256)));
+    let mut serializer = Serializer::with_formatter(
+        StringWriter::with_capacity(initial_capacity(value, 256)),
+        TwoSpaces,
+    );
     value.serialize(&mut serializer)?;
     Ok(serializer.into_inner().text)
 }
@@ -369,6 +615,75 @@ pub fn to_writer<W: Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Resul
     value.serialize(&mut Serializer::new(writer))
 }
 
+/// Serializes a value into an output writer, pretty-printed: the layout of
+/// [`to_string_pretty`], streamed. The output is byte-identical to
+/// `serde_json::to_writer_pretty`.
+///
+/// ```
+/// let mut out = Vec::new();
+/// blazingly_json::to_writer_pretty(&mut out, &blazingly_json::json!({"a": [1]})).unwrap();
+/// assert_eq!(out, b"{\n  \"a\": [\n    1\n  ]\n}");
+/// ```
+///
+/// # Errors
+///
+/// Returns a serialization error or an error from the output writer.
+pub fn to_writer_pretty<W: Write, T: Serialize + ?Sized>(writer: W, value: &T) -> Result<()> {
+    value.serialize(&mut Serializer::with_formatter(writer, TwoSpaces))
+}
+
+/// Serializes a value as compact JSON into `buf` and returns the number of
+/// bytes written: `&buf[..n]` is the document.
+///
+/// It never allocates for the output and works without `std`, which makes it
+/// the way to serialize on a device with a fixed buffer. The bytes are the same
+/// as [`to_vec`]'s. Serializing may still allocate for a value that goes
+/// through `Serializer::collect_str` (types that serialize through `Display`,
+/// such as `std::net::IpAddr`), and an error is boxed.
+///
+/// A buffer that is too small is an [`io`](crate::io) error whose
+/// [`Error::io_error_kind`] is [`ErrorKind::WriteZero`](crate::io::ErrorKind);
+/// the buffer then holds a prefix of the document and the length is not
+/// reported. Size it with [`to_vec`] on a test input, or write to an
+/// [`io::SliceWriter`](crate::io::SliceWriter) to see how far it got.
+///
+/// ```
+/// let mut buf = [0_u8; 32];
+/// let len = blazingly_json::to_slice(&[1, 2, 3], &mut buf).unwrap();
+/// assert_eq!(&buf[..len], b"[1,2,3]");
+///
+/// let mut small = [0_u8; 4];
+/// let error = blazingly_json::to_slice(&[1, 2, 3], &mut small).unwrap_err();
+/// assert!(error.is_io());
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when `value` cannot be represented as supported JSON or
+/// when `buf` is too small.
+pub fn to_slice<T: Serialize + ?Sized>(value: &T, buf: &mut [u8]) -> Result<usize> {
+    let mut serializer = Serializer::new(SliceWriter::new(buf));
+    value.serialize(&mut serializer)?;
+    Ok(serializer.into_inner().len())
+}
+
+/// Like [`to_slice`], pretty-printed as [`to_string_pretty`] does.
+///
+/// ```
+/// let mut buf = [0_u8; 32];
+/// let len = blazingly_json::to_slice_pretty(&[1], &mut buf).unwrap();
+/// assert_eq!(&buf[..len], b"[\n  1\n]");
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when `value` cannot be represented as supported JSON or
+/// when `buf` is too small.
+pub fn to_slice_pretty<T: Serialize + ?Sized>(value: &T, buf: &mut [u8]) -> Result<usize> {
+    let mut serializer = Serializer::with_formatter(SliceWriter::new(buf), TwoSpaces);
+    value.serialize(&mut serializer)?;
+    Ok(serializer.into_inner().len())
+}
 /// Clears `buf` and writes compact JSON into it.
 ///
 /// On error the buffer is cleared again so a reused allocation never keeps a
@@ -663,6 +978,9 @@ enum Wrapper {
     Object,
 }
 
+/// The state of an array, object or struct a [Serializer] is in the middle of
+/// writing. It is the type behind serde's `SerializeSeq`, `SerializeMap` and
+/// `SerializeStruct` for this serializer and has no methods of its own.
 pub struct Compound<'a, W, F> {
     serializer: &'a mut Serializer<W, F>,
     kind: Kind,
@@ -1396,7 +1714,35 @@ pub fn to_value<T: Serialize>(value: T) -> Result<Value> {
     value.serialize(ValueSerializer)
 }
 
-struct ValueSerializer;
+/// A serde serializer whose output is a [`Value`], as
+/// `serde_json::value::Serializer`; [`to_value`] is `value.serialize(Serializer)`.
+///
+/// Named `blazingly_json::value::Serializer`. It builds the tree directly,
+/// with no JSON text in between, and keeps what [`to_value`] keeps: an integer
+/// of any size exactly, a `Decimal` as its string (as its number text with
+/// `arbitrary_precision`), and a `RawValue` as the value its text holds. A
+/// non-finite float becomes `null`, and a map key must serialize as a string,
+/// a `char`, an integer or a boolean.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::json;
+/// use blazingly_json::value::{Serializer, Value};
+/// use serde::Serialize;
+///
+/// #[derive(Serialize)]
+/// struct Point {
+///     x: i32,
+///     y: i32,
+/// }
+///
+/// let value: Value = Point { x: 1, y: 2 }.serialize(Serializer)?;
+/// assert_eq!(value, json!({"x": 1, "y": 2}));
+/// # Ok::<(), blazingly_json::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ValueSerializer;
 
 impl ser::Serializer for ValueSerializer {
     type Ok = Value;
@@ -1595,7 +1941,9 @@ enum ValueCompoundKind {
     Number(Option<Value>),
 }
 
-struct ValueCompound {
+/// The sequence, map and struct state of [`ValueSerializer`]; not nameable.
+#[doc(hidden)]
+pub struct ValueCompound {
     kind: ValueCompoundKind,
     pending_key: Option<String>,
     variant: Option<String>,

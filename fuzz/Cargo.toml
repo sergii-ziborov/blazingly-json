@@ -71,3 +71,10 @@ path = "fuzz_targets/array_stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "complex"
+path = "fuzz_targets/complex.rs"
+test = false
+doc = false
+bench = false

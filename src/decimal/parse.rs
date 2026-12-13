@@ -342,3 +342,16 @@ impl core::str::FromStr for Decimal {
         Self::from_json_number(text.as_bytes())
     }
 }
+
+/// The sign, digits and number of fraction digits of a number [`Plain::pack`]
+/// made, or `None` for a `u128` that it did not make: how a `Complex<f32>`
+/// part, which shares `Decimal`'s private newtype name, reads the number
+/// without its text.
+pub(crate) fn unpack_plain(packed: u128) -> Option<(bool, u64, u32)> {
+    let fraction = (packed >> 64) & 0x3f;
+    if packed & PACKED == 0 || packed & TAG_MASK != TAG || fraction > u128::from(MAX_SCALE) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some((packed >> 126 & 1 == 1, packed as u64, fraction as u32))
+}

@@ -56,6 +56,11 @@ jobs:
       - run: cargo test --locked --release --manifest-path ci/decimal-diff/Cargo.toml
         env:
           BJ_DIFF_CASES: "1000000"
+      # Complex against num-complex with serde_json, postcard and serde_test,
+      # and its division against the exact rational quotient.
+      - run: cargo test --locked --release --manifest-path ci/complex-diff/Cargo.toml
+        env:
+          BJ_DIFF_CASES: "1000000"
       - run: cargo clippy --locked --all-features --lib --tests -- -D warnings
       - run: cargo clippy --locked --all-features --examples -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,derive --lib --tests -- -D warnings
@@ -64,6 +69,7 @@ jobs:
       - run: cargo clippy --locked --no-default-features --features alloc,simdutf8 --lib --tests -- -D warnings
       - run: cargo clippy --locked --features float-table --lib --tests -- -D warnings
       - run: cargo clippy --locked --no-default-features --features alloc,float-table --lib --tests -- -D warnings
+      - run: cargo clippy --locked --no-default-features --features alloc,derive,num-complex --lib --tests -- -D warnings
       # Compact error messages: a cfg an application sets, so a separate build.
       - run: cargo test --locked --lib --test compact_errors
         env:
@@ -115,6 +121,7 @@ jobs:
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,simdutf8 --target riscv32imac-unknown-none-elf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,float-table --target thumbv7em-none-eabihf
       - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,float-table --target riscv32imac-unknown-none-elf
+      - run: cargo build --locked -p blazingly-json --lib --no-default-features --features alloc,derive,num-complex --target thumbv7em-none-eabihf
       - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc --target thumbv7em-none-eabihf -- -D warnings
       - run: cargo clippy --locked -p blazingly-json --lib --no-default-features --features alloc,arbitrary_precision --target thumbv7em-none-eabihf -- -D warnings
       # derive and json! expanded in a #![no_std] user crate that imports no alloc items.
@@ -162,6 +169,12 @@ jobs:
           # for Decimal (26 168 bytes before the type existed).
           BUDGET_newtype_riscv32imc: "26500"
           BUDGET_decimal_serde_riscv32imc: "33500"
+          # Complex probes: 55 054, 43 998, 40 364, 2 762, and 53 432 bytes.
+          BUDGET_complex_serde_riscv32imc: "55900"
+          BUDGET_complex_pair_riscv32imc: "44700"
+          BUDGET_complex_vec_riscv32imc: "41000"
+          BUDGET_complex_arith_riscv32imc: "2900"
+          BUDGET_complex_lenient_riscv32imc: "54300"
         run: |
           { echo '### Flash size of the probes (bytes, opt-level z, LTO)'; echo; ci/size-report.sh; } | tee -a "$GITHUB_STEP_SUMMARY"
   fuzz:
@@ -177,3 +190,4 @@ jobs:
       # The reader stream against the slice stream under random read sizes.
       - run: cargo fuzz run stream -- -max_total_time=60
       - run: cargo fuzz run array_stream -- -max_total_time=60
+      - run: cargo fuzz run complex -- -max_total_time=60

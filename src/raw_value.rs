@@ -212,7 +212,7 @@ impl Serialize for RawValue {
     }
 }
 
-struct RawKey;
+pub(crate) struct RawKey;
 
 impl<'de> Deserialize<'de> for RawKey {
     fn deserialize<D>(deserializer: D) -> core::result::Result<Self, D::Error>
@@ -245,7 +245,7 @@ impl<'de> Deserialize<'de> for RawKey {
     }
 }
 
-struct BorrowedRawSeed;
+pub(crate) struct BorrowedRawSeed;
 
 impl<'de> DeserializeSeed<'de> for BorrowedRawSeed {
     type Value = &'de RawValue;

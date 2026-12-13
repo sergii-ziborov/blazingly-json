@@ -93,6 +93,13 @@ impl<K: Ord + PartialEq, V: PartialEq> PartialEq for Map<K, V> {
 
 impl<K: Ord + Eq, V: Eq> Eq for Map<K, V> {}
 
+/// Hashes the entries in key order, so equal maps hash the same.
+impl<K: Ord + core::hash::Hash, V: core::hash::Hash> core::hash::Hash for Map<K, V> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.values.hash(state);
+    }
+}
+
 impl<K: Ord, V> Deref for Map<K, V> {
     type Target = BTreeMap<K, V>;
 

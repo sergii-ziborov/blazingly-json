@@ -81,16 +81,7 @@ impl<'de> de::Deserializer<'de> for Value {
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self {
-            Self::String(value) => {
-                let mut characters = value.chars();
-                let character = characters
-                    .next()
-                    .ok_or_else(|| Error::message("expected one character"))?;
-                if characters.next().is_some() {
-                    return Err(Error::message("expected one character"));
-                }
-                visitor.visit_char(character)
-            }
+            Self::String(value) => visitor.visit_char(one_character(&value)?),
             other => Err(type_error("string", &other)),
         }
     }
@@ -159,6 +150,12 @@ impl<'de> de::Deserializer<'de> for Value {
                 other => Err(type_error("a decimal number", &other)),
             };
         }
+        if name == crate::raw_value::RAW_VALUE_TOKEN {
+            return crate::value_ref::visit_raw_value(&self, visitor);
+        }
+        if name == crate::raw::RAW_JSON_TOKEN {
+            return Err(crate::value_ref::raw_json_from_value());
+        }
         visitor.visit_newtype_struct(self)
     }
 
@@ -175,11 +172,11 @@ impl<'de> de::Deserializer<'de> for Value {
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         length: usize,
         visitor: V,
     ) -> Result<V::Value> {
-        self.deserialize_tuple(length, visitor)
+        tuple_struct(self, name, length, visitor)
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
@@ -252,33 +249,45 @@ fn visit_object<'de, V: Visitor<'de>>(
     Ok(value)
 }
 
-fn integer<T: TryFrom<i64>>(value: &Value) -> Result<T> {
+/// The one character of a string read into a `char`.
+pub(crate) fn one_character(value: &str) -> Result<char> {
+    let mut characters = value.chars();
+    let character = characters
+        .next()
+        .ok_or_else(|| Error::message("expected one character"))?;
+    if characters.next().is_some() {
+        return Err(Error::message("expected one character"));
+    }
+    Ok(character)
+}
+
+pub(crate) fn integer<T: TryFrom<i64>>(value: &Value) -> Result<T> {
     let value = value
         .as_i64()
         .ok_or_else(|| type_error("signed integer", value))?;
     T::try_from(value).map_err(|_| Error::message("integer is out of range"))
 }
 
-fn signed_i128(value: &Value) -> Result<i128> {
+pub(crate) fn signed_i128(value: &Value) -> Result<i128> {
     value
         .as_i128()
         .ok_or_else(|| type_error("signed integer", value))
 }
 
-fn unsigned<T: TryFrom<u64>>(value: &Value) -> Result<T> {
+pub(crate) fn unsigned<T: TryFrom<u64>>(value: &Value) -> Result<T> {
     let value = value
         .as_u64()
         .ok_or_else(|| type_error("unsigned integer", value))?;
     T::try_from(value).map_err(|_| Error::message("integer is out of range"))
 }
 
-fn unsigned_u128(value: &Value) -> Result<u128> {
+pub(crate) fn unsigned_u128(value: &Value) -> Result<u128> {
     value
         .as_u128()
         .ok_or_else(|| type_error("unsigned integer", value))
 }
 
-fn float(value: &Value) -> Result<f64> {
+pub(crate) fn float(value: &Value) -> Result<f64> {
     match value {
         // Only a number kept as text (an integer outside the 64-bit range, or
         // with `arbitrary_precision` also a float) can be too large.
@@ -291,7 +300,7 @@ fn float(value: &Value) -> Result<f64> {
 
 /// Like the text parser: a number kept as text is rounded once, straight to
 /// `f32`, and a value outside the `f32` range is rejected, not infinity.
-fn float32(value: &Value) -> Result<f32> {
+pub(crate) fn float32(value: &Value) -> Result<f32> {
     if let Value::Number(number) = value {
         if let Some(text) = number.text() {
             return crate::float::parse_f32(text.as_bytes())
@@ -308,7 +317,7 @@ fn float32(value: &Value) -> Result<f32> {
         Err(Error::message("number is out of range"))
     }
 }
-fn type_error(expected: &str, value: &Value) -> Error {
+pub(crate) fn type_error(expected: &str, value: &Value) -> Error {
     let actual = match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -418,5 +427,21 @@ impl<'de> VariantAccess<'de> for ValueVariantAccess {
         visitor: V,
     ) -> Result<V::Value> {
         de::Deserializer::deserialize_struct(self.value, "", fields, visitor)
+    }
+}
+
+/// `deserialize_tuple_struct`: a `Complex` that names itself so
+/// (`complex::serde::ANY_TOKEN`) reads every shape it reads from text; any
+/// other name is a tuple. At the end of the file so that no line above moves.
+fn tuple_struct<'de, V: Visitor<'de>>(
+    value: Value,
+    name: &'static str,
+    length: usize,
+    visitor: V,
+) -> Result<V::Value> {
+    if crate::complex::serde::hook(name) == Some(true) {
+        de::Deserializer::deserialize_any(value, visitor)
+    } else {
+        de::Deserializer::deserialize_tuple(value, length, visitor)
     }
 }

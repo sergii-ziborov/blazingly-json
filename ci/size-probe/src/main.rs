@@ -183,9 +183,26 @@ fn run() {
     }
 }
 
+#[cfg(any(
+    feature = "complex_serde",
+    feature = "complex_pair",
+    feature = "complex_vec",
+    feature = "complex_arith",
+    feature = "complex_lenient",
+))]
+mod complex;
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     run();
+    #[cfg(any(
+        feature = "complex_serde",
+        feature = "complex_pair",
+        feature = "complex_vec",
+        feature = "complex_arith",
+        feature = "complex_lenient",
+    ))]
+    complex::run();
     loop {
         black_box(());
     }

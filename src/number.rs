@@ -749,12 +749,48 @@ pub(crate) fn invalid_number() -> Error {
     Error::message("invalid JSON number")
 }
 
+/// Equality is an equivalence relation in every build, and [`Hash`] agrees
+/// with it.
+///
+/// Every number has one representation, so two numbers of different kinds are
+/// never equal: `1` (an integer) is not `1.0` (a float), as in `serde_json`.
+/// Integers are equal when their values are, however they were built.
+///
+/// Without `arbitrary_precision` floats compare as `f64` values, so `0.0 ==
+/// -0.0`, as in `serde_json`. With it a number is its JSON text, as in
+/// `serde_json` with that feature: a float compares by the shortest text that
+/// prints it, so `-0.0 != 0.0`, a float equals a number kept as text exactly
+/// when that text is how the float prints (`Number::from_f64(0.5)` equals a
+/// parsed `0.5`, not a parsed `0.50`), and two texts are equal when they are
+/// the same (`1.0 != 1.00`).
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::Number;
+/// use std::collections::HashSet;
+///
+/// let a: Number = "18446744073709551617".parse()?;
+/// let b: Number = "18446744073709551618".parse()?;
+/// // Wide integers stay distinct: they are not rounded to an `f64`.
+/// let set: HashSet<Number> = [a.clone(), b, a].into_iter().collect();
+/// assert_eq!(set.len(), 2);
+/// # Ok::<(), blazingly_json::Error>(())
+/// ```
 impl PartialEq for Number {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Repr::I64(left), Repr::I64(right)) => left == right,
             (Repr::U64(left), Repr::U64(right)) => left == right,
+            // IEEE equality: `0.0 == -0.0`; a `Number` is never NaN.
+            #[cfg(not(feature = "arbitrary_precision"))]
             (Repr::F64(left), Repr::F64(right)) => left == right,
+            // By the text the float prints as, which is one text per bit
+            // pattern (the shortest that reads back as it): so by the bits,
+            // and `-0.0 != 0.0`. Comparing by value here would make `0.0 ==
+            // -0.0 == "-0.0"` while `0.0 != "-0.0"`, which is not transitive.
+            #[cfg(feature = "arbitrary_precision")]
+            (Repr::F64(left), Repr::F64(right)) => left.to_bits() == right.to_bits(),
             (Repr::Text(left), Repr::Text(right)) => digits(left) == digits(right),
             (Repr::WidePos { .. }, Repr::WidePos { .. })
             | (Repr::WideNeg { .. }, Repr::WideNeg { .. }) => {
@@ -770,6 +806,44 @@ impl PartialEq for Number {
 }
 
 impl Eq for Number {}
+
+/// Consistent with [`PartialEq`]: numbers that are equal hash the same (so
+/// `0.0` and `-0.0` do without `arbitrary_precision`, and with it a float
+/// hashes as the text it prints as, like an equal number kept as text).
+impl core::hash::Hash for Number {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            Repr::I64(value) => {
+                state.write_u8(0);
+                value.hash(state);
+            }
+            Repr::U64(value) => {
+                state.write_u8(1);
+                value.hash(state);
+            }
+            #[cfg(not(feature = "arbitrary_precision"))]
+            Repr::F64(value) => {
+                state.write_u8(2);
+                // `0.0` and `-0.0` are equal, so they hash alike.
+                let value = if *value == 0.0 { 0.0_f64 } else { *value };
+                value.to_bits().hash(state);
+            }
+            #[cfg(feature = "arbitrary_precision")]
+            Repr::F64(value) => {
+                state.write_u8(4);
+                zmij::Buffer::new().format_finite(*value).hash(state);
+            }
+            Repr::WidePos { .. } | Repr::WideNeg { .. } => {
+                state.write_u8(3);
+                self.0.wide_parts().hash(state);
+            }
+            Repr::Text(text) => {
+                state.write_u8(4);
+                digits(text).hash(state);
+            }
+        }
+    }
+}
 
 impl fmt::Display for Number {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

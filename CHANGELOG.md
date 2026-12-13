@@ -8,11 +8,32 @@ release is source-compatible with 0.2.0: nothing is removed or renamed, and
 no trait bound is added. One consequence of adding public names, which Rust
 counts as a minor change: code that glob-imports `blazingly_json::*` next to
 another glob that exports the same name now fails with E0659 ("is ambiguous"),
-for `Decimal` (for example `rust_decimal::prelude::*`) and `RoundingMode` (for
-example `bigdecimal`'s). Import the name explicitly, or name the crate's.
+for `Decimal` (for example `rust_decimal::prelude::*`), `RoundingMode` (for
+example `bigdecimal`'s) and `Complex`, `Complex32`, `Complex64` (for example
+`num_complex::*`). Import the name explicitly, or name the crate's.
 
 ### Added
 
+- `#[derive(JsonObject)]` supports `#[serde(skip_serializing_if = "path")]` (and
+  the same under `blazingly`), which was a compile error: the encoder calls
+  `path(&self.field)` and leaves the member out, comma included, when it returns
+  `true`. A `None` field is still written as `null` unless it is skipped, exactly
+  as serde does, so a struct with `skip_serializing_if = "Option::is_none"` on its
+  `Option` fields (JSON-RPC `id`, `result` and `error`, most MCP and LSP types)
+  can now derive `JsonObject` and writes the same bytes as `serde_json`. A
+  differential test (`tests/derive_serde_parity.rs`) compares the encoder and
+  both decoders with `serde_json` on JSON-RPC and MCP shaped structs, every
+  subset of the optional members, and random values.
+- `#[blazingly(omit_none)]` on a `JsonObject` struct: leave every `None` field
+  out of the encoded object instead of writing `null`. It is in the `blazingly`
+  namespace, so it never changes what serde's `Serialize` writes for the same
+  type.
+- `#[blazingly(crate = "path")]` on a `JsonObject` struct: the generated code
+  names `path` instead of `blazingly_json`, so a dependency renamed in
+  `Cargo.toml` (`bj = { package = "blazingly-json" }`) or reached through
+  another crate's re-export compiles. Without the attribute the generated code
+  is unchanged, token for token (checked against 0.2.0 on a set of structs
+  covering every field kind).
 - `array_from_reader` / `array_from_reader_with` and `ArrayStream`: the elements
   of a top-level JSON array, streamed from a reader one at a time, without
   buffering the array. For UTF-8 input and any read sizes the stream returns the
@@ -35,6 +56,50 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
   without it a minimal `core` trait (implemented for `&[u8]` and `&mut R`),
   like the existing `io::Write` shim, and `ErrorKind::Interrupted` and
   `WouldBlock` for it. Existing code is unaffected.
+- `from_reader`, `from_reader_with`, `json_lines`, `json_lines_with`,
+  `stream_from_reader` and `stream_from_reader_with` (with `JsonLines` and
+  `ReaderStream`) work without `std`, over `io::Read` like `array_from_reader`
+  (UART, a flash or socket shim). With `std` nothing changes: the same
+  `std::io::Read`, the same `read_to_end` and `take`, the same bytes and errors.
+  Without it, `from_reader` reads in growing steps of at most 64 KiB, retries
+  `Interrupted`, and stops after `Limits::max_input + 1` bytes like the `std`
+  build. The new tests (`tests/reader_io.rs`) run in both builds.
+- `to_slice(&value, &mut buf) -> Result<usize>` and `to_slice_pretty`: serialize
+  into a caller's buffer without allocating for the output (the pattern of
+  `serde-json-core`'s `to_slice`, with the whole serde data model: maps, enums,
+  `u128`, shortest floats, `Decimal`), on every build. The bytes are those of
+  `to_vec`. A buffer that is too small is an `is_io()` error whose
+  `io_error_kind()` is `WriteZero`. `io::SliceWriter` is the sink, usable alone
+  with `to_writer`; in a `no_std` build `io::Write` is now also implemented for
+  `&mut [u8]` (`std` has it). A counting-allocator test checks that a typed
+  value, enums, maps with integer keys, `u128` and `Value` serialize with zero
+  allocations; only a value that serializes through `Display` (`collect_str`)
+  allocates, and an error is boxed.
+- A public `ser` module: `to_writer_pretty`, `PrettyFormatter::with_indent` (and
+  `with_indent_str`), `Serializer::with_formatter`, `Serializer::pretty`,
+  `get_ref`, `get_mut` and `into_inner`, over two layouts, `CompactFormatter`
+  and `PrettyFormatter`. Pretty output is byte-identical to `serde_json`'s,
+  with the default two spaces and with any indent (differential test over
+  random documents and a typed value that uses every serde data-model shape).
+  `Formatter` and `Output` were `#[doc(hidden)]` and unnameable; they are now
+  named and **sealed**, so no one can implement a layout that sets
+  `Formatter::COMPACT` and breaks the compact fast path, and later changes to
+  them are not breaking. Compact output, and the code of a program that does
+  not use these items, are unchanged. `to_vec_pretty`, `to_string_pretty` and
+  the other free pretty functions keep a zero-sized two-space layout inside, so
+  their speed is as before (paired A/B against 0.2.1: within 1%); the public
+  `PrettyFormatter` holds its indent in a field and a custom indent made of
+  spaces or tabs is written as one slice per line. The free functions (`to_vec`,
+  `to_string`, ...) are also reachable as `ser::to_vec` and so on, as in
+  `serde_json`.
+- `Error::is_syntax`, `is_data`, `is_eof`, `is_limit`, `classify` (the same
+  value as `category`) and `io_error_kind`, next to `is_io`, for source
+  compatibility with `serde_json` and for framing loops that read more bytes on
+  `is_eof`. They agree with `serde_json`'s on a corpus of malformed and
+  truncated inputs; `is_limit` has no `serde_json` counterpart (its recursion
+  limit is a syntax error, here a separate `Limit` category).
+- `tests/thread_safety.rs` also covers `SliceWriter`, `CompactFormatter`,
+  `PrettyFormatter`, `Compound` and the `Serializer` instantiations.
 - `Decimal`: an exact decimal number for money, with up to 38 significant
   digits and a scale of 0..=38 (like SQL `DECIMAL(38, s)`), in `Copy` 20 bytes
   with no heap use, no new dependency and no allocation in `Decimal` itself (it
@@ -171,8 +236,101 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
 - CI: `riscv32imc-unknown-none-elf` (built with `-Zbuild-std`), a flash-size
   report with budgets (`ci/size-report.sh`, `ci/size-probe`), and the compact
   error messages.
-### Changed
+- `serde_json` parity for `Value`, each checked against `serde_json` doing the
+  same thing (`tests/value_parity.rs`): `Eq` and `Hash` for `Value`, and `Hash`
+  for `Number` and `Map` (`Number` and `Map` were already `Eq`), so a `Value`
+  can be a `HashSet` member or a `HashMap` key; equal values hash the same, and
+  `0.0` and `-0.0` hash alike where they are equal. Unlike `serde_json`'s, a
+  set keeps `18446744073709551617` and `18446744073709551618` apart: wide
+  integers are not rounded to an `f64`. `FromStr` (`"...".parse::<Value>()`,
+  as `from_str`), `From<Map<String, Value>>`, `From<Cow<str>>`, `From<&[T]>`,
+  `From<[T; N]>`, `FromIterator<T>` (an array) and `FromIterator<(K, V)>` (an
+  object; a later duplicate key wins), `Value::as_null`,
+  `PartialEq<String>` both ways, `Index`/`IndexMut` by `String` and `&String`
+  (the same rules as `&str`), and `Value::sort_all_objects`, a documented
+  no-op because a `Map` is always key-sorted. `Value::into_string`,
+  `into_array` and `into_object` move the contents out (`serde_json` has no
+  such methods). `{:#}` formats a `Value` pretty-printed, the same text as
+  `serde_json`'s `{:#}` and `to_string_pretty`, written straight into the
+  formatter with no intermediate `String`; `{}` is unchanged. The new
+  non-generic functions are `#[inline]`, so they are compiled only where they
+  are called: a program that does not call them is unchanged, and every flash
+  size probe is byte-identical except `newtype` (see the `RawJson` fix).
+- `json!` accepts any expression as an object key, as `serde_json`'s does
+  (`KEY: 1`, `names[0]: 1`, `prefix.to_owned() + "_id": 1`); before, only a
+  literal or a parenthesized expression was accepted. Literal and
+  parenthesized keys expand as before.
+- Deserializing from a borrowed `Value`, as in `serde_json`: `serde::Deserializer`
+  for `&Value`, so `T::deserialize(&value)` decodes a subtree without consuming
+  or cloning the `Value`. It reads what `from_value` reads from the owned value,
+  with the same error messages, and strings and object keys are visited as
+  borrowed `&str`: a `&str` field (or a `#[serde(borrow)]` `Cow<str>`) points
+  into the `Value`, through serde's buffer for tagged and untagged enums too.
+  The private types behave as from an owned `Value`: a `Box<RawValue>` gets the
+  value written back as compact JSON (as `serde_json`), a `&RawValue` and a
+  `RawJson` are an error (a `Value` holds no JSON text to borrow), a `Decimal`
+  reads the exact number (a number kept as text is read from that text,
+  borrowed), and a number kept as text reaches `deserialize_any` as from the
+  owned `Value`. Also `serde::Deserializer` for `Map<String, Value>`,
+  `&Map<String, Value>`, `Number` and `&Number` (each as the `Value` holding
+  it), and `IntoDeserializer` for `Value`, `&Value`, `Map<String, Value>`,
+  `&Map<String, Value>` and `Number`, so serde's `MapDeserializer` and
+  `SeqDeserializer` carry them. Tested against `from_value` (same result and
+  message), `serde_json`'s `&Value` (typed structs, every enum representation,
+  options, maps with integer, boolean and `char` keys, borrowed fields) and,
+  with `arbitrary_precision`, `serde_json` with that feature
+  (`tests/value_ref.rs`, `tests/ap_differential/tests/value_ref.rs`).
+- `value::Serializer`: the serializer behind `to_value`, public as
+  `serde_json::value::Serializer` is (`x.serialize(value::Serializer)`), `Copy`,
+  `Send` and `Sync`.
+- `Complex<T>` (`Complex64`, `Complex32`), in the new `complex` module: a
+  complex number with parts of `f32`, `f64`, any primitive integer or
+  `Decimal`, `#[repr(C)]` and laid out as `num_complex::Complex`, in `no_std`
+  builds too and with no new default dependency.
+  - Serde: written as `[re, im]`, the bytes `num_complex` writes for finite
+    values (and exactly its bytes in compact formats); a NaN or infinite part
+    is the Zarr v3 string `"NaN"`, `"Infinity"` or `"-Infinity"`, never `null`,
+    and reads back. Reading is strict: `[re, im]` and `{"re": .., "im": ..}`
+    (with mathjs's `"mathjs": "Complex"`), anything else an error with its
+    line and column, each part by its own type's rules (`Complex<i32>` refuses
+    `1.5`, `Complex<Decimal>` is exact, an `f32` part is rounded once from the
+    digits). `with` modules: `complex::serde::finite` (a non-finite part is
+    an error), `object` (writes `{"re", "im"}`), `pair` (`[re, im]` only: 11 KB
+    less flash than the default on `riscv32imc`), `lenient` (also Python's
+    `{"__complex__": ..}` and `"(1+2j)"`, R and MATLAB `"1+2i"`, .NET's
+    `Real`/`Imaginary`, other NaN spellings, a bare number) and `interleaved`
+    (a `Vec<Complex<T>>` as one flat `[re0, im0, re1, im1, ...]`), each with
+    `::option`.
+  - `Value::as_complex` and `DocValue::as_complex`; `#[derive(JsonObject)]`
+    fields typed `Complex`, `Complex32` or `Complex64` (a user's own
+    `JsonObject` type of that name still works as before).
+  - Text: `Display` (`1.5-2i`, with precision) and `FromStr` for the forms
+    Rust, Python, R and MATLAB print (`"(1+2j)"`, `"3 - 4.5i"`, `"-i"`,
+    `"inf+nanj"`), with `ParseComplexError` and its `ParseComplexErrorKind`.
+  - Arithmetic: `+`, `-`, `*`, `/` with complex and scalar operands and their
+    assign forms, `Neg`, `Sum`, `conj`, `norm_sqr`, `scale`, `unscale`,
+    `inv`, `is_nan`, `is_infinite`, `is_finite`, and with `std` `norm`, `arg`,
+    `to_polar`, `from_polar`, `cis`. Float division is Smith's algorithm with
+    the Baudin-Smith refinement, so it does not overflow where the textbook
+    formula does (`(1e200+1e200i) / (1e200+1e200i)` is `1`, not `NaN`).
+    Integer and `Decimal` parts get `checked_add`, `checked_sub`,
+    `checked_mul`, `checked_neg` and `checked_norm_sqr`, exact for the
+    integers (only the result has to fit, through 256 bits for `i128`), and
+    `Complex<Decimal>::checked_div_round` rounds each part once.
+  - Conversions from and to `T`, `(T, T)` and `[T; 2]`; slices to and from the
+    interleaved layout (`from_interleaved`, `extend_from_interleaved`,
+    `to_interleaved`, `extend_interleaved`, `interleave`).
+  - The `num-complex` feature (optional dependency, without its default
+    features): `From` both ways and derive fields typed `num_complex::Complex`.
+  - Code that does not use `Complex` does not change: every flash-size probe is
+    byte for byte what it was. New probes `complex_serde`, `complex_pair`,
+    `complex_vec`, `complex_arith` and `complex_lenient` with CI budgets;
+    `ci/complex-diff` (against `num_complex` with `serde_json`, postcard and
+    `serde_test`, and division against the exact rational quotient; in CI),
+    `ci/complex-bench`, a fuzz target (`complex`, in CI), property tests and
+    `examples/complex.rs`.
 
+### Changed
 - Parsing an array of wide integers (20 to 40 digits) into a `Value` is
   faster: the digits are read once straight from the parser instead of through
   the number token map (five allocations per number), and an integer below
@@ -355,6 +513,11 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
 
 ### Fixed
 
+- The `JsonObject` derive wrote the `check_string` limit statements of the
+  exact-layout recognizer in a different order on every compilation (a
+  `HashSet` was iterated), so the generated code, and the binary, were not
+  reproducible. The order is now sorted; behaviour is the same.
+- Docs: `#[derive(JsonObject)]` states its 64-field cap (serde has none).
 - `Document::parse` of a float with a huge exponent and fraction digits
   (`1.25e-99999999999999999999`) panicked with "attempt to subtract with overflow" in
   builds with overflow checks (debug builds, tests, fuzzing); a release build without
@@ -385,6 +548,42 @@ example `bigdecimal`'s). Import the name explicitly, or name the crate's.
   (it was `writer error` in 0.2.0, when the shim only wrote): `Other` now also
   stands for a failed read. This is the only visible change to the shim's
   existing items.
+- `RawJson` could be built in safe code from text that was never validated: its
+  `Deserialize` took any borrowed string, so a deserializer that forwards
+  `deserialize_newtype_struct` to `deserialize_any` (serde's
+  `BorrowedStrDeserializer`, for one: `<RawJson as
+  Deserialize>::deserialize(BorrowedStrDeserializer::new("{\"a\":"))`) made a
+  `RawJson` of `{"a":`, which `as_raw_value` and `Serialize` then wrote out
+  verbatim into the output document. It now takes the private one-entry marker
+  map that this crate's deserializer answers with, the handshake `RawValue`
+  (and `serde_json`'s `RawValue`) uses, and refuses a bare string. Every
+  parser path captures as before (`from_str`, `from_slice`, streams, a
+  `&RawValue` as deserializer, `Field::raw`), at the same speed (in-process
+  A/B against the code before, pinned, 15 interleaved rounds: a JSON-RPC
+  envelope with two `RawJson` fields 0.998x, a 76 KB document 1.003x, 2 MB of
+  records as `Vec<RawJson>` 1.016x, a control row 0.979x). The deserializer's
+  newtype branch for `RawJson` now hands any newtype visitor the marker map
+  instead of a string, which serde's derived newtype visitors reject with less
+  code: the `newtype` size probe is 8 bytes smaller on `riscv32imc` (26 438)
+  and 32 on `thumbv7em`. Present in 0.2.0.
+- With `arbitrary_precision`, `Number` (and so `Value`) equality was not
+  transitive: two floats compared by value (`0.0 == -0.0`) and a float against
+  a number kept as text by the text the float prints as (`-0.0 == "-0.0"`),
+  but `0.0 != "-0.0"`. With the feature a number now is its JSON text
+  throughout, as in `serde_json` with its feature: two floats compare by the
+  text they print as, which is by their bits, so `Number::from_f64(0.0) !=
+  Number::from_f64(-0.0)` and `json!(0.0) != json!(-0.0)` with the feature
+  (they are still equal without it). A float still equals a number kept as
+  text when that text is how it prints, so what `to_string` writes reads back
+  equal. Equality is now an equivalence relation in every build, checked over
+  every pair of a pool of numbers built every way there is and over random
+  triples, and `Hash` agrees with it (`tests/number_eq_hash.rs`, run with and
+  without the feature). Present in 0.2.0.
+- `from_value::<Box<RawValue>>` (and a `Box<RawValue>` field read from an owned
+  `Value`) failed with "invalid type: newtype struct", where `serde_json` writes
+  the value back as compact JSON. It now does the same. A `RawJson` read from a
+  `Value` is still an error, now one that says why (a `Value` holds no JSON text
+  to borrow) instead of "invalid type: newtype struct". Present in 0.2.0.
 
 ## 0.2.0 (2026-12-08)
 

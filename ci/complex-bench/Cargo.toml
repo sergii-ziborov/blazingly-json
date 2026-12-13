@@ -1,0 +1,30 @@
+[package]
+name = "complex-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Reading and writing 100 000 complex numbers: `blazingly_json::Complex`
+# against `num_complex::Complex` through serde_json, sonic-rs and simd-json. A
+# crate of its own, outside the repository workspace and never published
+# (those crates are not dependencies of the library). Pin it to one core and
+# run it in release:
+#
+#   cargo run --release --manifest-path ci/complex-bench/Cargo.toml -- [ROUNDS]
+#
+# Every round runs every case once, in a rotated order; the table is the
+# median time per case and, against each competitor, the median of the
+# per-round ratios and the rounds this crate won.
+[workspace]
+
+[dependencies]
+blazingly-json = { path = "../..", features = ["num-complex"] }
+num-complex = { version = "0.4.6", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+sonic-rs = "0.5"
+simd-json = "0.17"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

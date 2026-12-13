@@ -518,3 +518,6 @@ macro_rules! try_into_int {
     )*};
 }
 try_into_int!(i64, i128, u64, u128);
+
+// For Complex<f32> parts (declared last so that no line above moves).
+pub(crate) use parse::unpack_plain;

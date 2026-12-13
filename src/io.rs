@@ -3,8 +3,11 @@
 //! With the `std` feature this is a re-export of `std::io`. Without it, a
 //! minimal replacement built on `core` and `alloc` takes its place, so
 //! [`to_writer`](crate::to_writer), [`Serializer`](crate::Serializer),
-//! [`RawValue::write_to`](crate::RawValue::write_to) and
-//! [`array_from_reader`](crate::array_from_reader) exist in both modes.
+//! [`RawValue::write_to`](crate::RawValue::write_to),
+//! [`array_from_reader`](crate::array_from_reader),
+//! [`from_reader`](crate::from_reader), [`json_lines`](crate::json_lines) and
+//! [`stream_from_reader`](crate::stream_from_reader) exist in both modes.
+//! [`SliceWriter`] writes into a caller's buffer in both.
 //!
 //! One caveat, shared with `serde_json`: a `#![no_std]` crate that implements
 //! [`io::Write`](Write) or [`io::Read`](Read) for its own type stops compiling
@@ -163,6 +166,27 @@ mod core_io {
         }
     }
 
+    /// Like `std`: writes as much as fits, then moves the slice past it.
+    impl Write for &mut [u8] {
+        #[inline]
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            let n = buf.len().min(self.len());
+            let (head, tail) = core::mem::take(self).split_at_mut(n);
+            head.copy_from_slice(&buf[..n]);
+            *self = tail;
+            Ok(n)
+        }
+
+        #[inline]
+        fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+            if self.write(buf)? == buf.len() {
+                Ok(())
+            } else {
+                Err(Error::from(ErrorKind::WriteZero))
+            }
+        }
+    }
+
     impl<W: Write + ?Sized> Write for &mut W {
         #[inline]
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
@@ -178,5 +202,117 @@ mod core_io {
         fn flush(&mut self) -> Result<()> {
             (**self).flush()
         }
+    }
+}
+
+/// A writer over a caller-provided byte buffer: the sink of
+/// [`to_slice`](crate::to_slice), usable on its own with
+/// [`to_writer`](crate::to_writer) and [`Serializer`](crate::Serializer).
+///
+/// It never allocates. A write that does not fit takes the bytes that do and
+/// then fails with [`ErrorKind::WriteZero`] (from `write_all`), the same as
+/// `std`'s `impl Write for &mut [u8]`; the written prefix stays readable.
+/// Unlike that impl it remembers how much it wrote, so the caller can read
+/// the length back, and it implements the same `Write` trait with and without
+/// the `std` feature (`std::io::Write` or this crate's shim), so one API
+/// covers both.
+///
+/// ```
+/// use blazingly_json::io::SliceWriter;
+/// use blazingly_json::to_writer;
+///
+/// let mut buf = [0_u8; 16];
+/// let mut writer = SliceWriter::new(&mut buf);
+/// to_writer(&mut writer, &[1, 2, 3]).unwrap();
+/// assert_eq!(writer.len(), 7);
+/// assert_eq!(writer.into_written(), b"[1,2,3]");
+///
+/// // A buffer that is too small is a write error, not a panic.
+/// let mut small = [0_u8; 3];
+/// let error = to_writer(SliceWriter::new(&mut small), &[1, 2, 3]).unwrap_err();
+/// assert!(error.is_io());
+/// ```
+pub struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> SliceWriter<'a> {
+    /// A writer that starts at the beginning of `buf`.
+    #[must_use]
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    /// The number of bytes written so far.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether nothing has been written yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The size of the buffer: the most this writer can take.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The number of bytes the buffer can still take.
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.buf.len() - self.len
+    }
+
+    /// The bytes written so far.
+    #[must_use]
+    pub fn written(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    /// Gives back the written part of the buffer, with the buffer's lifetime.
+    #[must_use]
+    pub fn into_written(self) -> &'a mut [u8] {
+        let Self { buf, len } = self;
+        &mut buf[..len]
+    }
+}
+
+// Not derived: the buffer's contents are not printed.
+impl core::fmt::Debug for SliceWriter<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SliceWriter")
+            .field("len", &self.len)
+            .field("capacity", &self.buf.len())
+            .finish()
+    }
+}
+
+impl Write for SliceWriter<'_> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        let n = bytes.len().min(self.remaining());
+        self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+        self.len += n;
+        Ok(n)
+    }
+
+    #[inline]
+    fn write_all(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.write(bytes)? == bytes.len() {
+            Ok(())
+        } else {
+            Err(Error::from(ErrorKind::WriteZero))
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
     }
 }

@@ -3,6 +3,8 @@
 //! change. The crate has no global or thread-local state, so independent
 //! parses and serializations never contend.
 
+use blazingly_json::io::SliceWriter;
+use blazingly_json::ser::{CompactFormatter, Compound, PrettyFormatter};
 use blazingly_json::{
     dom::{Elements, Members},
     CanonicalBytesScanner, CanonicalScanner, Deserializer, DocValue, Document, Error,
@@ -28,6 +30,7 @@ fn owned_data_types_are_send_sync() {
     send_sync::<Limits>();
     send_sync::<RawValue>();
     send_sync::<Box<RawValue>>();
+    send_sync::<blazingly_json::value::Serializer>();
 }
 
 #[test]
@@ -53,6 +56,23 @@ fn array_stream_follows_its_reader() {
     send_sync::<ArrayStream<&'static [u8], Value>>();
     send_sync::<ArrayStream<&'static [u8], std::rc::Rc<u8>>>();
     unpin::<ArrayStream<&'static [u8], Value>>();
+}
+
+// The writer into a caller's buffer, the layouts and the serializers built on
+// them (available without `std` too).
+#[test]
+fn serializer_and_io_types_are_send_sync() {
+    use blazingly_json::{JsonLines, ReaderStream};
+
+    send_sync::<SliceWriter<'static>>();
+    unpin::<SliceWriter<'static>>();
+    send_sync::<CompactFormatter>();
+    send_sync::<PrettyFormatter<'static>>();
+    send_sync::<Serializer<SliceWriter<'static>>>();
+    send_sync::<Serializer<Vec<u8>, PrettyFormatter<'static>>>();
+    send_sync::<Compound<'static, Vec<u8>, CompactFormatter>>();
+    send_sync::<JsonLines<&'static [u8], Value>>();
+    send_sync::<ReaderStream<&'static [u8], Value>>();
 }
 
 #[test]
@@ -167,7 +187,6 @@ fn parallel_parses_match_sequential_parses() {
 
 /// A JSON Lines input cut into chunks at line ends is parsed by one reader per
 /// thread, and the totals are those of the whole input read by one.
-#[cfg(feature = "std")]
 #[test]
 fn parallel_json_lines_chunks_match_one_reader() {
     use std::fmt::Write as _;
