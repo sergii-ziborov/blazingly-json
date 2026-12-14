@@ -193,9 +193,8 @@ impl Big {
         assert_ne!(self.cmp(other), Ordering::Less);
         let mut out = Vec::new();
         let mut borrow = 0_i64;
-        for index in 0..self.0.len() {
-            let mut diff =
-                i64::from(self.0[index]) - i64::from(*other.0.get(index).unwrap_or(&0)) - borrow;
+        for (index, &digit) in self.0.iter().enumerate() {
+            let mut diff = i64::from(digit) - i64::from(*other.0.get(index).unwrap_or(&0)) - borrow;
             borrow = i64::from(diff < 0);
             if diff < 0 {
                 diff += 1 << 32;
