@@ -22,7 +22,7 @@ if [ ! -x "$size" ]; then
 fi
 
 targets=${TARGETS:-"thumbv7em-none-eabihf riscv32imc-unknown-none-elf"}
-probes=${PROBES:-"typed typed_int value doc ser typed_table newtype decimal decimal_arith decimal_serde"}
+probes=${PROBES:-"typed typed_int value doc ser typed_table newtype decimal decimal_arith decimal_serde complex_serde complex_pair complex_vec complex_arith complex_lenient"}
 
 printf '| target |'
 for probe in $probes; do printf ' %s |' "$probe"; done

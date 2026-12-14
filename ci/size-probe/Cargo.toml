@@ -31,6 +31,12 @@ decimal_arith = [] # the same, plus add, rounded multiply and divide, compare
 empty = []      # allocator and panic handler only
 typed_table = ["typed", "blazingly-json/float-table"] # typed, with the full table of powers of five
 
+complex_serde = []
+complex_pair = []
+complex_vec = []
+complex_arith = []
+complex_lenient = []
+
 [dependencies]
 serde = { version = "1.0.229", default-features = false, features = ["derive"] }
 blazingly-json = { path = "../..", default-features = false, features = ["alloc"] }

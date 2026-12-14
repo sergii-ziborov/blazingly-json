@@ -1,8 +1,8 @@
-use crate::raw_value::RAW_VALUE_TOKEN;
+use crate::raw_value::{BorrowedRawSeed, RawKey, RAW_VALUE_TOKEN};
 use crate::{from_str, RawValue, Result};
 use core::fmt;
 use core::marker::PhantomData;
-use serde::de::{Deserializer, Visitor};
+use serde::de::{Deserializer, MapAccess, Unexpected, Visitor};
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +59,14 @@ impl<'a> RawJson<'a> {
     }
 }
 
+/// Takes a `RawJson` only through the private marker map that this crate's
+/// deserializer answers `RAW_JSON_TOKEN` with (the handshake `RawValue` uses,
+/// and `serde_json` for its `RawValue`). It accepts no bare string: a
+/// deserializer that forwards `deserialize_newtype_struct` to
+/// `deserialize_any` and yields a borrowed string (serde's
+/// `BorrowedStrDeserializer`, for one) would otherwise build a `RawJson` from
+/// text that was never validated, which `as_raw_value` and `Serialize` then
+/// write out verbatim.
 struct RawJsonVisitor<'a>(PhantomData<&'a str>);
 
 impl<'de: 'a, 'a> Visitor<'de> for RawJsonVisitor<'a> {
@@ -68,8 +76,15 @@ impl<'de: 'a, 'a> Visitor<'de> for RawJsonVisitor<'a> {
         formatter.write_str("a borrowed raw JSON value")
     }
 
-    fn visit_borrowed_str<E>(self, value: &'de str) -> core::result::Result<Self::Value, E> {
-        Ok(RawJson::new(value))
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> core::result::Result<Self::Value, A::Error> {
+        if map.next_key::<RawKey>()?.is_none() {
+            return Err(serde::de::Error::invalid_type(Unexpected::Map, &self));
+        }
+        map.next_value_seed(BorrowedRawSeed)
+            .map(|raw| RawJson::new(raw.get()))
     }
 }
 

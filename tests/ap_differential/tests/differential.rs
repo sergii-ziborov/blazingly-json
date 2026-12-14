@@ -374,3 +374,51 @@ fn json_test_suite_acceptance_matches_serde_json() {
     }
     assert!(checked > 250, "only {checked} fixtures found");
 }
+
+/// Number equality agrees with `serde_json`'s with both features on, where a
+/// number is its JSON text: over every pair of numbers parsed from text (in
+/// the spellings both parsers keep) and built from floats (whose shortest
+/// texts both float printers spell alike), the zeros included.
+#[test]
+fn number_equality_matches_serde_json() {
+    let mut pairs: Vec<(bj::Number, serde_json::Number)> = Vec::new();
+    for text in numbers() {
+        if serde_json_spelling(&text) != text {
+            continue;
+        }
+        let (Ok(ours), Ok(theirs)) = (
+            text.parse::<bj::Number>(),
+            serde_json::from_str::<serde_json::Number>(&text),
+        ) else {
+            continue;
+        };
+        pairs.push((ours, theirs));
+    }
+    for value in [
+        0.0, -0.0, 0.1, 1.0, -1.0, 0.5, 2.5e10, 1e-7, 1e300, 123.456, -0.0625,
+    ] {
+        let ours = bj::Number::from_f64(value).unwrap();
+        let theirs = serde_json::Number::from_f64(value).unwrap();
+        if ours.to_string() != theirs.to_string() {
+            continue;
+        }
+        // The float itself, and its printed text parsed back.
+        pairs.push((ours.to_string().parse().unwrap(), theirs.to_string().parse().unwrap()));
+        pairs.push((ours, theirs));
+    }
+    assert!(pairs.len() > 30, "{}", pairs.len());
+    for (ours_a, theirs_a) in &pairs {
+        for (ours_b, theirs_b) in &pairs {
+            assert_eq!(
+                ours_a == ours_b,
+                theirs_a == theirs_b,
+                "{ours_a:?} {ours_b:?} / {theirs_a} {theirs_b}"
+            );
+        }
+    }
+    assert_ne!(bj::Number::from_f64(0.0), bj::Number::from_f64(-0.0));
+    assert_ne!(
+        serde_json::Number::from_f64(0.0),
+        serde_json::Number::from_f64(-0.0)
+    );
+}

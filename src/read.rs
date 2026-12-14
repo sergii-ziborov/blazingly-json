@@ -1,4 +1,5 @@
-//! Parsing from `std::io::Read` (`std` only).
+//! Parsing from a reader: `std::io::Read` or, without the `std` feature, the
+//! crate's own [`io::Read`](crate::io::Read).
 //!
 //! [`from_reader`] buffers the whole input and then uses the slice parser:
 //! that is faster than reading byte by byte, and like `serde_json`'s
@@ -9,12 +10,13 @@
 use core::fmt;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
-use std::io::Read;
 
 use serde::de::DeserializeOwned;
 
 use crate::de::Deserializer;
 use crate::input::{is_whitespace, read_error, Input, INPUT_LIMIT, INVALID_UTF8};
+use crate::io::Read;
+use crate::prelude::*;
 use crate::stream::Framer;
 use crate::{from_slice_with, from_str_with, Error, ErrorCategory, Limits, Result};
 
@@ -50,19 +52,62 @@ pub fn from_reader<R: Read, T: DeserializeOwned>(reader: R) -> Result<T> {
 /// limit violation, or a Serde type mismatch.
 pub fn from_reader_with<R: Read, T: DeserializeOwned>(reader: R, limits: Limits) -> Result<T> {
     let mut bytes = Vec::new();
-    if limits.max_input == usize::MAX {
-        let mut reader = reader;
-        reader.read_to_end(&mut bytes)?;
-    } else {
-        let budget = u64::try_from(limits.max_input)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        reader.take(budget).read_to_end(&mut bytes)?;
-        if bytes.len() > limits.max_input {
-            return Err(Error::limit_at(INPUT_LIMIT, &bytes, 0));
-        }
+    read_all(reader, limits.max_input, &mut bytes)?;
+    if bytes.len() > limits.max_input {
+        return Err(Error::limit_at(INPUT_LIMIT, &bytes, 0));
     }
     from_slice_with(&bytes, limits)
+}
+
+/// Reads `reader` to its end into `bytes`, but stops after `max_input + 1`
+/// bytes: one more than allowed is enough to reject the input.
+#[cfg(feature = "std")]
+fn read_all<R: Read>(
+    mut reader: R,
+    max_input: usize,
+    bytes: &mut Vec<u8>,
+) -> crate::io::Result<()> {
+    if max_input == usize::MAX {
+        reader.read_to_end(bytes)?;
+    } else {
+        let budget = u64::try_from(max_input)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        reader.take(budget).read_to_end(bytes)?;
+    }
+    Ok(())
+}
+
+/// The same without `std`, where the reader shim has no `read_to_end`: reads
+/// in growing steps (at most one read size), retrying `Interrupted`.
+#[cfg(not(feature = "std"))]
+fn read_all<R: Read>(
+    mut reader: R,
+    max_input: usize,
+    bytes: &mut Vec<u8>,
+) -> crate::io::Result<()> {
+    let budget = max_input.saturating_add(1);
+    loop {
+        let len = bytes.len();
+        if len >= budget {
+            return Ok(());
+        }
+        let step = len.clamp(256, crate::input::READ_SIZE).min(budget - len);
+        bytes.resize(len + step, 0);
+        match reader.read(&mut bytes[len..]) {
+            Ok(0) => {
+                bytes.truncate(len);
+                return Ok(());
+            }
+            Ok(read) => bytes.truncate(len + read),
+            Err(error) => {
+                bytes.truncate(len);
+                if error.kind() != crate::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
 }
 
 /// The error for a line that runs into invalid UTF-8: `line` is the valid text

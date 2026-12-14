@@ -554,3 +554,29 @@ pub(crate) fn parse_f32(bytes: &[u8]) -> Option<(f32, usize)> {
         scanned.len,
     ))
 }
+
+/// [`f64_from_parts`] for `f32`: the same steps [`parse_f32`] takes for a
+/// token whose digits all fit `mantissa`. `None` means "uncertain, use the
+/// slow path". (At the end of the file so that no line above it moves.)
+#[inline]
+pub(crate) fn f32_from_parts(negative: bool, mantissa: u64, exp10: i64) -> Option<f32> {
+    let sign = u32::from(negative) << 31;
+    if mantissa == 0 {
+        return Some(f32::from_bits(sign));
+    }
+    if FAST_PATH && mantissa <= (1 << 24) {
+        let magnitude = match exp10 {
+            0 => Some(mantissa as f32),
+            1..=10 => Some(mantissa as f32 * POW10_F32[exp10 as usize]),
+            -10..=-1 => Some(mantissa as f32 / POW10_F32[(-exp10) as usize]),
+            _ => None,
+        };
+        if let Some(magnitude) = magnitude {
+            return Some(f32::from_bits(magnitude.to_bits() | sign));
+        }
+    }
+    let (mantissa, power2) = eisel_f32(exp10, mantissa)?;
+    Some(f32::from_bits(
+        sign | ((power2 as u32) << 23) | mantissa as u32,
+    ))
+}

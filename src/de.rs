@@ -2373,8 +2373,10 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
         name: &'static str,
         visitor: V,
     ) -> Result<V::Value> {
+        // `RawJson` takes the same marker map as `RawValue`, never a bare
+        // string, so no other deserializer can hand it unvalidated text.
         if name == RAW_JSON_TOKEN {
-            visitor.visit_borrowed_str(self.capture_raw()?)
+            visitor.visit_map(BorrowedRawMap::new(self.capture_raw()?))
         } else if name == RAW_VALUE_TOKEN {
             let raw = self.capture_raw()?;
             visitor.visit_map(BorrowedRawMap::new(raw))
@@ -2423,11 +2425,11 @@ impl<'de> de::Deserializer<'de> for &mut Deserializer<'de> {
 
     fn deserialize_tuple_struct<V: Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         length: usize,
         visitor: V,
     ) -> Result<V::Value> {
-        self.deserialize_tuple(length, visitor)
+        self.complex_or_tuple(name, length, visitor)
     }
 
     #[inline]
@@ -2806,5 +2808,274 @@ impl fmt::Debug for Deserializer<'_> {
             .field("index", &self.index)
             .field("remaining", &self.input.len().saturating_sub(self.index))
             .finish()
+    }
+}
+
+// ---------------------------------------------------------------- Complex
+//
+// At the end of the file so that no line above it moves: the size probes
+// compare their binaries byte for byte, and a panic location holds its line.
+// Nothing here is reached unless a program reads a `Complex` with float parts.
+
+impl<'de> Deserializer<'de> {
+    /// `deserialize_tuple_struct`. A `Complex` with float parts names itself
+    /// with a private name (`complex::serde::ANY_TOKEN` or `PAIR_TOKEN`): its
+    /// `[re, im]` is read with each part parsed in place, as a typed float
+    /// field is, and any other input as without the name (`deserialize_any`,
+    /// or `deserialize_seq` for `pair`), so every error keeps its text and
+    /// position. Any other name is a tuple.
+    #[inline]
+    fn complex_or_tuple<V: Visitor<'de>>(
+        &mut self,
+        name: &'static str,
+        length: usize,
+        visitor: V,
+    ) -> Result<V::Value> {
+        let Some(any) = crate::complex::serde::hook(name) else {
+            return de::Deserializer::deserialize_tuple(self, length, visitor);
+        };
+        if self.peek() == Some(b'[') {
+            self.float_parts(visitor)
+        } else {
+            other_shape(self, any, visitor)
+        }
+    }
+
+    /// `deserialize_seq` with the elements read by [`FloatPart`], at the `[`.
+    fn float_parts<V: Visitor<'de>>(&mut self, visitor: V) -> Result<V::Value> {
+        self.ensure_input_limit()?;
+        self.index += 1;
+        self.enter()?;
+        let value = visitor.visit_seq(FloatPartsAccess {
+            deserializer: self,
+            first: true,
+            finished: false,
+            count: 0,
+        });
+        let end = self.end_container(b']');
+        self.leave();
+        match (value, end) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) => Err(self.locate(error)),
+            (Ok(_), Err(end)) => Err(self.end_error(end, false)),
+        }
+    }
+
+    /// The float token at the cursor, finite, within the limits and ending
+    /// where the JSON grammar ends it, read and stepped over; `None` and no
+    /// change for anything else (a string, a malformed or out-of-range number,
+    /// a limit), which the general path then reads or refuses with its error.
+    #[inline]
+    fn scan_float<F: ScanFloat>(&mut self) -> Option<F> {
+        let input = self.input;
+        let start = self.index;
+        let digits = start + usize::from(input.get(start) == Some(&b'-'));
+        // A leading zero before another digit is the general path's error.
+        if input.get(digits) == Some(&b'0') && input.get(digits + 1).is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        let (value, consumed) = F::parse(input.get(start..)?)?;
+        let end = start + consumed;
+        if !value.finite()
+            || matches!(
+                input.get(end),
+                Some(b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            )
+            || !(self.open_limits
+                || (input.len() <= self.limits.max_input && consumed <= self.limits.max_number))
+        {
+            return None;
+        }
+        self.index = end;
+        Some(value)
+    }
+}
+
+/// The float types [`Deserializer::scan_float`] reads.
+trait ScanFloat: Copy {
+    fn parse(bytes: &[u8]) -> Option<(Self, usize)>;
+    fn finite(self) -> bool;
+}
+
+impl ScanFloat for f64 {
+    #[inline]
+    fn parse(bytes: &[u8]) -> Option<(Self, usize)> {
+        crate::float::parse_f64(bytes)
+    }
+    #[inline]
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+}
+
+impl ScanFloat for f32 {
+    #[inline]
+    fn parse(bytes: &[u8]) -> Option<(Self, usize)> {
+        crate::float::parse_f32(bytes)
+    }
+    #[inline]
+    fn finite(self) -> bool {
+        self.is_finite()
+    }
+}
+
+/// The elements of a `Complex` array read by [`Deserializer::float_parts`]:
+/// what [`SliceSeqAccess`] does, with [`FloatPart`] for each element.
+struct FloatPartsAccess<'a, 'de> {
+    deserializer: &'a mut Deserializer<'de>,
+    first: bool,
+    finished: bool,
+    count: usize,
+}
+
+impl<'de> SeqAccess<'de> for FloatPartsAccess<'_, 'de> {
+    type Error = Error;
+
+    #[inline]
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>> {
+        if self.finished {
+            return Ok(None);
+        }
+        if !self
+            .deserializer
+            .next_member(self.first, b']', "trailing comma in array")?
+        {
+            self.finished = true;
+            return Ok(None);
+        }
+        self.first = false;
+        self.count += 1;
+        self.deserializer.check_collection(self.count)?;
+        seed.deserialize(FloatPart {
+            de: &mut *self.deserializer,
+        })
+        .map(Some)
+    }
+}
+
+/// One float part of a `Complex`, at its first byte. An `f64` part asks for
+/// any value and an `f32` part for `Decimal`'s newtype (`complex::part`); a
+/// number token is parsed in place to that type, rounded once, and anything
+/// else (a `"NaN"` word, an error) goes to the general path. Every other
+/// request is passed on unchanged.
+struct FloatPart<'a, 'de> {
+    de: &'a mut Deserializer<'de>,
+}
+
+/// A `Complex` that is not an array: the path it takes without its name.
+#[cold]
+#[inline(never)]
+fn other_shape<'de, V: Visitor<'de>>(
+    de: &mut Deserializer<'de>,
+    any: bool,
+    visitor: V,
+) -> Result<V::Value> {
+    if any {
+        de::Deserializer::deserialize_any(de, visitor)
+    } else {
+        de::Deserializer::deserialize_seq(de, visitor)
+    }
+}
+
+/// A part [`FloatPart`] does not read itself (a `"NaN"` word, an error), out
+/// of the hot loop.
+#[cold]
+#[inline(never)]
+fn any_part<'de, V: Visitor<'de>>(de: &mut Deserializer<'de>, visitor: V) -> Result<V::Value> {
+    de::Deserializer::deserialize_any(de, visitor)
+}
+
+/// The same for an `f32` part.
+#[cold]
+#[inline(never)]
+fn newtype_part<'de, V: Visitor<'de>>(
+    de: &mut Deserializer<'de>,
+    name: &'static str,
+    visitor: V,
+) -> Result<V::Value> {
+    de::Deserializer::deserialize_newtype_struct(de, name, visitor)
+}
+
+macro_rules! pass_on {
+    ($($method:ident)*) => {$(
+        #[inline]
+        fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+            de::Deserializer::$method(self.de, visitor)
+        }
+    )*};
+}
+
+impl<'de> de::Deserializer<'de> for FloatPart<'_, 'de> {
+    type Error = Error;
+
+    #[inline]
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        if let Some(value) = self.de.scan_float::<f64>() {
+            return self.de.located(visitor.visit_f64(value));
+        }
+        any_part(self.de, visitor)
+    }
+
+    #[inline]
+    fn deserialize_newtype_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value> {
+        if crate::complex::serde::same(name, crate::complex::serde::F32_PART_TOKEN) {
+            if let Some(value) = self.de.scan_float::<f32>() {
+                return self.de.located(visitor.visit_f32(value));
+            }
+        }
+        newtype_part(self.de, name, visitor)
+    }
+
+    pass_on! {
+        deserialize_bool deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
+        deserialize_i128 deserialize_u8 deserialize_u16 deserialize_u32 deserialize_u64
+        deserialize_u128 deserialize_f32 deserialize_f64 deserialize_char deserialize_str
+        deserialize_string deserialize_bytes deserialize_byte_buf deserialize_option
+        deserialize_unit deserialize_seq deserialize_map deserialize_identifier
+        deserialize_ignored_any
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        visitor: V,
+    ) -> Result<V::Value> {
+        de::Deserializer::deserialize_unit_struct(self.de, name, visitor)
+    }
+
+    fn deserialize_tuple<V: Visitor<'de>>(self, length: usize, visitor: V) -> Result<V::Value> {
+        de::Deserializer::deserialize_tuple(self.de, length, visitor)
+    }
+
+    fn deserialize_tuple_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        length: usize,
+        visitor: V,
+    ) -> Result<V::Value> {
+        de::Deserializer::deserialize_tuple_struct(self.de, name, length, visitor)
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        de::Deserializer::deserialize_struct(self.de, name, fields, visitor)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(
+        self,
+        name: &'static str,
+        variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        de::Deserializer::deserialize_enum(self.de, name, variants, visitor)
     }
 }

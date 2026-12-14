@@ -8,9 +8,28 @@ use serde::{Deserialize, Serialize};
 use crate::prelude::*;
 
 pub use crate::raw_value::{to_raw_value, RawValue};
+pub use crate::ser::ValueSerializer as Serializer;
 
 /// An owned JSON value.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// `Value` is `Eq` and `Hash` (since 0.2.1), as in `serde_json`, so it can be
+/// a `HashSet` member or a `HashMap` key: equal values hash the same, and
+/// numbers compare as [`Number`] says. Objects compare and hash by their
+/// entries, whatever order they were written in.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::{json, Value};
+/// use std::collections::HashSet;
+///
+/// let ids: HashSet<Value> = [json!(1), json!("1"), json!(1), json!({"b": 2, "a": 1})]
+///     .into_iter()
+///     .collect();
+/// assert_eq!(ids.len(), 3);
+/// assert!(ids.contains(&json!({"a": 1, "b": 2})));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Value {
     #[default]
     Null,
@@ -65,6 +84,24 @@ impl Value {
     #[must_use]
     pub const fn is_object(&self) -> bool {
         matches!(self, Self::Object(_))
+    }
+
+    /// `Some(())` when the value is `null`, as in `serde_json`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::json;
+    ///
+    /// assert_eq!(json!(null).as_null(), Some(()));
+    /// assert_eq!(json!(false).as_null(), None);
+    /// ```
+    #[must_use]
+    pub const fn as_null(&self) -> Option<()> {
+        match self {
+            Self::Null => Some(()),
+            _ => None,
+        }
     }
 
     #[must_use]
@@ -253,6 +290,86 @@ impl Value {
     pub fn take(&mut self) -> Self {
         mem::take(self)
     }
+
+    /// The string, moved out without a copy, when the value is a string.
+    /// `None` (and the value is dropped) for anything else.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::json;
+    ///
+    /// assert_eq!(json!("id-7").into_string().as_deref(), Some("id-7"));
+    /// assert_eq!(json!(7).into_string(), None);
+    /// ```
+    #[must_use]
+    #[inline]
+    pub fn into_string(self) -> Option<String> {
+        match self {
+            Self::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The elements, moved out without a copy, when the value is an array.
+    /// `None` (and the value is dropped) for anything else.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::json;
+    ///
+    /// assert_eq!(json!([1, 2]).into_array().map(|items| items.len()), Some(2));
+    /// assert_eq!(json!({}).into_array(), None);
+    /// ```
+    #[must_use]
+    #[inline]
+    pub fn into_array(self) -> Option<Vec<Self>> {
+        match self {
+            Self::Array(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The members, moved out without a copy, when the value is an object.
+    /// `None` (and the value is dropped) for anything else.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::json;
+    ///
+    /// let object = json!({"a": 1}).into_object().unwrap();
+    /// assert_eq!(object["a"], 1);
+    /// assert_eq!(json!([]).into_object(), None);
+    /// ```
+    #[must_use]
+    #[inline]
+    pub fn into_object(self) -> Option<Map<String, Self>> {
+        match self {
+            Self::Object(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Sorts the members of every object in this value by key, recursively.
+    ///
+    /// A no-op: a [`Map`] always keeps its keys sorted, so every object
+    /// already is (like `serde_json` without its `preserve_order` feature).
+    /// It is here so that code written for `serde_json` compiles unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blazingly_json::json;
+    ///
+    /// let mut value = json!({"b": 1, "a": {"d": 2, "c": 3}});
+    /// value.sort_all_objects();
+    /// assert_eq!(value.to_string(), r#"{"a":{"c":3,"d":2},"b":1}"#);
+    /// ```
+    #[allow(clippy::unused_self)]
+    #[inline]
+    pub fn sort_all_objects(&mut self) {}
 }
 
 fn decode_pointer_token(token: &str) -> Cow<'_, str> {
@@ -344,6 +461,62 @@ impl IndexMut<&str> for Value {
             .expect("cannot access a non-object JSON value with a string")
             .entry(index.to_owned())
             .or_default()
+    }
+}
+
+/// Indexing by an owned key, as with `&str`: a missing key or a value that is
+/// not an object gives `null`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::json;
+///
+/// let value = json!({"name": "bj"});
+/// let key = String::from("name");
+/// assert_eq!(value[&key], "bj");
+/// assert_eq!(value[key], "bj");
+/// ```
+impl Index<String> for Value {
+    type Output = Self;
+
+    #[inline]
+    fn index(&self, index: String) -> &Self::Output {
+        &self[index.as_str()]
+    }
+}
+
+/// Indexing by a borrowed `String` key, as with `&str`.
+impl Index<&String> for Value {
+    type Output = Self;
+
+    #[inline]
+    fn index(&self, index: &String) -> &Self::Output {
+        &self[index.as_str()]
+    }
+}
+
+/// Mutable indexing by an owned key, as with `&str`: `null` becomes an empty
+/// object and a missing key is inserted as `null`; any other value panics.
+impl IndexMut<String> for Value {
+    #[inline]
+    fn index_mut(&mut self, index: String) -> &mut Self::Output {
+        if self.is_null() {
+            *self = Self::Object(Map::new());
+        }
+        // The key is moved in when it is inserted, not copied.
+        self.as_object_mut()
+            .expect("cannot access a non-object JSON value with a string")
+            .entry(index)
+            .or_default()
+    }
+}
+
+/// Mutable indexing by a borrowed `String` key, as with `&str`.
+impl IndexMut<&String> for Value {
+    #[inline]
+    fn index_mut(&mut self, index: &String) -> &mut Self::Output {
+        &mut self[index.as_str()]
     }
 }
 
@@ -742,12 +915,181 @@ fn token_number(key: &str, text: &str) -> Option<Number> {
     (key == crate::number::NUMBER_TOKEN).then(|| Number::from_token_text(text))?
 }
 
+/// Compact JSON with `{}`, as [`to_string`](crate::to_string) writes it;
+/// pretty-printed JSON with `{:#}`, as
+/// [`to_string_pretty`](crate::to_string_pretty) writes it (two spaces a
+/// level), the same text as `serde_json`'s `{:#}`. The pretty form is written
+/// into the formatter piece by piece, with no intermediate `String`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::json;
+///
+/// let value = json!({"id": 7, "tags": ["a"]});
+/// assert_eq!(format!("{value}"), r#"{"id":7,"tags":["a"]}"#);
+/// assert_eq!(
+///     format!("{value:#}"),
+///     "{\n  \"id\": 7,\n  \"tags\": [\n    \"a\"\n  ]\n}"
+/// );
+/// ```
 impl fmt::Display for Value {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if formatter.alternate() {
+            return display_pretty(self, formatter);
+        }
         match crate::to_string(self) {
             Ok(encoded) => formatter.write_str(&encoded),
             Err(_) => Err(fmt::Error),
         }
+    }
+}
+
+/// `{:#}`: the pretty serializer, writing straight into the formatter.
+#[inline(never)]
+fn display_pretty(value: &Value, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut serializer = crate::Serializer::pretty(FormatterOutput(formatter));
+    value.serialize(&mut serializer).map_err(|_| fmt::Error)
+}
+
+/// A serializer output that writes into a `fmt::Formatter`.
+struct FormatterOutput<'a, 'b>(&'a mut fmt::Formatter<'b>);
+
+impl crate::ser::sealed::Sealed for FormatterOutput<'_, '_> {}
+
+// `FormatterOutput` does not implement `io::Write`, so this does not overlap
+// the serializer's blanket impl.
+impl crate::ser::Output for FormatterOutput<'_, '_> {
+    #[inline]
+    fn write_str(&mut self, text: &str) -> crate::io::Result<()> {
+        self.0
+            .write_str(text)
+            .map_err(|fmt::Error| crate::io::Error::from(crate::io::ErrorKind::Other))
+    }
+}
+
+/// Parses one JSON document, as [`from_str`](crate::from_str) does.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::{json, Value};
+///
+/// let value: Value = r#"{"id": 7}"#.parse()?;
+/// assert_eq!(value, json!({"id": 7}));
+/// assert!("[1,".parse::<Value>().is_err());
+/// # Ok::<(), blazingly_json::Error>(())
+/// ```
+impl core::str::FromStr for Value {
+    type Err = Error;
+
+    #[inline]
+    fn from_str(text: &str) -> Result<Self, Error> {
+        crate::from_str(text)
+    }
+}
+
+/// An object, as in `serde_json`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::{Map, Value};
+///
+/// let mut map = Map::new();
+/// map.insert(String::from("a"), Value::from(1));
+/// assert_eq!(Value::from(map).to_string(), r#"{"a":1}"#);
+/// ```
+impl From<Map<String, Value>> for Value {
+    #[inline]
+    fn from(value: Map<String, Value>) -> Self {
+        Self::Object(value)
+    }
+}
+
+/// A string, borrowed or owned, as in `serde_json`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::Value;
+/// use std::borrow::Cow;
+///
+/// assert_eq!(Value::from(Cow::Borrowed("a")), "a");
+/// assert_eq!(Value::from(Cow::<str>::Owned(String::from("b"))), "b");
+/// ```
+impl From<Cow<'_, str>> for Value {
+    #[inline]
+    fn from(value: Cow<'_, str>) -> Self {
+        Self::String(value.into_owned())
+    }
+}
+
+/// An array of the elements, converted, as in `serde_json`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::Value;
+///
+/// let items: &[u8] = &[1, 2];
+/// assert_eq!(Value::from(items).to_string(), "[1,2]");
+/// ```
+impl<T: Clone + Into<Value>> From<&[T]> for Value {
+    fn from(value: &[T]) -> Self {
+        Self::Array(value.iter().cloned().map(Into::into).collect())
+    }
+}
+
+/// An array of the elements, converted, as in `serde_json`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::Value;
+///
+/// assert_eq!(Value::from(["a", "b"]).to_string(), r#"["a","b"]"#);
+/// ```
+impl<T: Into<Value>, const N: usize> From<[T; N]> for Value {
+    fn from(value: [T; N]) -> Self {
+        Self::Array(value.into_iter().map(Into::into).collect())
+    }
+}
+
+/// Collects into an array, as in `serde_json`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::Value;
+///
+/// let value: Value = (1..=3).collect();
+/// assert_eq!(value.to_string(), "[1,2,3]");
+/// ```
+impl<T: Into<Value>> FromIterator<T> for Value {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        Self::Array(iter.into_iter().map(Into::into).collect())
+    }
+}
+
+/// Collects key-value pairs into an object, as in `serde_json`: a later
+/// pair replaces an earlier one with the same key.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::Value;
+///
+/// let value: Value = [("b", 2), ("a", 1), ("b", 3)].into_iter().collect();
+/// assert_eq!(value.to_string(), r#"{"a":1,"b":3}"#);
+/// ```
+impl<K: Into<String>, V: Into<Value>> FromIterator<(K, V)> for Value {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        Self::Object(
+            iter.into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        )
     }
 }
 
@@ -861,6 +1203,31 @@ impl PartialEq<Value> for str {
 impl PartialEq<Value> for &str {
     fn eq(&self, other: &Value) -> bool {
         other == *self
+    }
+}
+
+/// A string value equal to the `String`, as in `serde_json`.
+///
+/// # Examples
+///
+/// ```
+/// use blazingly_json::json;
+///
+/// assert_eq!(json!("a"), String::from("a"));
+/// assert_eq!(String::from("a"), json!("a"));
+/// assert_ne!(json!(1), String::from("1"));
+/// ```
+impl PartialEq<String> for Value {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == Some(other.as_str())
+    }
+}
+
+impl PartialEq<Value> for String {
+    #[inline]
+    fn eq(&self, other: &Value) -> bool {
+        other == self
     }
 }
 

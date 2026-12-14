@@ -1,0 +1,26 @@
+[package]
+name = "complex-diff"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Differential tests of `blazingly_json::Complex` against `num_complex` with
+# serde_json (its "float_roundtrip" on, so it is correctly rounded and can be
+# compared to the bit), postcard and serde_test. A crate of its own, outside
+# the repository workspace and never published, like ci/decimal-diff:
+#
+#   cargo test --locked --release --manifest-path ci/complex-diff/Cargo.toml
+#
+# BJ_DIFF_CASES sets the number of cases per property (default 100 000).
+[workspace]
+
+[dev-dependencies]
+blazingly-json = { path = "../..", features = ["num-complex"] }
+num-complex = { version = "0.4.6", features = ["serde"] }
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_test = "1"

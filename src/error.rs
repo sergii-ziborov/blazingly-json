@@ -286,10 +286,61 @@ impl Error {
         self
     }
 
-    /// Returns true when the error originated from an output writer.
+    /// Returns true when the error originated from an output writer or an
+    /// input reader.
     #[must_use]
     pub const fn is_io(&self) -> bool {
         matches!(self.inner.kind, ErrorKind::Io(_))
+    }
+
+    /// Returns true for [`ErrorCategory::Syntax`]: the input is not valid
+    /// JSON. As in `serde_json`, input that ends early is not a syntax error
+    /// but [`Self::is_eof`].
+    #[must_use]
+    pub const fn is_syntax(&self) -> bool {
+        matches!(self.inner.category, ErrorCategory::Syntax)
+    }
+
+    /// Returns true for [`ErrorCategory::Data`]: the JSON is well-formed but
+    /// does not match the requested type.
+    #[must_use]
+    pub const fn is_data(&self) -> bool {
+        matches!(self.inner.category, ErrorCategory::Data)
+    }
+
+    /// Returns true for [`ErrorCategory::Eof`]: the input ended before a
+    /// complete value. A framing loop can read more bytes and try again.
+    #[must_use]
+    pub const fn is_eof(&self) -> bool {
+        matches!(self.inner.category, ErrorCategory::Eof)
+    }
+
+    /// Returns true for [`ErrorCategory::Limit`]: a configured resource limit
+    /// was exceeded. `serde_json` has no such category (its recursion limit is
+    /// a syntax error); here it is separate, so [`Self::is_syntax`] is false
+    /// for it.
+    #[must_use]
+    pub const fn is_limit(&self) -> bool {
+        matches!(self.inner.category, ErrorCategory::Limit)
+    }
+
+    /// The error's class, like `serde_json::Error::classify`: the same value
+    /// as [`Self::category`].
+    #[must_use]
+    pub const fn classify(&self) -> ErrorCategory {
+        self.inner.category
+    }
+
+    /// The kind of the underlying reader or writer failure, when this is an
+    /// [`Self::is_io`] error. It is [`io::ErrorKind`] (`std::io::ErrorKind`
+    /// with the `std` feature), so a full [`to_slice`](crate::to_slice)
+    /// buffer reads as `WriteZero`.
+    #[must_use]
+    pub fn io_error_kind(&self) -> Option<io::ErrorKind> {
+        match &self.inner.kind {
+            ErrorKind::Io(error) => Some(error.kind()),
+            ErrorKind::Message(_) => None,
+        }
     }
 }
 

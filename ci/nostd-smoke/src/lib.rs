@@ -120,3 +120,32 @@ pub fn price_roundtrip(input: &str) -> Option<alloc::vec::Vec<u8>> {
     own.encode_to(&mut out).ok()?;
     Some(out)
 }
+
+/// An I/Q sample frame: a `#[derive(JsonObject)]` field typed `Complex<f32>`,
+/// interleaved bins and the arithmetic, without `std` (no `sqrt` or `atan2`
+/// is needed for any of it).
+#[derive(JsonObject)]
+pub struct Sample {
+    pub seq: u64,
+    pub z: blazingly_json::Complex<f32>,
+}
+
+/// Decodes a sample and a flat `[re, im, ...]` spectrum, multiplies every bin
+/// by the sample's conjugate, divides by `|z|²`, and writes both back.
+pub fn complex_roundtrip(sample: &str, spectrum: &str) -> Option<alloc::vec::Vec<u8>> {
+    use blazingly_json::complex::{from_interleaved, to_interleaved};
+    use blazingly_json::Complex;
+    let sample = Sample::from_json_str(sample).ok()?;
+    let flat: alloc::vec::Vec<f32> = blazingly_json::from_str(spectrum).ok()?;
+    let mut bins = from_interleaved(&flat).ok()?;
+    let scale = sample.z.norm_sqr();
+    for bin in &mut bins {
+        *bin = (*bin * sample.z.conj()).unscale(scale) / Complex::new(1.0, 0.0);
+    }
+    let text: Complex<f32> = "1.5-2i".parse().ok()?;
+    bins.push(text);
+    let mut out = blazingly_json::to_vec(&to_interleaved(&bins)).ok()?;
+    blazingly_json::append_to_vec(&mut out, &bins).ok()?;
+    sample.encode_to(&mut out).ok()?;
+    Some(out)
+}

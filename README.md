@@ -368,6 +368,33 @@ assert_eq!(call.encode_string()?, r#"{"method":"search","limit":20}"#);
 Unsupported `serde` / `blazingly` attributes are compile errors. The optional
 `derive` feature keeps proc-macro infrastructure out of the core crate.
 
+The encoder writes the same bytes as `serde_json::to_string` for the same
+struct, which a differential test checks on JSON-RPC and MCP shaped types: a
+`None` field is `null`, and `#[serde(skip_serializing_if = "path")]` calls
+`path(&self.field)` and leaves the member out (comma included) when it returns
+`true`, as MCP and LSP types do with `Option::is_none`:
+
+```rust,ignore
+#[derive(JsonObject)]
+struct Request<'a> {
+    jsonrpc: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>, // a notification has no `id` member at all
+    method: &'a str,
+}
+```
+
+Two attributes are specific to this crate, in the `blazingly` namespace, so a
+type that also derives serde's `Serialize` is not affected by them:
+
+| Attribute | Effect |
+|---|---|
+| `#[blazingly(crate = "bj")]` | The path the generated code uses for this crate, for a dependency renamed in `Cargo.toml` or re-exported by another crate. serde has `#[serde(crate = ...)]` for the same reason. |
+| `#[blazingly(omit_none)]` | Leave every `None` field out of the encoded object instead of writing `null`: a shorthand for `skip_serializing_if = "Option::is_none"` on each `Option` field. |
+
+A struct has at most 64 fields (serde has no such cap); a larger one goes
+through the serde path, where every `serde` attribute works.
+
 ### Expected-layout recognizer
 
 `CanonicalScanner` matches one frequent compact form. The word *canonical*
@@ -403,6 +430,14 @@ if let Some((method, limit)) = recognized {
   but not `Copy` since 0.2.0, and has `as_u128`/`as_i128`, `from_i128`,
   `from_u128`, `as_str` and `FromStr` (one JSON number, no surrounding
   whitespace); an integer of any size is kept exactly (see Big integers);
+- `serde_json`'s `Value` construction and conversion surface: `Eq` and
+  `Hash` for `Value`, `Number` and `Map` (wide integers stay distinct in a
+  `HashSet`), `FromStr`, `From<Map>`, `From<Cow<str>>`, `From<&[T]>`,
+  `From<[T; N]>`, `FromIterator` of values (an array) and of key-value pairs
+  (an object), `as_null`, `PartialEq<String>`, indexing by `String` and
+  `&String`, `sort_all_objects` (a no-op: objects are always key-sorted), and
+  `{:#}` for pretty `Display`; `json!` takes any expression as a key; plus
+  `into_string`, `into_array` and `into_object`, which `serde_json` lacks;
 - `Decimal`: an exact 38-digit decimal for money, read from a JSON number
   without an `f64`, with checked arithmetic and explicit rounding (see Exact
   decimals for money); `Number`, `Value` and `DocValue` have `as_decimal`;
@@ -411,9 +446,18 @@ if let Some((method, limit)) = recognized {
 - `from_str`, `from_slice`, `from_str_with`, `from_slice_with`, `from_value`,
   `from_reader`, `json_lines`, `stream_from_reader`, `array_from_reader`, and
   `Deserializer::into_iter` (see Readers and value streams);
+- `T::deserialize(&value)` without consuming the `Value`, with `&str` fields
+  borrowed from it (the same result and errors as `from_value`), serde
+  `Deserializer` for `Map` and `Number` too, `IntoDeserializer` for `Value`,
+  `&Value`, `Map`, `&Map` and `Number`, and `value::Serializer` (what
+  `to_value` uses), as in `serde_json`;
 - `JsonObject::from_json_str_with` / `from_json_slice_with` sharing the same `Limits`;
-- `to_string`, pretty/string/vector/writer variants, `to_vec_reuse`,
-  `append_to_vec`, `limit_capacity`, and `to_value`;
+- `to_string`, pretty/string/vector/writer variants (`to_writer_pretty`,
+  `PrettyFormatter::with_indent` and `Serializer::with_formatter` in the
+  `ser` module, byte-identical to `serde_json`'s pretty output),
+  `to_slice` / `to_slice_pretty` (into a caller's buffer, no allocation,
+  also without `std`), `to_vec_reuse`, `append_to_vec`, `limit_capacity`,
+  and `to_value`;
 - Serde structs, maps, sequences, options, enums, newtypes, and bytes;
 - string, boolean, signed, unsigned, float, null, array, and object values;
 - access, mutation, indexing, JSON Pointer, and `take`;
@@ -667,7 +711,7 @@ its digits. Where a number arrives as an `f64` depends on the path:
 | an integer on any path, 38-digit ones included | exact, scale 0 | the same |
 | `#[serde(flatten)]` into a struct with a `Decimal`, `#[serde(tag = "...")]`, `#[serde(untagged)]` (serde buffers the input first) | a fraction or an exponent is an error (inside `untagged`, serde reports only "data did not match any variant") | exact, scale kept |
 | `#[serde(flatten)]` into a map, with the `Decimal` a named field of the outer struct | exact (only the unknown keys are buffered) | the same |
-| `from_value`, `Value::as_decimal`, `Number::as_decimal` | a fraction is an error or `None`: a `Value` holds an `f64` | exact, scale kept (but `from_value` into a `flatten`, `tag` or `untagged` target fails for an integer above `u64`, as `serde_json` does: `from_value` visits it as a `u128` and serde's buffer refuses that; read it from text, or into a plain field) |
+| `from_value`, `T::deserialize(&value)`, `Value::as_decimal`, `Number::as_decimal` | a fraction is an error or `None`: a `Value` holds an `f64` | exact, scale kept (but `from_value` into a `flatten`, `tag` or `untagged` target fails for an integer above `u64`, as `serde_json` does: `from_value` visits it as a `u128` and serde's buffer refuses that; read it from text, or into a plain field) |
 | `Document`, `DocValue::as_decimal` | a fraction is `None`: the document holds an `f64` | exact |
 | `serde_json` without its `arbitrary_precision` | a fraction is an error (its parser makes an `f64`, and not always a correctly rounded one) | not applicable |
 | `serde_json` with its `arbitrary_precision` | text: exact; from its `Value`, a number whose text is how its `f64` prints (`-0.5`) is an error, the rest is exact | the same |
@@ -736,20 +780,115 @@ parse, format, add, subtract, multiply, divide, round and compare cases with no
 difference, and the library's own property tests check every operation against
 a schoolbook big-integer reference.
 
+## Complex numbers
+
+`Complex<T>` (`Complex64`, `Complex32`) is a complex number with `re` and `im`
+parts of a float, an integer or a `Decimal`, in `no_std` builds too, with no
+new dependency. It is laid out as `num_complex::Complex` (`#[repr(C)]`, the
+same field names) and converts to and from it with the `num-complex` feature,
+so a program keeps num-complex's math and uses this type at the JSON edge, or
+uses it on its own.
+
+```rust
+use blazingly_json::{Complex, Complex64};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Point {
+    hz: f64,
+    z: Complex64,
+}
+
+let point = Point { hz: 1e3, z: Complex::new(50.0, -159.15) };
+let json = blazingly_json::to_string(&point)?;
+assert_eq!(json, r#"{"hz":1000.0,"z":[50.0,-159.15]}"#);
+
+// A NaN or infinite part is a Zarr v3 string, never `null`, and reads back.
+let nan = blazingly_json::to_string(&Complex::new(f64::NAN, f64::NEG_INFINITY))?;
+assert_eq!(nan, r#"["NaN","-Infinity"]"#);
+
+// The text form, as Rust, Python, R and MATLAB print it.
+let z: Complex64 = "(1.5-2j)".parse()?;
+assert_eq!(z, Complex::new(1.5, -2.0));
+assert_eq!(z.to_string(), "1.5-2i");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+What it does that `num_complex` with `serde_json` does not:
+
+- **Non-finite parts survive.** `num_complex` + `serde_json` writes a NaN or
+  infinite part as `null`, which then fails to read back (or, through a
+  `Value`, reads as a different value). Here it is `"NaN"`, `"Infinity"` or
+  `"-Infinity"` (the Zarr v3 convention, also NumPy's and pandas' choice), and
+  `complex::serde::finite` turns it into an error instead. Finite values are
+  the same bytes `num_complex` writes, and compact formats (postcard, bincode)
+  get exactly its bytes, so stored data and other services keep working.
+- **One strict default, and a lenient reader for the boundary.** The default
+  reads `[re, im]` and `{"re": .., "im": ..}` (with mathjs's
+  `"mathjs": "Complex"` tag) and rejects anything else with the line and
+  column: an array of 3, a missing or duplicate key, `null`, a bare number.
+  `complex::serde::lenient` also reads what Python (`{"__complex__": ...}`,
+  `"(1+2j)"`), R and MATLAB (`"1+2i"`), .NET (`Real`/`Imaginary`, with
+  `Magnitude`/`Phase` ignored) and the NaN spellings of other tools write.
+- **Each part follows its own type.** A `Complex<i32>` refuses `1.5` as an
+  `i32` does; a `Complex<Decimal>` is exact; a `Complex<f32>` part is rounded
+  once, straight from the digits (never through `f64`).
+- **Flat arrays.** `complex::serde::interleaved` reads and writes a
+  `Vec<Complex<T>>` as `[re0, im0, re1, im1, ...]`, the layout of FFT
+  buffers, I/Q samples and NumPy's `view(float64)`, and
+  `complex::{from_interleaved, to_interleaved, interleave}` convert slices.
+- **Division that does not overflow.** `/` is Smith's algorithm with the
+  Baudin-Smith refinement: `(1e200+1e200i) / (1e200+1e200i)` is `1`, where
+  the textbook formula gives `NaN`. Integer and `Decimal` parts get
+  `checked_add`, `checked_sub`, `checked_mul` (exact: only the result has to
+  fit) and `Complex<Decimal>::checked_div_round`.
+- **`Value`, `Document`, the derive and streams.** `Value::as_complex` and
+  `DocValue::as_complex` read one without a type to deserialize into;
+  `#[derive(JsonObject)]` takes a field typed `Complex` (this crate's, or
+  `num_complex::Complex` with the feature); `array_from_reader` streams them.
+
+`with = "complex::serde::pair"` reads `[re, im]` only, which on a small target
+leaves out the code that dispatches on every JSON type (11 KB of flash less
+than the default in the `complex_pair` probe on `riscv32imc`).
+
+`ci/complex-bench` reads and writes 100,000 values as `[[re, im], ...]`.
+The table shows the median of the per-round time ratios on Windows x86-64,
+with one pinned logical CPU and 15 interleaved rounds. Each ratio divides
+Blazingly's time by the competitor's time. Lower is faster.
+
+| | serde_json (`float_roundtrip`) + num-complex | sonic-rs + num-complex | simd-json + num-complex |
+|---|---:|---:|---:|
+| read `Complex<f64>` | 0.656 | 0.797 | 0.546 |
+| write `Complex<f64>` | 1.027 | 1.048 | 0.826 |
+| read `Complex<f32>` | 0.697 | 0.760 | 0.605 |
+| write `Complex<f32>` | 1.023 | 0.996 | 0.784 |
+
+The benchmark checks the bit pattern of every decoded component before
+timing. All four readers passed for both corpora. The `simd-json` read
+includes copying the input into a mutable buffer. An earlier run with the
+default serde_json float parser found 17,016 `f64` pairs with differing bits.
+The sizes in flash are in "Embedded targets".
+
 ## Features and `no_std`
 
-- `std` (default): enables `std::io` (the reader streams below) and the
-  `std::error::Error` impl.
+- `std` (default): enables `std::io` and the `std::error::Error` impl.
 - `alloc`: the library is `#![no_std]` and needs only a global allocator. Use
   `default-features = false, features = ["alloc"]`. `to_writer`, `Serializer`
   and `RawValue::write_to` stay available through the
-  `blazingly_json::io::Write` shim, and `array_from_reader` through the
+  `blazingly_json::io::Write` shim (implemented for `Vec<u8>`, `&mut [u8]`,
+  `io::SliceWriter` and `&mut W`), and `from_reader`, `json_lines`,
+  `stream_from_reader` and `array_from_reader` through the
   `blazingly_json::io::Read` shim (implemented for `&[u8]` and `&mut R`); with
   `std` those paths are `std::io::Write` and `std::io::Read`. As with
   `serde_json`, a `#![no_std]` crate that implements a shim trait for its own
   type breaks if another crate in the graph enables `std`.
 - `derive`: `#[derive(JsonObject)]`. The generated code and `json!` also
   expand in a `#![no_std]` crate.
+- `num-complex` (off by default; also without `std`): `From` conversions
+  between `Complex<T>` and `num_complex::Complex<T>`, and
+  `#[derive(JsonObject)]` fields typed `num_complex::Complex`. It adds the
+  [`num-complex`](https://crates.io/crates/num-complex) crate, without its
+  default features.
 - `arbitrary_precision` (also without `std`): integers outside `i64`/`u64` are
   exact in every build (see Big integers); this feature also keeps a number
   with a fraction or exponent, and `-0`, in `Value`, `Number` and `Document` as
@@ -758,7 +897,10 @@ a schoolbook big-integer reference.
   range stay `i64`/`u64` and do not allocate. `as_f64` is `None` for a
   number too large for `f64`, and a float too large for `f64` (`1e400`) is
   accepted instead of being a `Data` error. Text numbers compare as text
-  (`1.0 != 1.00`). With the feature, a wide integer is always written as the
+  (`1.0 != 1.00`), and so do floats, by the text they print as, as in
+  `serde_json` with the feature: `0.0 != -0.0`, and `Number::from_f64(0.5)`
+  equals a parsed `0.5` (without the feature floats compare by value, so
+  `0.0 == -0.0`). With the feature, a wide integer is always written as the
   token, even when it fits 128 bits.
   Numbers travel as `serde_json`'s private `$serde_json::private::Number`
   token, so values pass to and from `serde_json` with its
@@ -780,7 +922,7 @@ a schoolbook big-integer reference.
   untrusted input (without the feature this applies to integers outside
   `i64`/`u64` only).
 - `simdutf8` (off by default; also without `std`): validates UTF-8 with the
-  [`simdutf8`](https://crates.io/crates/simdutf8) crate, the one optional
+  [`simdutf8`](https://crates.io/crates/simdutf8) crate, an optional
   dependency, in `from_slice`, `from_reader`, the JSON Lines and reader streams,
   `Document::parse_slice` and `JsonObject::decode_slice`/`from_json_slice`.
   Nothing else changes: the accepted inputs and every error, its byte offset
@@ -849,6 +991,20 @@ where `typed` has an `f64`, parsed and written back: 33 188 bytes on
 The `float-table` feature (the `typed_table` probe) adds the rest of `core`'s
 power table: typed grows from 39 220 to 47 736 bytes on `riscv32imc` and from
 35 118 to 43 502 on `thumbv7em`.
+On `riscv32imc`, the probes above that do not use `Complex` fit within the
+same flash budgets after adding the type. A struct with a `Complex<f32>` field in
+place of the `f64` (`complex_serde`), parsed and written back, is 55 054 bytes
+on `riscv32imc` and 47 734 on `thumbv7em`: the default reads both the array
+and the object form, so it asks for "any" value and links the general number
+path and, on a target without an FPU for `f64`, its soft-float routines. With
+`with = "complex::serde::pair"` (`complex_pair`, `[re, im]` only) it is 43 998
+and 38 186, against 40 108 and 34 698 for a plain `(f32, f32)` tuple: the rest
+is the `f32` rounded once from the digits and the `"NaN"` and `"Infinity"`
+words. Eight bins as an interleaved array, parsed, scaled and written back
+(`complex_vec`), are 40 364 and 35 234; multiply, divide, conjugate and
+`norm_sqr` on `Complex<f32>` without JSON (`complex_arith`) are 2 762 and 292
+(the difference is soft float on `riscv32imc`); the `lenient` reader of two
+values (`complex_lenient`) is 53 432 and 47 888.
 
 `serde_json` without `float_roundtrip` does not round floats correctly;
 this crate does, with its own parser (about 2.7 KB of the flash above on
@@ -912,13 +1068,13 @@ checked at compile time in `tests/thread_safety.rs`. `Error` is not
 - `Deserializer::into_iter` (also without `std`): whitespace-separated values
   in one slice, with `serde_json`'s `StreamDeserializer` semantics up to the
   first error, after which it stops.
-- `from_reader` / `from_reader_with` (`std`): read to the end, then parse
+- `from_reader` / `from_reader_with` (also without `std`): read to the end, then parse
   like `from_slice`. `Limits::max_input` bounds the bytes read.
-- `stream_from_reader` / `stream_from_reader_with` (`std`): values from a
+- `stream_from_reader` / `stream_from_reader_with` (also without `std`): values from a
   reader that may never end. They give the same values, first error and
   positions as `Deserializer::into_iter` over the same bytes, however the
   reader splits them; `max_input` bounds each value.
-- `json_lines` / `json_lines_with` (`std`): one value per line; a bad line is
+- `json_lines` / `json_lines_with` (also without `std`): one value per line; a bad line is
   reported and the stream goes on.
 - `array_from_reader` / `array_from_reader_with` (also without `std`): the
   elements of a top-level array, one at a time (next section).
@@ -985,7 +1141,8 @@ assert_eq!(ids, [1, 2]);
 ## Dependencies and safety
 
 The runtime dependencies are `serde` (traits only, without its `derive`
-feature), `memchr`, `itoa`, and `zmij`. Float parsing is in-crate (a
+feature), `memchr`, `itoa`, and `zmij`; `simdutf8` and `num-complex` are
+optional, each behind its feature. Float parsing is in-crate (a
 safe Clinger and Eisel-Lemire fast path, an Eisel-Lemire slow path with an
 error interval for the whole exponent range, and an exact big-integer
 comparison for the few inputs left; it uses no `core` float parsing, and no
