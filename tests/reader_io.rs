@@ -171,7 +171,7 @@ fn json_lines_with_a_line_limit_and_into_inner() {
     assert!(error.is_limit());
     assert!(lines.next().is_none());
     let (_reader, rest) = lines.into_inner();
-    assert!(!rest.is_empty());
+    assert_ne!(rest.len(), 0);
 }
 
 #[test]
