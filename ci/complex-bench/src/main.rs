@@ -123,26 +123,45 @@ macro_rules! suite {
         let ours: Vec<Complex<$t>> = $values;
         let theirs: Vec<Num<$t>> = ours.iter().map(|z| Num::new(z.re, z.im)).collect();
         let json = blazingly_json::to_string(&ours).unwrap();
-        assert_eq!(json, serde_json::to_string(&theirs).unwrap(), "the same bytes");
-        // Every reader agrees with this crate, to the bit.
+        assert_eq!(
+            json,
+            serde_json::to_string(&theirs).unwrap(),
+            "the same bytes"
+        );
+        // Check exact round-trips before timing any of the readers.
         let check: Vec<Num<$t>> = serde_json::from_str(&json).unwrap();
         let back: Vec<Complex<$t>> = blazingly_json::from_str(&json).unwrap();
-        assert_eq!(back, ours);
         let sonic: Vec<Num<$t>> = sonic_rs::from_str(&json).unwrap();
         let mut buffer = json.clone().into_bytes();
         let simd: Vec<Num<$t>> = simd_json::serde::from_slice(&mut buffer).unwrap();
-        let mut misread = [0_usize; 3];
-        for (((a, b), c), d) in ours.iter().zip(&check).zip(&sonic).zip(&simd) {
-            for (k, x) in [b, c, d].into_iter().enumerate() {
-                if (x.re.to_bits(), x.im.to_bits()) != (a.re.to_bits(), a.im.to_bits()) {
-                    misread[k] += 1;
-                }
+        for (name, len) in [
+            ("blazingly-json", back.len()),
+            ("serde_json", check.len()),
+            ("sonic-rs", sonic.len()),
+            ("simd-json", simd.len()),
+        ] {
+            assert_eq!(len, ours.len(), "{name}: decoded pair count");
+        }
+        for (index, expected) in ours.iter().enumerate() {
+            let expected = (expected.re.to_bits(), expected.im.to_bits());
+            let actual = &back[index];
+            assert_eq!(
+                (actual.re.to_bits(), actual.im.to_bits()),
+                expected,
+                "blazingly-json: pair {index}"
+            );
+            for (name, actual) in [
+                ("serde_json", &check[index]),
+                ("sonic-rs", &sonic[index]),
+                ("simd-json", &simd[index]),
+            ] {
+                assert_eq!(
+                    (actual.re.to_bits(), actual.im.to_bits()),
+                    expected,
+                    "{name}: pair {index}"
+                );
             }
         }
-        println!(
-            "values read back with a different bit pattern: serde_json {}, sonic-rs {}, simd-json {} (bj: 0)",
-            misread[0], misread[1], misread[2]
-        );
         set_bytes(json.len());
         println!(
             "\n{} values of Complex<{}>, {} bytes of JSON ({:.1} bytes per value)",
@@ -158,11 +177,15 @@ macro_rules! suite {
                 name: "bj Complex",
                 run: {
                     let text = text.clone();
-                    Box::new(move || blazingly_json::from_str::<Vec<Complex<$t>>>(&text).unwrap().len())
+                    Box::new(move || {
+                        blazingly_json::from_str::<Vec<Complex<$t>>>(&text)
+                            .unwrap()
+                            .len()
+                    })
                 },
             },
             Case {
-                name: "serde_json + num-complex",
+                name: "serde_json (float_roundtrip) + num-complex",
                 run: {
                     let text = text.clone();
                     Box::new(move || serde_json::from_str::<Vec<Num<$t>>>(&text).unwrap().len())
@@ -181,7 +204,9 @@ macro_rules! suite {
                     let text = text.clone();
                     Box::new(move || {
                         let mut buffer = text.clone().into_bytes();
-                        simd_json::serde::from_slice::<Vec<Num<$t>>>(&mut buffer).unwrap().len()
+                        simd_json::serde::from_slice::<Vec<Num<$t>>>(&mut buffer)
+                            .unwrap()
+                            .len()
                     })
                 },
             },
@@ -189,18 +214,31 @@ macro_rules! suite {
                 name: "bj + num-complex",
                 run: {
                     let text = text.clone();
-                    Box::new(move || blazingly_json::from_str::<Vec<Num<$t>>>(&text).unwrap().len())
+                    Box::new(move || {
+                        blazingly_json::from_str::<Vec<Num<$t>>>(&text)
+                            .unwrap()
+                            .len()
+                    })
                 },
             },
             Case {
                 name: "bj Complex, with = pair",
                 run: {
                     let text = text.clone();
-                    Box::new(move || blazingly_json::from_str::<Vec<Pair<$t>>>(&text).unwrap().len())
+                    Box::new(move || {
+                        blazingly_json::from_str::<Vec<Pair<$t>>>(&text)
+                            .unwrap()
+                            .len()
+                    })
                 },
             },
         ];
-        group(concat!("read Vec<Complex<", $label, ">>"), read, $rounds, $iterations);
+        group(
+            concat!("read Vec<Complex<", $label, ">>"),
+            read,
+            $rounds,
+            $iterations,
+        );
 
         let write = vec![
             Case {
@@ -239,7 +277,12 @@ macro_rules! suite {
                 },
             },
         ];
-        group(concat!("write Vec<Complex<", $label, ">>"), write, $rounds, $iterations);
+        group(
+            concat!("write Vec<Complex<", $label, ">>"),
+            write,
+            $rounds,
+            $iterations,
+        );
     }};
 }
 

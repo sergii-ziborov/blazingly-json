@@ -851,22 +851,24 @@ What it does that `num_complex` with `serde_json` does not:
 leaves out the code that dispatches on every JSON type (11 KB of flash less
 than the default in the `complex_pair` probe on `riscv32imc`).
 
-Measured (Windows, x86-64, one pinned core, 11 interleaved rounds; ratio is
-this crate's time over the other's, the median of the per-round ratios;
-`ci/complex-bench`), reading and writing 100 000 values as `[[re, im], ...]`:
+`ci/complex-bench` reads and writes 100,000 values as `[[re, im], ...]`.
+The table shows the median of the per-round time ratios on Windows x86-64,
+with one pinned logical CPU and 15 interleaved rounds. Each ratio divides
+Blazingly's time by the competitor's time. Lower is faster.
 
-| | serde_json + num-complex | sonic-rs + num-complex | simd-json + num-complex |
+| | serde_json (`float_roundtrip`) + num-complex | sonic-rs + num-complex | simd-json + num-complex |
 |---|---:|---:|---:|
-| read `Complex<f64>` | 0.914 | 0.886 | 0.640 |
-| write `Complex<f64>` | 1.020 | 1.003 | 0.674 |
-| read `Complex<f32>` | 0.967 | 0.843 | 0.701 |
-| write `Complex<f32>` | 1.019 | 1.004 | 0.704 |
+| read `Complex<f64>` | 0.656 | 0.797 | 0.546 |
+| write `Complex<f64>` | 1.027 | 1.048 | 0.826 |
+| read `Complex<f32>` | 0.697 | 0.760 | 0.605 |
+| write `Complex<f32>` | 1.023 | 0.996 | 0.784 |
 
-The `simd-json` read includes copying the input into a mutable buffer.
-For the `f64` input, `serde_json` with its default float parser read back
-17,016 of the 100,000 pairs with a different bit pattern. This crate,
-`sonic-rs` and `simd-json` read back every pair exactly. The sizes in flash
-are in "Embedded targets".
+The benchmark checks the bit pattern of every decoded component before
+timing. All four readers passed for both corpora. The `simd-json` read
+includes copying the input into a mutable buffer. An earlier run with the
+default serde_json float parser found 17,016 `f64` pairs with differing bits.
+The sizes in flash are in "Embedded targets".
+
 ## Features and `no_std`
 
 - `std` (default): enables `std::io` and the `std::error::Error` impl.

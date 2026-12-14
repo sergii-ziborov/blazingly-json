@@ -21,7 +21,7 @@ publish = false
 blazingly-json = { path = "../..", features = ["num-complex"] }
 num-complex = { version = "0.4.6", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sonic-rs = "0.5"
 simd-json = "0.17"
 
